@@ -5,8 +5,8 @@ Intel Dual Band Wireless-AC 8265 (`8086:24fd`) with the stock, signed `iwlwifi-8
 
 - Base: `retropineaple/ForbiddenItlwm` @ `d9f31c0` (0.6.0-beta.3). GPL-2.0, as upstream.
 - Test machine: macOS 26.7.3 (25G342), OpenCore, booted from a separate USB stick (the internal EFI was never changed).
-- **Status: not working end to end yet.** The listener, TX, RX, two-channel mode and the regulatory gate run on
-  real hardware without firmware errors, but the iPhone has not listed the Mac yet. See [HISTORY.md](HISTORY.md).
+- **Status: first AirDrop transfer works (Mac → iPhone 6s, same-channel on 149, v11).** The other direction and
+  Mac-to-Mac discovery don't yet. See [HISTORY.md](HISTORY.md).
 
 ## Hard constraints kept throughout
 
