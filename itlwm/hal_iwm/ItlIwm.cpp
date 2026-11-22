@@ -65,6 +65,7 @@ detach(IOPCIDevice *device)
     taskq_destroy(systq);
     taskq_destroy(com.sc_nswq);
 #endif
+    iwm_awdl_detach(sc);
     releaseAll();
 }
 

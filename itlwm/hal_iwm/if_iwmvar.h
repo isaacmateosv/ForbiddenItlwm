@@ -597,6 +597,91 @@ struct iwm_softc {
 	char sc_fw_mcc[3];
     uint16_t sc_fw_mcc_int;
 
+    /* LAR: the firmware's notice, answered from mcc_task (it sleeps on a command). */
+    struct task mcc_task;
+    uint16_t sc_mcc_notif_mcc;
+    uint8_t sc_mcc_notif_src;
+    /* The last MCC_UPDATE reply applied to ic_channels in this firmware run. */
+    int sc_lar_applied;
+    uint16_t sc_lar_mcc;
+    uint8_t sc_lar_src;
+    uint32_t sc_lar_status;
+    /* Raw NVM/MCC flags of the map last applied, by channel number; 0 = not valid. */
+    uint16_t sc_reg_chflags[IEEE80211_CHAN_MAX + 1];
+    /* Country element of the associated AP's beacons, and which BSSID it came from. */
+    int sc_ap_cc_valid;
+    uint8_t sc_ap_cc[2];
+    uint8_t sc_ap_cc_bssid[IEEE80211_ADDR_LEN];
+    /* Last AWDL gate verdicts logged for 6, 44, 149, so dmesg shows only changes. */
+    uint32_t sc_lar_logged[3];
+    int sc_lar_logged_valid;
+    /* Counters published to the IORegistry root as ITLIwmLar* (iwm_lar_publish). */
+    uint32_t sc_lar_requests, sc_lar_notices, sc_lar_skipped;
+    int sc_lar_last_err;
+
+    /* Firmware asserts, captured in the interrupt from the error tables (ITLIwmFw*). */
+    uint32_t sc_fw_errors;
+    uint32_t sc_fw_err_id, sc_fw_err_blink2, sc_fw_err_ilink1, sc_fw_err_ilink2;
+    uint32_t sc_fw_err_data1, sc_fw_err_hcmd;
+    uint32_t sc_fw_umac_err_id, sc_fw_umac_blink1, sc_fw_umac_blink2, sc_fw_umac_cmd;
+    uint32_t sc_host_last_cmd;          /* last command id the driver sent */
+    int sc_fw_err_awdl;                 /* the error hit while a listener stage was active */
+    int sc_fw_err_publish;              /* captured, not yet published */
+
+    /* Stage 3a: the AWDL listener MAC context (-iwmawdlmac). */
+    struct task awdl_task;              /* on sc_nswq, serialized with newstate_task */
+    IOLock *sc_awdl_lock;               /* add/remove vs. chan_ctxt_task (systq) */
+    int sc_awdl_enabled;
+    int sc_awdl_latched;
+    const char *sc_awdl_latch_reason;
+    int sc_awdl_held;
+    int sc_awdl_active;                 /* MAC added and in the station's binding */
+    int sc_awdl_generation;             /* sc_generation when it was added */
+    unsigned sc_awdl_channel;
+    int sc_awdl_last_err;
+    const char *sc_awdl_last_op;
+    uint32_t sc_awdl_skip;              /* IwmAwdl::kSkip* of the last evaluation */
+    uint32_t sc_awdl_adds, sc_awdl_removes;
+    /* Read-only RX count of Apple AWDL action frames (ITLIwmAwdlRxFrames). */
+    uint32_t sc_awdl_rx_frames;
+    unsigned sc_awdl_rx_last_channel;
+    int sc_awdl_rx_last_rssi;
+
+    /* Stage 3b (-iwmawdlsta): station 2 on queue 2. 3c (-iwmawdltx): macOS's sync frames at OFDM 6M. */
+    int sc_awdl_sta_enabled, sc_awdl_tx_enabled, sc_awdl_rx_forward;
+    int sc_awdl_sta_active;
+    int sc_awdl_tx_override;            /* set around iwm_tx() for one listener frame */
+    uint8_t sc_awdl_addr[IEEE80211_ADDR_LEN];   /* macOS's AWDL address, once a built frame shows it */
+    int sc_awdl_addr_known;
+    CTimeout *sc_awdl_tx_to;
+    struct task awdl_tx_task;           /* on sc_nswq */
+    uint32_t sc_awdl_tx_built, sc_awdl_tx_notready, sc_awdl_tx_sent, sc_awdl_tx_err;
+    uint32_t sc_awdl_tx_ok, sc_awdl_tx_fail, sc_awdl_tx_noroom, sc_awdl_addr_changes;
+    uint32_t sc_awdl_rx_forwarded, sc_awdl_rx_refused;
+    uint8_t sc_awdl_tx_ant;
+    /* Data path and two-channel mode (-iwmawdlmulti): PHY 1 + own binding + TIME_QUOTA split. */
+    int sc_awdl_multi_enabled;
+    int sc_awdl_multi;                  /* listener on PHY 1 with its own binding (quota includes it) */
+    unsigned sc_awdl_want_ch;           /* placement chosen for the next add */
+    int sc_awdl_want_multi;
+    uint64_t sc_awdl_last_sync_us;
+    uint32_t sc_awdl_data_rx, sc_awdl_data_rx_bad, sc_awdl_data_tx, sc_awdl_data_tx_err;
+    uint32_t sc_awdl_quota_sends, sc_awdl_quota_err, sc_awdl_phy_err;
+    /* Diagnostics: queue-2 frame kind per ring slot (IwmAwdl::FrameKind), completions per kind. */
+    uint8_t sc_awdl_slot_kind[IWM_TX_RING_COUNT];
+    uint32_t sc_awdl_d_sync_ok, sc_awdl_d_sync_fail;
+    uint32_t sc_awdl_d_uc_ok, sc_awdl_d_uc_noack, sc_awdl_d_uc_otherfail;
+    uint32_t sc_awdl_d_gr_ok, sc_awdl_d_gr_fail, sc_awdl_d_other_ok, sc_awdl_d_other_fail;
+    uint32_t sc_awdl_d_last_uc_fail_status;
+    uint8_t sc_awdl_d_last_uc_dst[2];
+    uint64_t sc_awdl_d_last_uc_tx_us, sc_awdl_d_last_uc_ack_us;
+    uint32_t sc_awdl_d_rx_uc_us, sc_awdl_d_rx_uc_other, sc_awdl_d_rx_group;
+    uint64_t sc_awdl_d_last_rx_us;
+    uint32_t sc_awdl_cmd_retries;
+    /* -itlawdlsvcmerge on iwm: the peer's service records merged into frames for awdl0, as iwx. */
+    int sc_awdl_svcmerge;
+    uint32_t sc_awdl_svc_merged, sc_awdl_svc_records, sc_awdl_svc_refused, sc_awdl_svc_last_err;       /* listener commands retried after ENOSPC (command slot busy) */
+
 	int sc_intmask;
 	int sc_flags;
     

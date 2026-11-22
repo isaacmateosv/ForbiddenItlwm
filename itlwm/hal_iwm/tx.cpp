@@ -452,6 +452,26 @@ int ItlIwm::
 iwm_send_update_mcc_cmd(struct iwm_softc *sc, const char *alpha2)
 {
     XYLog("%s\n", __FUNCTION__);
+    uint8_t source;
+
+    if (isset(sc->sc_ucode_api, IWM_UCODE_TLV_API_WIFI_MCC_UPDATE) ||
+        isset(sc->sc_enabled_capa, IWM_UCODE_TLV_CAPA_LAR_MULTI_MCC))
+        source = IWM_MCC_SOURCE_GET_CURRENT;
+    else
+        source = IWM_MCC_SOURCE_OLD_FW;
+    return iwm_mcc_request(sc, alpha2[0] << 8 | alpha2[1], source);
+}
+
+/*
+ * MCC_UPDATE_CMD with the given country and source. The reply's channel
+ * flags become ic_channels (iwm_lar_apply), as iwlmvm's
+ * iwl_mvm_get_regdomain() does: the firmware's answer is the map, whatever
+ * was asked. Sleeps; call from a task or the init path, never from the
+ * interrupt.
+ */
+int ItlIwm::
+iwm_mcc_request(struct iwm_softc *sc, uint16_t mcc, uint8_t source)
+{
     struct iwm_mcc_update_cmd mcc_cmd;
     struct iwm_host_cmd hcmd = {
         .id = IWM_MCC_UPDATE_CMD,
@@ -464,20 +484,24 @@ iwm_send_update_mcc_cmd(struct iwm_softc *sc, const char *alpha2)
     int err;
     int resp_v3 = isset(sc->sc_enabled_capa,
                         IWM_UCODE_TLV_CAPA_LAR_SUPPORT_V3);
-    
+    uint32_t r_status = 0, r_n = 0;
+    uint16_t r_mcc = 0;
+    uint8_t r_src = 0;
+    const uint32_t *r_channels = NULL;
+
     if (sc->sc_device_family == IWM_DEVICE_FAMILY_8000 &&
         !sc->sc_nvm.lar_enabled) {
+        if (sc->sc_lar_skipped++ == 0)
+            IOLog("itlwm: LAR: NVM has LAR disabled; the firmware's map isn't requested (NVM map in use)\n");
+        iwm_lar_publish(sc);
         return 0;
     }
-    
+    sc->sc_lar_requests++;
+
     memset(&mcc_cmd, 0, sizeof(mcc_cmd));
-    mcc_cmd.mcc = htole16(alpha2[0] << 8 | alpha2[1]);
-    if (isset(sc->sc_ucode_api, IWM_UCODE_TLV_API_WIFI_MCC_UPDATE) ||
-        isset(sc->sc_enabled_capa, IWM_UCODE_TLV_CAPA_LAR_MULTI_MCC))
-        mcc_cmd.source_id = IWM_MCC_SOURCE_GET_CURRENT;
-    else
-        mcc_cmd.source_id = IWM_MCC_SOURCE_OLD_FW;
-    
+    mcc_cmd.mcc = htole16(mcc);
+    mcc_cmd.source_id = source;
+
     if (resp_v3) { /* same size as resp_v2 */
         hcmd.len[0] = sizeof(struct iwm_mcc_update_cmd);
     } else {
@@ -485,15 +509,20 @@ iwm_send_update_mcc_cmd(struct iwm_softc *sc, const char *alpha2)
     }
     
     err = iwm_send_cmd(sc, &hcmd);
-    if (err)
+    if (err) {
+        IOLog("itlwm: LAR: MCC_UPDATE %c%c source %u not sent: %d\n",
+              (char)(mcc >> 8), (char)(mcc & 0xff), source, err);
+        sc->sc_lar_last_err = err;
+        iwm_lar_publish(sc);
         return err;
-    
+    }
+
     pkt = hcmd.resp_pkt;
     if (!pkt || (pkt->hdr.flags & IWM_CMD_FAILED_MSK)) {
         err = EIO;
         goto out;
     }
-    
+
     if (resp_v3) {
         struct iwm_mcc_update_resp_v3 *resp;
         resp_len = iwm_rx_packet_payload_len(pkt);
@@ -504,10 +533,15 @@ iwm_send_update_mcc_cmd(struct iwm_softc *sc, const char *alpha2)
         
         resp = (struct iwm_mcc_update_resp_v3 *)pkt->data;
         if (resp_len != sizeof(*resp) +
-            resp->n_channels * sizeof(resp->channels[0])) {
+            le32toh(resp->n_channels) * sizeof(resp->channels[0])) {
             err = EIO;
             goto out;
         }
+        r_status = le32toh(resp->status);
+        r_mcc = le16toh(resp->mcc);
+        r_src = resp->source_id;
+        r_n = le32toh(resp->n_channels);
+        r_channels = resp->channels;
     } else {
         struct iwm_mcc_update_resp_v1 *resp_v1;
         resp_len = iwm_rx_packet_payload_len(pkt);
@@ -518,12 +552,25 @@ iwm_send_update_mcc_cmd(struct iwm_softc *sc, const char *alpha2)
         
         resp_v1 = (struct iwm_mcc_update_resp_v1 *)pkt->data;
         if (resp_len != sizeof(*resp_v1) +
-            resp_v1->n_channels * sizeof(resp_v1->channels[0])) {
+            le32toh(resp_v1->n_channels) * sizeof(resp_v1->channels[0])) {
             err = EIO;
             goto out;
         }
+        r_status = le32toh(resp_v1->status);
+        r_mcc = le16toh(resp_v1->mcc);
+        r_src = resp_v1->source_id;
+        r_n = le32toh(resp_v1->n_channels);
+        r_channels = resp_v1->channels;
     }
+    /* Applied while the reply buffer is still ours. */
+    iwm_lar_apply(sc, r_status, r_mcc, r_src, r_channels, r_n);
 out:
+    if (err) {
+        IOLog("itlwm: LAR: MCC_UPDATE %c%c source %u failed: %d\n",
+              (char)(mcc >> 8), (char)(mcc & 0xff), source, err);
+        sc->sc_lar_last_err = err;
+        iwm_lar_publish(sc);
+    }
     iwm_free_resp(sc, &hcmd);
     return err;
 }

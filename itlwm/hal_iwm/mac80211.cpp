@@ -223,16 +223,26 @@ iwm_init_channel_map(struct iwm_softc *sc, const uint16_t * const nvm_ch_flags,
         if (ch_idx >= IWM_NUM_2GHZ_CHANNELS &&
             !data->sku_cap_band_52GHz_enable)
             ch_flags &= ~IWM_NVM_CHANNEL_VALID;
-        
-        if (!(ch_flags & IWM_NVM_CHANNEL_VALID))
-            continue;
-        
-        if (ch_flags & IWM_NVM_CHANNEL_160MHZ)
-            data->vht160_supported = true;
-        
+
         hw_value = nvm_channels[ch_idx];
         channel = &ic->ic_channels[hw_value];
-        
+        /* The raw flags, for the LAR gate (iwm_lar.h); 0 for a channel that isn't valid. */
+        sc->sc_reg_chflags[hw_value] = (ch_flags & IWM_NVM_CHANNEL_VALID) ? ch_flags : 0;
+
+        if (!(ch_flags & IWM_NVM_CHANNEL_VALID)) {
+            /*
+             * Cleared, not skipped: this map is applied again from each
+             * MCC_UPDATE reply, and a channel the firmware withdraws must go.
+             * Scans skip channels with no flags.
+             */
+            channel->ic_freq = 0;
+            channel->ic_flags = 0;
+            continue;
+        }
+
+        if (ch_flags & IWM_NVM_CHANNEL_160MHZ)
+            data->vht160_supported = true;
+
         is_5ghz = ch_idx >= IWM_NUM_2GHZ_CHANNELS;
         if (!is_5ghz) {
             flags = IEEE80211_CHAN_2GHZ;
@@ -277,9 +287,13 @@ iwm_init_channel_map(struct iwm_softc *sc, const uint16_t * const nvm_ch_flags,
             }
         }
 
-        if (ch_flags & IWM_NVM_CHANNEL_DFS) {
+        /* Radar is bit 4, as iwlwifi; bit 7 is NVM_CHANNEL_UNIFORM, not radar. */
+        if (ch_flags & IWM_NVM_CHANNEL_RADAR) {
             channel->ic_flags |= IEEE80211_CHAN_DFS;
         }
+
+        if (!(ch_flags & IWM_NVM_CHANNEL_IBSS))
+            channel->ic_flags |= IEEE80211_CHAN_NOADHOC;
 
         channel->ic_freq = ieee80211_ieee2mhz(hw_value, flags);
     }
@@ -940,6 +954,8 @@ iwm_rx_frame(struct iwm_softc *sc, mbuf_t m, int chanidx,
         chanidx = ieee80211_chan2ieee(ic, ic->ic_ibss_chan);
     
     wh = mtod(m, struct ieee80211_frame *);
+    iwm_lar_note_beacon(sc, m);
+    iwm_awdl_note_rx(sc, m, chanidx, rxi->rxi_rssi);
     ni = ieee80211_find_rxnode(ic, wh);
     if ((rxi->rxi_flags & IEEE80211_RXI_HWDEC) &&
         iwm_ccmp_decap(sc, m, ni, rxi) != 0) {
@@ -1002,6 +1018,8 @@ iwm_rx_frame(struct iwm_softc *sc, mbuf_t m, int chanidx,
     ieee80211_inputm(IC2IFP(ic), m, ni, rxi, ml);
     ieee80211_release_node(ic, ni);
 }
+
+extern unsigned itlIwmAwdlChannel;   /* awdl.cpp */
 
 #define IWM_AGG_TX_STATE_(x) case IWM_AGG_TX_STATE_ ## x: return #x
 static const char *iwm_get_agg_tx_status(u16 status)
@@ -1425,9 +1443,14 @@ iwm_rx_tx_cmd_single(struct iwm_softc *sc, struct iwm_tx_resp *tx_resp,
             info->status.status_driver_data[0] =
                 RS_DRV_DATA_PACK(lq_color, tx_resp->reduced_tpc);
 
-            ieee80211_tx_status(sc, info, tid, txd->fc, ssn);
-
-            iwm_reset_sched(sc, ring->qid, ring->tail, IWM_STATION_ID);
+            if (qid == IWM_DQA_INJECT_MONITOR_QUEUE && sc->sc_ic.ic_opmode != IEEE80211_M_MONITOR) {
+                /* The AWDL listener's frames: counted, never fed to the station's rate scaling. */
+                iwm_awdl_tx_done(sc, status, ring->tail);
+                iwm_reset_sched(sc, ring->qid, ring->tail, IWM_MONITOR_STA_ID);
+            } else {
+                ieee80211_tx_status(sc, info, tid, txd->fc, ssn);
+                iwm_reset_sched(sc, ring->qid, ring->tail, IWM_STATION_ID);
+            }
             iwm_txd_done(sc, txd);
             ring->queued--;
         }
@@ -1635,6 +1658,12 @@ iwm_tx_fill_cmd(struct iwm_softc *sc, struct iwm_node *in,
     int ridx = -1, rate_flags;
     int min_ridx = iwm_rate2ridx(sc, ieee80211_min_basic_rate(ic));
     
+    /* AWDL listener frames (queue 2, station 2): explicit OFDM 6M, never the station's table. */
+    if (sc->sc_awdl_tx_override) {
+        iwm_awdl_tx_fill(sc, tx, wh);
+        return &iwl_rates[IWL_RATE_6M_INDEX];
+    }
+    
     tx->rts_retry_limit = IWM_RTS_DFAULT_RETRY_LIMIT;
     
     if (type == IEEE80211_FC0_TYPE_CTL &&
@@ -1754,6 +1783,12 @@ iwm_tx(struct iwm_softc *sc, mbuf_t m, struct ieee80211_node *ni, int ac)
         }
     }
     
+    /* AWDL listener frames go out on its own queue (IwmAwdl::kQueue = 2). */
+    if (sc->sc_awdl_tx_override) {
+        qid = IWM_DQA_INJECT_MONITOR_QUEUE;
+        tid = IWM_MAX_TID_COUNT;
+    }
+    
 #ifdef AIRPORT_VTD
     if (dmaDetaching || qid < 0 || qid >= nitems(sc->txq)) {
         mbuf_freem(m);
@@ -1849,7 +1884,7 @@ iwm_tx(struct iwm_softc *sc, mbuf_t m, struct ieee80211_node *ni, int ac)
         flags |= (IWM_TX_CMD_FLG_ACK | IWM_TX_CMD_FLG_BAR);
     }
     
-    tx->sta_id = IWM_STATION_ID;
+    tx->sta_id = sc->sc_awdl_tx_override ? IWM_MONITOR_STA_ID : IWM_STATION_ID;
     
     if (type == IEEE80211_FC0_TYPE_MGT) {
         if (subtype == IEEE80211_FC0_SUBTYPE_ASSOC_REQ ||
@@ -2244,6 +2279,14 @@ iwm_update_quotas(struct iwm_softc *sc, struct iwm_node *in, int running)
         colors[id] = in->in_phyctxt->color;
         if (running)
             n_ifs[id] = 1;
+    }
+    /* Two-channel AWDL listener: its own binding (PHY 1) gets an equal share. */
+    if (sc->sc_awdl_multi) {
+        id = sc->sc_phyctxt[1].id;
+        if (id < IWM_MAX_BINDINGS) {
+            colors[id] = sc->sc_phyctxt[1].color;
+            n_ifs[id] = 1;
+        }
     }
     
     /*
@@ -3094,6 +3137,13 @@ iwm_newstate_task(void *psc)
             that->iwm_led_blink_stop(sc);
     }
     
+    /*
+     * The AWDL listener leaves the station's binding before anything else in
+     * a state change: iwm_run_stop()/iwm_deauth() may remove that binding.
+     */
+    if (sc->sc_awdl_active)
+        that->iwm_awdl_mac_remove(sc, "state change");
+    
     if (nstate <= ostate) {
         switch (ostate) {
             case IEEE80211_S_RUN:
@@ -3151,8 +3201,13 @@ out:
     if ((sc->sc_flags & IWM_FLAG_SHUTDOWN) == 0) {
         if (err)
             task_add(systq, &sc->init_task);
-        else
+        else {
             sc->sc_newstate(ic, nstate, arg);
+            /* Association changes the AWDL gate's verdict; logged only if it did. */
+            that->iwm_lar_log_gate(sc, "state", false);
+            /* Stage 3a: add the listener once RUN is committed (no-op otherwise). */
+            that->iwm_awdl_mac_update(sc, "state");
+        }
     }
     //        refcnt_rele_wake(&sc->task_refs);
     splx(s);
@@ -3724,9 +3779,24 @@ iwm_stop(struct _ifnet *ifp)
     iwm_del_task(sc, systq, &sc->ba_task);
     iwm_del_task(sc, systq, &sc->mac_ctxt_task);
     iwm_del_task(sc, systq, &sc->chan_ctxt_task);
+    iwm_del_task(sc, systq, &sc->mcc_task);
+    iwm_del_task(sc, sc->sc_nswq, &sc->awdl_task);
     //    KASSERT(sc->task_refs.refs >= 1, "sc->task_refs.refs >= 1");
     //    refcnt_finalize(&sc->task_refs, "iwmstop");
-    
+
+    /* A new firmware run starts without a LAR map or a known AP country. */
+    sc->sc_lar_applied = 0;
+    sc->sc_ap_cc_valid = 0;
+    sc->sc_lar_logged_valid = 0;
+    /* The device reset below takes the listener's MAC, binding, station and queue with it. */
+    timeout_del(&sc->sc_awdl_tx_to);
+    iwm_del_task(sc, sc->sc_nswq, &sc->awdl_tx_task);
+    sc->sc_awdl_active = 0;
+    sc->sc_awdl_sta_active = 0;
+    sc->sc_awdl_multi = 0;
+    sc->sc_awdl_held = 0;
+    itlIwmAwdlChannel = 0;
+
     iwm_stop_device(sc);
     
     /* Reset soft state. */
@@ -3876,7 +3946,6 @@ iwm_ioctl(struct _ifnet *ifp, u_long cmd, caddr_t data)
     return err;
 }
 
-#ifdef IWM_DEBUG
 /*
  * Note: This structure is read from the device with IO accesses,
  * and the reading already does the endian conversion. As it is
@@ -3959,6 +4028,7 @@ struct iwm_umac_error_event_table {
 #define ERROR_START_OFFSET  (1 * sizeof(uint32_t))
 #define ERROR_ELEM_SIZE     (7 * sizeof(uint32_t))
 
+#ifdef IWM_DEBUG
 void ItlIwm::
 iwm_nic_umac_error(struct iwm_softc *sc)
 {
@@ -4003,6 +4073,7 @@ iwm_nic_umac_error(struct iwm_softc *sc)
     XYLog("%s: 0x%08X | isr status reg\n", DEVNAME(sc),
           table.nic_isr_pref);
 }
+#endif /* IWM_DEBUG */
 
 #define IWM_FW_SYSASSERT_CPU_MASK 0xf0000000
 static struct {
@@ -4052,6 +4123,54 @@ iwm_desc_lookup(uint32_t num)
  * I'll just leave it in, just in case e.g. the Intel guys want to
  * help us decipher some "ADVANCED_SYSASSERT" later.
  */
+/*
+ * Release builds too: the error tables' key fields, copied into the softc for
+ * ITLIwmFw* (iwm_fw_error_publish, from iwm_init_task). Runs in the interrupt,
+ * so it only reads device memory and stores; no logging, no allocation.
+ */
+void ItlIwm::
+iwm_fw_error_capture(struct iwm_softc *sc)
+{
+    struct iwm_error_event_table table;
+    struct iwm_umac_error_event_table utable;
+    uint32_t base;
+
+    sc->sc_fw_errors++;
+    sc->sc_fw_err_id = sc->sc_fw_err_blink2 = sc->sc_fw_err_ilink1 = sc->sc_fw_err_ilink2 = 0;
+    sc->sc_fw_err_data1 = sc->sc_fw_err_hcmd = 0;
+    sc->sc_fw_umac_err_id = sc->sc_fw_umac_blink1 = sc->sc_fw_umac_blink2 = sc->sc_fw_umac_cmd = 0;
+    base = sc->sc_uc.uc_error_event_table;
+    if (base >= 0x800000 &&
+        !iwm_read_mem(sc, base, &table, sizeof(table) / sizeof(uint32_t)) && table.valid) {
+        sc->sc_fw_err_id = table.error_id;
+        sc->sc_fw_err_blink2 = table.blink2;
+        sc->sc_fw_err_ilink1 = table.ilink1;
+        sc->sc_fw_err_ilink2 = table.ilink2;
+        sc->sc_fw_err_data1 = table.data1;
+        sc->sc_fw_err_hcmd = table.hcmd;
+    }
+    base = sc->sc_uc.uc_umac_error_event_table;
+    if (base >= 0x800000 &&
+        !iwm_read_mem(sc, base, &utable, sizeof(utable) / sizeof(uint32_t)) && utable.valid) {
+        sc->sc_fw_umac_err_id = utable.error_id;
+        sc->sc_fw_umac_blink1 = utable.blink1;
+        sc->sc_fw_umac_blink2 = utable.blink2;
+        sc->sc_fw_umac_cmd = utable.cmd_header;
+    }
+    /* A listener stage active (or mid-command) when the firmware died: off until the next boot. */
+    sc->sc_fw_err_awdl = sc->sc_awdl_active || sc->sc_awdl_last_op != NULL;
+    if (sc->sc_fw_err_awdl && !sc->sc_awdl_latched) {
+        sc->sc_awdl_latched = 1;
+        sc->sc_awdl_latch_reason = "firmware error while the listener was active";
+    }
+    /* The firmware is gone, and with it the listener's MAC, binding, station and queue. */
+    sc->sc_awdl_active = 0;
+    sc->sc_awdl_sta_active = 0;
+    sc->sc_awdl_multi = 0;
+    sc->sc_fw_err_publish = 1;
+}
+
+#ifdef IWM_DEBUG
 void ItlIwm::
 iwm_nic_error(struct iwm_softc *sc)
 {
@@ -4231,6 +4350,7 @@ iwm_intr(OSObject *arg, IOInterruptEventSource* sender, int count)
     }
     
     if (r1 & IWM_CSR_INT_BIT_SW_ERR) {
+        that->iwm_fw_error_capture(sc);
 #ifdef IWM_DEBUG
         int i;
         
@@ -4962,6 +5082,8 @@ iwm_attach(struct iwm_softc *sc, struct pci_attach_args *pa)
     task_set(&sc->ba_task, iwm_ba_task, sc, "ba_task");
     task_set(&sc->mac_ctxt_task, iwm_mac_ctxt_task, sc, "mac_ctxt_task");
     task_set(&sc->chan_ctxt_task, iwm_chan_ctxt_task, sc, "chan_ctxt_task");
+    task_set(&sc->mcc_task, iwm_mcc_task, sc, "mcc_task");
+    iwm_awdl_attach(sc);
     
     ic->ic_node_alloc = iwm_node_alloc;
     ic->ic_bgscan_start = iwm_bgscan;
@@ -5039,6 +5161,9 @@ iwm_init_task(void *arg1)
     int s = splnet();
     int generation = sc->sc_generation;
     int fatal = (sc->sc_flags & (IWM_FLAG_HW_ERR | IWM_FLAG_RFKILL));
+    
+    if (sc->sc_fw_err_publish)
+        that->iwm_fw_error_publish(sc);
     
     //    rw_enter_write(&sc->ioctl_rwl);
     if (generation != sc->sc_generation) {
@@ -5123,8 +5248,11 @@ iwm_chan_ctxt_task(void *arg)
     }
     
     int chains = that->iwm_mimo_enabled(sc) ? 2 : 1;
+    /* The listener is out of the binding while the PHY may be removed and re-added. */
+    that->iwm_awdl_hold(sc, true, "PHY update");
     err = that->iwm_phy_ctxt_update(sc, in->in_phyctxt, in->in_ni.ni_chan,
                                  chains, chains, 0);
+    that->iwm_awdl_hold(sc, false, "PHY update");
     if (err) {
         XYLog("%s: failed to update PHY\n",
               __FUNCTION__);

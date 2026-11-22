@@ -140,6 +140,13 @@ iwm_get_channel_width(struct ieee80211com *ic, struct ieee80211_channel *c)
     if (ic->ic_bss == NULL || ic->ic_state < IEEE80211_S_ASSOC) {
         return ret;
     }
+    /*
+     * The station's width applies only to the station's channel. Another
+     * channel (the AWDL listener's PHY 1) is 20 MHz: never the station's
+     * width or control position on a different primary.
+     */
+    if (c != ic->ic_bss->ni_chan)
+        return ret;
     switch (ic->ic_bss->ni_chw) {
         case IEEE80211_CHAN_WIDTH_20_NOHT:
         case IEEE80211_CHAN_WIDTH_20:

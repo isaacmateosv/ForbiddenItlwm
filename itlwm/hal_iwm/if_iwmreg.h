@@ -2338,7 +2338,10 @@ struct iwm_calib_res_notif_phy_db {
 #define IWM_NVM_CHANNEL_IBSS    (1 << 1)
 #define IWM_NVM_CHANNEL_ACTIVE    (1 << 3)
 #define IWM_NVM_CHANNEL_RADAR    (1 << 4)
-#define IWM_NVM_CHANNEL_DFS    (1 << 7)
+#define IWM_NVM_CHANNEL_INDOOR_ONLY    (1 << 5)
+#define IWM_NVM_CHANNEL_GO_CONCURRENT    (1 << 6)
+#define IWM_NVM_CHANNEL_DFS    (1 << 7)    /* iwlwifi: NVM_CHANNEL_UNIFORM, not radar */
+#define IWM_NVM_CHANNEL_UNIFORM    IWM_NVM_CHANNEL_DFS
 #define IWM_NVM_CHANNEL_WIDE    (1 << 8)
 #define IWM_NVM_CHANNEL_40MHZ    (1 << 9)
 #define IWM_NVM_CHANNEL_80MHZ    (1 << 10)

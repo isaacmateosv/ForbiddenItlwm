@@ -61,6 +61,8 @@ itlwm/hal_iwm/io.cpp
 itlwm/hal_iwm/rx.cpp
 itlwm/hal_iwm/coex.cpp
 itlwm/hal_iwm/tx.cpp
+itlwm/hal_iwm/lar.cpp
+itlwm/hal_iwm/awdl.cpp
 itlwm/hal_iwm/hw.cpp
 itlwm/hal_iwn/ItlIwn.cpp
 itlwm/hal_iwm/phy.cpp

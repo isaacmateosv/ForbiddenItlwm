@@ -5842,7 +5842,9 @@ static bool awdlWant149;
 static unsigned awdlFixedChannel = 6;
 static char awdlCountry[3] = "ZZ";
 static int awdlBtCoexRequest = -1;
-unsigned itlAWDLFixedChannel() { return awdlFixedChannel; }
+// hal_iwm's listener channel while it is active (awdl.cpp); 0 leaves iwx's own value.
+extern unsigned itlIwmAwdlChannel;
+unsigned itlAWDLFixedChannel() { return itlIwmAwdlChannel ? itlIwmAwdlChannel : awdlFixedChannel; }
 static bool awdlSyncProbe;
 static bool awdlSyncTrain;
 static bool awdlFastProbe;
@@ -5882,6 +5884,9 @@ static uint32_t awdlTx80Requested, awdlTx80Completed, awdlTx80Reported, awdlTx80
 static unsigned awdlTx80ConsecutiveMisses;
 unsigned itlAWDLChannelClass()
 {
+    // hal_iwm's listener is always 20 MHz.
+    if (itlIwmAwdlChannel)
+        return 0;
     // The listener beside Wi-Fi: 80 MHz is advertised only while its own context really is at 80 MHz on 149
     // and no move is pending.
     if (awdlCoexMultiActive && awdlCoexOwnWidth == 80 && !awdlCoexMovePending &&

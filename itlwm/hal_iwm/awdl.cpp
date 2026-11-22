@@ -1,0 +1,1080 @@
+/*
+ * This program is free software; you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation; either version 2 of the License, or
+ * (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU General Public License for more details.
+ */
+
+/*
+ * Stage 3a: an AWDL listener MAC context beside the station, in the station's
+ * binding (same channel), with no station, queue or TX of its own. Off unless
+ * the boot-arg -iwmawdlmac is set.
+ *
+ * Order rules (a MAC still bound when its binding goes is a firmware assert):
+ *   add:    MAC_CONTEXT ADD (id 1)   -> BINDING MODIFY macs = {station, listener}
+ *   remove: BINDING MODIFY macs = {station} -> MAC_CONTEXT REMOVE (id 1)
+ * Removal happens before anything else at the start of every state change, at
+ * the start of a PHY update, and whenever the gate stops allowing the
+ * station's channel. Adds run only on sc_nswq (serialized with
+ * iwm_newstate_task); sc_awdl_lock covers chan_ctxt_task, which runs on systq.
+ * Any firmware error while the listener is active, or any listener command
+ * failure, latches it off until the next boot.
+ *
+ * Everything is published to the IORegistry root as ITLIwmAwdl* and ITLIwmFw*;
+ * log lines start with "itlwm: AWDL:" or "itlwm: FW:".
+ */
+
+#include "ItlIwm.hpp"
+#include "iwm_awdl.h"
+#include <pexpert/pexpert.h>
+#include <kern/clock.h>
+#include "rs.h"
+#include <AWDLDataFrame.hpp>
+#include <AWDLServiceMerge.hpp>
+
+/* The peer's service records across its frames (iwx: awdlServiceCache). One HAL instance, RX in the gate. */
+static ItlAWDL::PeerServiceCache iwm_awdl_service_cache;
+
+/* One AWDL data frame for awdl0, with the four zero bytes after it awdl0 expects (RX is in the gate). */
+static uint8_t iwm_awdl_data_buf[2304 + 4];
+
+/*
+ * The listener's channel for the Airport layer's frame builders
+ * (itlAWDLFixedChannel()/itlAWDLChannelClass() in ItlIwx.cpp read it).
+ * 0 while iwm's listener isn't active.
+ */
+unsigned itlIwmAwdlChannel;
+
+extern IOReturn itlAWDLBuildSyncProbe(IOEthernetController *, mbuf_t *, uint64_t);
+extern IOReturn itlAWDLReceiveAction(IOEthernetController *, mbuf_t, size_t, uint32_t, int32_t);
+extern void itlAWDLObserveData(IOEthernetController *, const uint8_t *, size_t);
+extern bool itlAWDLServiceTransmit(IOEthernetController *);
+extern IOReturn itlAWDLBuildTransmit(IOEthernetController *, mbuf_t *);
+extern unsigned itlAWDLTransmitQueued(IOEthernetController *);
+
+/*
+ * iwm_send_cmd() returns ENOSPC when the command ring's current slot is still
+ * busy with an earlier command: nothing was sent. That happens during a
+ * reassociation storm and is transient, so every listener command retries it
+ * (10 tries, 2 ms apart) before it counts as a failure. Task context only,
+ * never inside the gate (the gate's lambdas below send no commands).
+ */
+#define IWM_AWDL_RETRY(expr) ({                                         \
+        int _awdl_err;                                                  \
+        for (int _awdl_try = 0;; _awdl_try++) {                         \
+            _awdl_err = (expr);                                         \
+            if (_awdl_err != ENOSPC || _awdl_try >= 9)                  \
+                break;                                                  \
+            sc->sc_awdl_cmd_retries++;                                  \
+            IOSleep(2);                                                 \
+        }                                                               \
+        _awdl_err; })
+#define iwm_send_cmd_pdu(...)           IWM_AWDL_RETRY(this->iwm_send_cmd_pdu(__VA_ARGS__))
+#define iwm_send_cmd_pdu_status(...)    IWM_AWDL_RETRY(this->iwm_send_cmd_pdu_status(__VA_ARGS__))
+#define iwm_update_quotas(...)          IWM_AWDL_RETRY(this->iwm_update_quotas(__VA_ARGS__))
+#define iwm_flush_tx_path(...)          IWM_AWDL_RETRY(this->iwm_flush_tx_path(__VA_ARGS__))
+#define iwm_phy_ctxt_update(...)        IWM_AWDL_RETRY(this->iwm_phy_ctxt_update(__VA_ARGS__))
+
+static uint64_t
+iwm_awdl_uptime_us()
+{
+    uint64_t ns;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+    return ns / 1000;
+}
+
+static uint8_t
+iwm_awdl_ucode_ac(int ac)
+{
+    /* Same mapping as mac80211.cpp's iwm_mvm_mac80211_ac_to_ucode_ac(). */
+    static const uint8_t map[] = { IWM_AC_BE, IWM_AC_BK, IWM_AC_VI, IWM_AC_VO };
+    return map[ac];
+}
+
+static unsigned
+iwm_awdl_station_channel(struct ieee80211com *ic)
+{
+    struct ieee80211_node *ni = ic->ic_bss;
+    if (ic->ic_state != IEEE80211_S_RUN || !ni || !ni->ni_chan || ni->ni_chan == IEEE80211_CHAN_ANYC)
+        return 0;
+    return ieee80211_chan2ieee(ic, ni->ni_chan);
+}
+
+void ItlIwm::
+iwm_awdl_attach(struct iwm_softc *sc)
+{
+    int dummy;
+    sc->sc_awdl_enabled = PE_parse_boot_argn("-iwmawdlmac", &dummy, sizeof(dummy)) ? 1 : 0;
+    /* 3c needs 3b, and both need 3a. RX hand-off to awdl0 comes with the listener. */
+    sc->sc_awdl_tx_enabled = sc->sc_awdl_enabled && PE_parse_boot_argn("-iwmawdltx", &dummy, sizeof(dummy));
+    sc->sc_awdl_sta_enabled = sc->sc_awdl_enabled &&
+        (sc->sc_awdl_tx_enabled || PE_parse_boot_argn("-iwmawdlsta", &dummy, sizeof(dummy)));
+    sc->sc_awdl_rx_forward = sc->sc_awdl_enabled;
+    /* The same flag iwx parses: macOS's peer manager needs the peer's whole service set in each frame. */
+    sc->sc_awdl_svcmerge = sc->sc_awdl_enabled && PE_parse_boot_argn("-itlawdlsvcmerge", &dummy, sizeof(dummy));
+    /* Two-channel mode: the listener on PHY 1 when the station isn't on an allowed AWDL channel. */
+    sc->sc_awdl_multi_enabled = sc->sc_awdl_sta_enabled &&
+        PE_parse_boot_argn("-iwmawdlmulti", &dummy, sizeof(dummy));
+    timeout_set(&sc->sc_awdl_tx_to, iwm_awdl_tx_timeout, sc);
+    task_set(&sc->awdl_tx_task, iwm_awdl_tx_task, sc, "awdl_tx_task");
+    sc->sc_awdl_lock = IOLockAlloc();
+    if (!sc->sc_awdl_lock)
+        sc->sc_awdl_enabled = 0;
+    task_set(&sc->awdl_task, iwm_awdl_task, sc, "awdl_task");
+    if (sc->sc_awdl_enabled)
+        IOLog("itlwm: AWDL: listener enabled: station/queue %d, TX %d, RX to awdl0 %d, two-channel %d\n",
+              sc->sc_awdl_sta_enabled, sc->sc_awdl_tx_enabled, sc->sc_awdl_rx_forward, sc->sc_awdl_multi_enabled);
+    iwm_awdl_publish(sc);
+}
+
+void ItlIwm::
+iwm_awdl_detach(struct iwm_softc *sc)
+{
+    if (sc->sc_awdl_lock) {
+        IOLockFree(sc->sc_awdl_lock);
+        sc->sc_awdl_lock = NULL;
+    }
+}
+
+/* MAC_CONTEXT_CMD for the listener: ADD/MODIFY fill it, REMOVE sends only id and action. */
+int ItlIwm::
+iwm_awdl_mac_cmd(struct iwm_softc *sc, uint32_t action)
+{
+    struct ieee80211com *ic = &sc->sc_ic;
+    struct iwm_mac_ctx_cmd cmd;
+    int i;
+
+    memset(&cmd, 0, sizeof(cmd));
+    cmd.id_and_color = htole32(IWM_FW_CMD_ID_AND_COLOR(IwmAwdl::kListenerMacId, 0));
+    cmd.action = htole32(action);
+    if (action != IWM_FW_CTXT_ACTION_REMOVE) {
+        /* The listener's own channel decides its band, not the station's. */
+        const bool is2g = sc->sc_awdl_want_ch && sc->sc_awdl_want_ch <= 14;
+        cmd.mac_type = htole32(IWM_FW_MAC_TYPE_LISTENER);
+        cmd.tsf_id = htole32(IWM_TSF_ID_B);
+        if (sc->sc_awdl_addr_known)
+            memcpy(cmd.node_addr, sc->sc_awdl_addr, sizeof(cmd.node_addr));
+        else
+            IwmAwdl::listenerAddress(ic->ic_myaddr, cmd.node_addr);
+        memcpy(cmd.bssid_addr, IwmAwdl::kAwdlBssid, sizeof(cmd.bssid_addr));
+        /* ACK rates: OFDM 6/12/24 on both bands; CCK 1/2/5.5/11 only on 2.4 GHz. */
+        cmd.cck_rates = htole32(is2g ? 0x0f : 0);
+        cmd.ofdm_rates = htole32(0x15);
+        /* EDCA as iwm_mac_ctxt_cmd_common() fills it (Linux fills it for its LISTENER too). */
+#define IWM_AWDL_EXP2(x)    ((1 << (x)) - 1)
+        for (i = 0; i < EDCA_NUM_AC; i++) {
+            struct ieee80211_edca_ac_params *ac = &ic->ic_edca_ac[i];
+            uint8_t ucode_ac = iwm_awdl_ucode_ac(i);
+            cmd.ac[ucode_ac].cw_min = htole16(IWM_AWDL_EXP2(ac->ac_ecwmin));
+            cmd.ac[ucode_ac].cw_max = htole16(IWM_AWDL_EXP2(ac->ac_ecwmax));
+            cmd.ac[ucode_ac].aifsn = ac->ac_aifsn;
+            cmd.ac[ucode_ac].fifos_mask = (1 << iwm_ac_to_tx_fifo[i]);
+            cmd.ac[ucode_ac].edca_txop = htole16(ac->ac_txoplimit * 32);
+        }
+#undef IWM_AWDL_EXP2
+        /*
+         * Same channel as the station: group frames only, no promiscuous receive
+         * (it would take the station's frames). On its own channel (PHY 1) the
+         * listener also needs AWDL's unicast data, so promiscuous there, as iwx.
+         */
+        cmd.filter_flags = htole32(sc->sc_awdl_want_multi ?
+            (IWM_MAC_FILTER_IN_PROMISC | IWM_MAC_FILTER_IN_CONTROL_AND_MGMT | IWM_MAC_FILTER_ACCEPT_GRP) :
+            IWM_MAC_FILTER_ACCEPT_GRP);
+    }
+    return iwm_send_cmd_pdu(sc, IWM_MAC_CONTEXT_CMD, 0, sizeof(cmd), &cmd);
+}
+
+/* BINDING_CONTEXT_CMD MODIFY of the station's binding, with or without the listener in macs[1]. */
+int ItlIwm::
+iwm_awdl_binding_cmd(struct iwm_softc *sc, bool with_listener)
+{
+    struct ieee80211com *ic = &sc->sc_ic;
+    struct iwm_node *in = (struct iwm_node *)ic->ic_bss;
+    struct iwm_phy_ctxt *phyctxt = in ? in->in_phyctxt : NULL;
+    struct iwm_binding_cmd cmd;
+    uint32_t status;
+    size_t len;
+    int i, err;
+
+    if (!phyctxt || !phyctxt->channel)
+        return EINVAL;
+    memset(&cmd, 0, sizeof(cmd));
+    cmd.id_and_color = htole32(IWM_FW_CMD_ID_AND_COLOR(phyctxt->id, phyctxt->color));
+    cmd.action = htole32(IWM_FW_CTXT_ACTION_MODIFY);
+    cmd.phy = htole32(IWM_FW_CMD_ID_AND_COLOR(phyctxt->id, phyctxt->color));
+    cmd.macs[0] = htole32(IWM_FW_CMD_ID_AND_COLOR(in->in_id, in->in_color));
+    for (i = 1; i < IWM_MAX_MACS_IN_BINDING; i++)
+        cmd.macs[i] = htole32(IWM_FW_CTXT_INVALID);
+    if (with_listener)
+        cmd.macs[1] = htole32(IWM_FW_CMD_ID_AND_COLOR(IwmAwdl::kListenerMacId, 0));
+    /* lmac_id and length exactly as iwm_binding_cmd(). */
+    if (IEEE80211_IS_CHAN_2GHZ(phyctxt->channel) ||
+        !isset(sc->sc_enabled_capa, IWM_UCODE_TLV_CAPA_CDB_SUPPORT))
+        cmd.lmac_id = htole32(IWM_LMAC_24G_INDEX);
+    else
+        cmd.lmac_id = htole32(IWM_LMAC_5G_INDEX);
+    if (isset(sc->sc_enabled_capa, IWM_UCODE_TLV_CAPA_BINDING_CDB_SUPPORT))
+        len = sizeof(cmd);
+    else
+        len = sizeof(struct iwm_binding_cmd_v1);
+    status = 0;
+    err = iwm_send_cmd_pdu_status(sc, IWM_BINDING_CONTEXT_CMD, len, &cmd, &status);
+    if (err == 0 && status != 0)
+        err = EIO;
+    return err;
+}
+
+/* BINDING_CONTEXT_CMD ADD/REMOVE of PHY 1 with only the listener in it (two-channel mode). */
+int ItlIwm::
+iwm_awdl_own_binding_cmd(struct iwm_softc *sc, uint32_t action)
+{
+    struct iwm_phy_ctxt *phyctxt = &sc->sc_phyctxt[1];
+    struct iwm_binding_cmd cmd;
+    uint32_t status;
+    size_t len;
+    int i, err;
+
+    if (!phyctxt->channel)
+        return EINVAL;
+    memset(&cmd, 0, sizeof(cmd));
+    cmd.id_and_color = htole32(IWM_FW_CMD_ID_AND_COLOR(phyctxt->id, phyctxt->color));
+    cmd.action = htole32(action);
+    cmd.phy = htole32(IWM_FW_CMD_ID_AND_COLOR(phyctxt->id, phyctxt->color));
+    for (i = 0; i < IWM_MAX_MACS_IN_BINDING; i++)
+        cmd.macs[i] = htole32(IWM_FW_CTXT_INVALID);
+    if (action != IWM_FW_CTXT_ACTION_REMOVE)
+        cmd.macs[0] = htole32(IWM_FW_CMD_ID_AND_COLOR(IwmAwdl::kListenerMacId, 0));
+    if (IEEE80211_IS_CHAN_2GHZ(phyctxt->channel) ||
+        !isset(sc->sc_enabled_capa, IWM_UCODE_TLV_CAPA_CDB_SUPPORT))
+        cmd.lmac_id = htole32(IWM_LMAC_24G_INDEX);
+    else
+        cmd.lmac_id = htole32(IWM_LMAC_5G_INDEX);
+    len = isset(sc->sc_enabled_capa, IWM_UCODE_TLV_CAPA_BINDING_CDB_SUPPORT) ? sizeof(cmd) :
+        sizeof(struct iwm_binding_cmd_v1);
+    status = 0;
+    err = iwm_send_cmd_pdu_status(sc, IWM_BINDING_CONTEXT_CMD, len, &cmd, &status);
+    if (err == 0 && status != 0)
+        err = EIO;
+    return err;
+}
+
+/* Where the listener should be now (IwmAwdl::choosePlacement); channel 0 = nowhere. */
+void ItlIwm::
+iwm_awdl_place(struct iwm_softc *sc, unsigned *channel, bool *multi)
+{
+    const unsigned st = iwm_awdl_station_channel(&sc->sc_ic);
+    if (!st) {
+        *channel = 0;
+        *multi = false;
+        return;
+    }
+    const IwmAwdl::Placement pl = IwmAwdl::choosePlacement(st,
+        iwm_lar_awdl_refusal(sc, 6, NULL), iwm_lar_awdl_refusal(sc, 44, NULL),
+        iwm_lar_awdl_refusal(sc, 149, NULL), iwm_lar_awdl_refusal(sc, st, NULL),
+        sc->sc_awdl_multi_enabled != 0);
+    *channel = pl.channel;
+    *multi = pl.multi;
+}
+
+static void
+iwm_awdl_latch(struct iwm_softc *sc, const char *reason)
+{
+    if (!sc->sc_awdl_latched) {
+        sc->sc_awdl_latched = 1;
+        sc->sc_awdl_latch_reason = reason;
+        IOLog("itlwm: AWDL: listener latched off until the next boot: %s\n", reason);
+    }
+}
+
+/*
+ * Stage 3b, as Linux's snif station: queue 2 mapped to the BE FIFO first, then
+ * ADD_STA sta 2 (general purpose, listener's MAC, any address, queue 2).
+ * Called with sc_awdl_lock held, after the listener is bound.
+ */
+int ItlIwm::
+iwm_awdl_sta_add(struct iwm_softc *sc)
+{
+    struct iwm_add_sta_cmd cmd;
+    uint32_t status;
+    size_t cmdsize;
+    int err;
+
+    iwm_reset_tx_ring(sc, &sc->txq[IwmAwdl::kQueue]);
+    sc->sc_awdl_last_op = "queue-enable";
+    /*
+     * iwm_enable_txq() writes SCD registers and asserts the NIC lock, as in
+     * iwm_init_hw() and the BA task. The only call here that needs it: every
+     * other callee in this file sends firmware commands, which don't.
+     */
+    for (int attempt = 0;; attempt++) {
+        if (!iwm_nic_lock(sc))
+            return EBUSY;
+        err = iwm_enable_txq(sc, IwmAwdl::kStaId, IwmAwdl::kQueue, iwm_ac_to_tx_fifo[EDCA_AC_BE], 0,
+                             IWM_MAX_TID_COUNT, 0);
+        iwm_nic_unlock(sc);
+        /* The retry sleeps with the NIC lock released. */
+        if (err != ENOSPC || attempt >= 9)
+            break;
+        sc->sc_awdl_cmd_retries++;
+        IOSleep(2);
+    }
+    if (err)
+        return err;
+    memset(&cmd, 0, sizeof(cmd));
+    cmd.sta_id = IwmAwdl::kStaId;
+    if (isset(sc->sc_ucode_api, IWM_UCODE_TLV_API_STA_TYPE))
+        cmd.station_type = IWM_STA_GENERAL_PURPOSE;
+    cmd.mac_id_n_color = htole32(IWM_FW_CMD_ID_AND_COLOR(IwmAwdl::kListenerMacId, 0));
+    IEEE80211_ADDR_COPY(&cmd.addr, etheranyaddr);
+    cmd.tfd_queue_msk = htole32(1 << IwmAwdl::kQueue);
+    cmd.tid_disable_tx = htole16(0xffff);
+    cmd.station_flags_msk = htole32(IWM_STA_FLG_FAT_EN_MSK | IWM_STA_FLG_MIMO_EN_MSK);
+    cmdsize = isset(sc->sc_ucode_api, IWM_UCODE_TLV_API_STA_TYPE) ? sizeof(cmd) :
+        sizeof(struct iwm_add_sta_cmd_v7);
+    status = IWM_ADD_STA_SUCCESS;
+    sc->sc_awdl_last_op = "sta-add";
+    err = iwm_send_cmd_pdu_status(sc, IWM_ADD_STA, cmdsize, &cmd, &status);
+    if (!err && (status & IWM_ADD_STA_STATUS_MASK) != IWM_ADD_STA_SUCCESS)
+        err = EIO;
+    if (err) {
+        struct iwm_scd_txq_cfg_cmd q = {};
+        q.scd_queue = IwmAwdl::kQueue;
+        q.enable = IWM_SCD_CFG_DISABLE_QUEUE;
+        q.sta_id = IwmAwdl::kStaId;
+        q.tid = IWM_MAX_TID_COUNT;
+        (void)iwm_send_cmd_pdu(sc, IWM_SCD_QUEUE_CFG, 0, sizeof(q), &q);
+        return err;
+    }
+    sc->sc_awdl_sta_active = 1;
+    return 0;
+}
+
+/* Queue 2 flushed, station 2 removed, queue 2 disabled, ring reset. Before the unbind. */
+void ItlIwm::
+iwm_awdl_sta_remove(struct iwm_softc *sc)
+{
+    const int gen = sc->sc_generation;
+    struct iwm_rm_sta_cmd rm;
+    struct iwm_scd_txq_cfg_cmd q = {};
+    int err;
+
+    if (!sc->sc_awdl_sta_active)
+        return;
+    sc->sc_awdl_last_op = "queue-flush";
+    err = iwm_flush_tx_path(sc, 1 << IwmAwdl::kQueue);
+    if (err && gen == sc->sc_generation)
+        IOLog("itlwm: AWDL: flush of queue %d failed: %d\n", IwmAwdl::kQueue, err);
+    if (gen == sc->sc_generation) {
+        memset(&rm, 0, sizeof(rm));
+        rm.sta_id = IwmAwdl::kStaId;
+        sc->sc_awdl_last_op = "sta-remove";
+        err = iwm_send_cmd_pdu(sc, IWM_REMOVE_STA, 0, sizeof(rm), &rm);
+        if (err && gen == sc->sc_generation) {
+            sc->sc_awdl_last_err = err;
+            iwm_awdl_latch(sc, "REMOVE_STA (listener) failed");
+        }
+    }
+    if (gen == sc->sc_generation) {
+        q.scd_queue = IwmAwdl::kQueue;
+        q.enable = IWM_SCD_CFG_DISABLE_QUEUE;
+        q.sta_id = IwmAwdl::kStaId;
+        q.tid = IWM_MAX_TID_COUNT;
+        sc->sc_awdl_last_op = "queue-disable";
+        (void)iwm_send_cmd_pdu(sc, IWM_SCD_QUEUE_CFG, 0, sizeof(q), &q);
+    }
+    iwm_reset_tx_ring(sc, &sc->txq[IwmAwdl::kQueue]);
+    sc->sc_awdl_sta_active = 0;
+}
+
+/*
+ * Called with sc_awdl_lock held, with sc_awdl_want_ch/want_multi set.
+ * Same channel: MAC ADD -> station's binding MODIFY {station, listener}.
+ * Two-channel:  PHY 1 to the channel (20 MHz) -> MAC ADD -> BINDING ADD (PHY 1)
+ *               -> TIME_QUOTA {station, listener} (64-byte v2, equal shares).
+ * Then station 2 and queue 2. Any failure unwinds in reverse and latches off.
+ */
+int ItlIwm::
+iwm_awdl_mac_add(struct iwm_softc *sc)
+{
+    struct ieee80211com *ic = &sc->sc_ic;
+    struct iwm_node *in = (struct iwm_node *)ic->ic_bss;
+    const int gen = sc->sc_generation;
+    const unsigned ch = sc->sc_awdl_want_ch;
+    const bool multi = sc->sc_awdl_want_multi != 0;
+    int err;
+    int stage = 0;  /* 1 MAC added, 2 bound, 3 quota includes it */
+    const char *what = NULL;
+
+    if (!ch || ch > IEEE80211_CHAN_MAX || !ic->ic_channels[ch].ic_freq)
+        return EINVAL;
+    if (multi) {
+        sc->sc_awdl_last_op = "phy1";
+        err = iwm_phy_ctxt_update(sc, &sc->sc_phyctxt[1], &ic->ic_channels[ch], 1, 1, 0);
+        if (gen != sc->sc_generation)
+            goto cancelled;
+        if (err) {
+            sc->sc_awdl_phy_err++;
+            what = "PHY 1 update failed";
+            goto fail;
+        }
+    }
+    sc->sc_awdl_last_op = "mac-add";
+    err = iwm_awdl_mac_cmd(sc, IWM_FW_CTXT_ACTION_ADD);
+    if (gen != sc->sc_generation)
+        goto cancelled;
+    if (err) {
+        what = "MAC_CONTEXT ADD failed";
+        goto fail;
+    }
+    stage = 1;
+    sc->sc_awdl_last_op = "bind";
+    err = multi ? iwm_awdl_own_binding_cmd(sc, IWM_FW_CTXT_ACTION_ADD) : iwm_awdl_binding_cmd(sc, true);
+    if (gen != sc->sc_generation)
+        goto cancelled;
+    if (err) {
+        what = multi ? "BINDING ADD (PHY 1) failed" : "BINDING MODIFY (add) failed";
+        goto fail;
+    }
+    stage = 2;
+    if (multi) {
+        sc->sc_awdl_multi = 1;
+        sc->sc_awdl_last_op = "quota";
+        err = iwm_update_quotas(sc, in, 1);
+        sc->sc_awdl_quota_sends++;
+        if (gen != sc->sc_generation)
+            goto cancelled;
+        if (err) {
+            sc->sc_awdl_quota_err++;
+            what = "TIME_QUOTA (two bindings) failed";
+            goto fail;
+        }
+        stage = 3;
+    }
+    if (sc->sc_awdl_sta_enabled) {
+        err = iwm_awdl_sta_add(sc);
+        if (gen != sc->sc_generation)
+            goto cancelled;
+        if (err) {
+            what = "listener station/queue add failed";
+            goto fail;
+        }
+    }
+    sc->sc_awdl_last_op = NULL;
+    sc->sc_awdl_last_err = 0;
+    sc->sc_awdl_active = 1;
+    sc->sc_awdl_generation = gen;
+    sc->sc_awdl_channel = ch;
+    sc->sc_awdl_adds++;
+    itlIwmAwdlChannel = ch;
+    IOLog("itlwm: AWDL: listener added on channel %u (%s, station %d)\n", ch,
+          multi ? "own PHY and binding, quota split" : "station's binding", sc->sc_awdl_sta_active);
+    if (sc->sc_awdl_tx_enabled && sc->sc_awdl_sta_active)
+        timeout_add_msec(&sc->sc_awdl_tx_to, IwmAwdl::kTxIntervalMs);
+    return 0;
+
+fail:
+    sc->sc_awdl_last_err = err;
+    IOLog("itlwm: AWDL: %s: %d; unwinding\n", what, err);
+    if (stage >= 3 || (stage >= 2 && multi)) {
+        sc->sc_awdl_multi = 0;
+        sc->sc_awdl_last_op = "quota";
+        (void)iwm_update_quotas(sc, in, 1);
+    }
+    if (stage >= 2) {
+        sc->sc_awdl_last_op = "unbind";
+        if (multi)
+            (void)iwm_awdl_own_binding_cmd(sc, IWM_FW_CTXT_ACTION_REMOVE);
+        else
+            (void)iwm_awdl_binding_cmd(sc, false);
+    }
+    if (stage >= 1) {
+        sc->sc_awdl_last_op = "mac-remove";
+        (void)iwm_awdl_mac_cmd(sc, IWM_FW_CTXT_ACTION_REMOVE);
+    }
+    sc->sc_awdl_multi = 0;
+    sc->sc_awdl_last_op = NULL;
+    iwm_awdl_latch(sc, what);
+    return err;
+cancelled:
+    sc->sc_awdl_multi = 0;
+    sc->sc_awdl_last_op = NULL;
+    return ECANCELED;
+}
+
+/* Removes the listener if it is in the firmware. Takes sc_awdl_lock. */
+void ItlIwm::
+iwm_awdl_mac_remove(struct iwm_softc *sc, const char *why)
+{
+    int err;
+
+    if (!sc->sc_awdl_lock)
+        return;
+    IOLockLock(sc->sc_awdl_lock);
+    if (!sc->sc_awdl_active) {
+        IOLockUnlock(sc->sc_awdl_lock);
+        return;
+    }
+    if (sc->sc_awdl_generation != sc->sc_generation) {
+        /* The firmware restarted: nothing of the listener is left in it. */
+        timeout_del(&sc->sc_awdl_tx_to);
+        itlIwmAwdlChannel = 0;
+        sc->sc_awdl_sta_active = 0;
+        sc->sc_awdl_multi = 0;
+        sc->sc_awdl_active = 0;
+        IOLockUnlock(sc->sc_awdl_lock);
+        iwm_awdl_publish(sc);
+        return;
+    }
+    const int gen = sc->sc_generation;
+    timeout_del(&sc->sc_awdl_tx_to);
+    itlIwmAwdlChannel = 0;
+    /* Queue 2 and station 2 go first: nothing may still reference the listener when it's unbound. */
+    iwm_awdl_sta_remove(sc);
+    if (sc->sc_awdl_multi) {
+        /* The quota stops naming PHY 1's binding before that binding goes. */
+        sc->sc_awdl_multi = 0;
+        if (gen == sc->sc_generation) {
+            sc->sc_awdl_last_op = "quota";
+            err = iwm_update_quotas(sc, (struct iwm_node *)sc->sc_ic.ic_bss, 1);
+            sc->sc_awdl_quota_sends++;
+            if (err && gen == sc->sc_generation) {
+                sc->sc_awdl_quota_err++;
+                sc->sc_awdl_last_err = err;
+                iwm_awdl_latch(sc, "TIME_QUOTA (station only) failed");
+            }
+        }
+        if (gen == sc->sc_generation) {
+            sc->sc_awdl_last_op = "unbind";
+            err = iwm_awdl_own_binding_cmd(sc, IWM_FW_CTXT_ACTION_REMOVE);
+            if (err && gen == sc->sc_generation) {
+                sc->sc_awdl_last_err = err;
+                iwm_awdl_latch(sc, "BINDING REMOVE (PHY 1) failed");
+            }
+        }
+    } else {
+        sc->sc_awdl_last_op = "unbind";
+        err = iwm_awdl_binding_cmd(sc, false);
+        if (err && gen == sc->sc_generation) {
+            sc->sc_awdl_last_err = err;
+            IOLog("itlwm: AWDL: BINDING MODIFY (remove listener) failed: %d\n", err);
+            iwm_awdl_latch(sc, "BINDING MODIFY (remove) failed");
+        }
+    }
+    if (gen == sc->sc_generation) {
+        /* Removed even after a failed unbind: a MAC left behind would outlive the station. */
+        sc->sc_awdl_last_op = "mac-remove";
+        err = iwm_awdl_mac_cmd(sc, IWM_FW_CTXT_ACTION_REMOVE);
+        if (err && gen == sc->sc_generation) {
+            sc->sc_awdl_last_err = err;
+            IOLog("itlwm: AWDL: MAC_CONTEXT REMOVE (listener) failed: %d\n", err);
+            iwm_awdl_latch(sc, "MAC_CONTEXT REMOVE failed");
+        }
+    }
+    sc->sc_awdl_last_op = NULL;
+    sc->sc_awdl_active = 0;
+    sc->sc_awdl_removes++;
+    IOLog("itlwm: AWDL: listener MAC removed (%s)\n", why);
+    IOLockUnlock(sc->sc_awdl_lock);
+    iwm_awdl_publish(sc);
+}
+
+/* Adds or removes the listener as the current state wants. On sc_nswq or in newstate_task only. */
+void ItlIwm::
+iwm_awdl_mac_update(struct iwm_softc *sc, const char *why)
+{
+    struct ieee80211com *ic = &sc->sc_ic;
+    const unsigned ch = iwm_awdl_station_channel(ic);
+    IwmAwdl::MacInput in = {};
+
+    in.enabled = sc->sc_awdl_enabled != 0;
+    in.latched = sc->sc_awdl_latched != 0;
+    in.held = sc->sc_awdl_held != 0;
+    in.shutdown = (sc->sc_flags & IWM_FLAG_SHUTDOWN) != 0;
+    in.run = ch != 0;
+    in.binding = (sc->sc_flags & IWM_FLAG_BINDING_ACTIVE) != 0;
+    unsigned want = 0;
+    bool wantMulti = false;
+    if (ch)
+        iwm_awdl_place(sc, &want, &wantMulti);
+    /* No channel the gate allows (and, without -iwmawdlmulti, not the station's): the gate bit. */
+    in.gateRefusal = (ch && !want) ? 1 : 0;
+    const uint32_t skip = IwmAwdl::macSkip(in);
+    sc->sc_awdl_skip = skip;
+
+    if (skip || (sc->sc_awdl_active &&
+                 (sc->sc_awdl_channel != want || (sc->sc_awdl_multi != 0) != wantMulti))) {
+        iwm_awdl_mac_remove(sc, why);
+    } else if (!sc->sc_awdl_active && sc->sc_awdl_lock) {
+        IOLockLock(sc->sc_awdl_lock);
+        if (!sc->sc_awdl_active && !sc->sc_awdl_held) {
+            sc->sc_awdl_want_ch = want;
+            sc->sc_awdl_want_multi = wantMulti;
+            iwm_awdl_mac_add(sc);
+        }
+        IOLockUnlock(sc->sc_awdl_lock);
+    }
+    iwm_awdl_publish(sc);
+}
+
+/* Around chan_ctxt_task's PHY update (systq): the listener out first, back after. */
+void ItlIwm::
+iwm_awdl_hold(struct iwm_softc *sc, bool on, const char *why)
+{
+    if (!sc->sc_awdl_enabled)
+        return;
+    if (on) {
+        sc->sc_awdl_held = 1;
+        iwm_awdl_mac_remove(sc, why);
+    } else {
+        sc->sc_awdl_held = 0;
+        iwm_add_task(sc, sc->sc_nswq, &sc->awdl_task);
+    }
+}
+
+void ItlIwm::
+iwm_awdl_task(void *arg)
+{
+    struct iwm_softc *sc = (struct iwm_softc *)arg;
+    ItlIwm *that = container_of(sc, ItlIwm, com);
+    int s = splnet();
+
+    if (!(sc->sc_flags & IWM_FLAG_SHUTDOWN))
+        that->iwm_awdl_mac_update(sc, "re-evaluated");
+    splx(s);
+}
+
+/* Read-only: counts Apple AWDL action frames delivered to the host, listener or not. */
+void ItlIwm::
+iwm_awdl_note_rx(struct iwm_softc *sc, mbuf_t m, int chanidx, int rssi)
+{
+    const uint8_t *frame = mtod(m, const uint8_t *);
+    const size_t flen = mbuf_len(m);
+    /*
+     * AWDL data (to the AWDL BSSID) heard by the active listener on its
+     * channel: to awdl0 as iwx hands it, with four zero bytes after the frame.
+     */
+    if (flen >= 24 && (frame[0] == 0x08 || frame[0] == 0x88)) {
+        ItlAWDL::DataFrameView view;
+        if (sc->sc_awdl_rx_forward && sc->sc_awdl_active && (unsigned)chanidx == sc->sc_awdl_channel &&
+            !mbuf_next(m) && flen + 4 <= sizeof(iwm_awdl_data_buf)) {
+            const auto res = ItlAWDL::parseDataFrame(frame, flen, false, &view);
+            if (res == ItlAWDL::ParseResult::Valid) {
+                if (frame[4] & 1)
+                    sc->sc_awdl_d_rx_group++;
+                else if (sc->sc_awdl_addr_known && !memcmp(frame + 4, sc->sc_awdl_addr, IEEE80211_ADDR_LEN))
+                    sc->sc_awdl_d_rx_uc_us++;
+                else
+                    sc->sc_awdl_d_rx_uc_other++;
+                sc->sc_awdl_d_last_rx_us = iwm_awdl_uptime_us();
+                memcpy(iwm_awdl_data_buf, frame, flen);
+                memset(iwm_awdl_data_buf + flen, 0, 4);
+                itlAWDLObserveData(getController(), iwm_awdl_data_buf, flen + 4);
+                sc->sc_awdl_data_rx++;
+            } else if (res != ItlAWDL::ParseResult::NotAWDL) {
+                sc->sc_awdl_data_rx_bad++;
+            }
+        }
+        return;
+    }
+    if (!IwmAwdl::isAppleAwdlAction(frame, flen))
+        return;
+    sc->sc_awdl_rx_frames++;
+    sc->sc_awdl_rx_last_channel = (unsigned)chanidx;
+    sc->sc_awdl_rx_last_rssi = rssi;
+    /*
+     * 3d: hand it to awdl0 as iwx does, as a one-segment copy with four zero
+     * bytes after the frame (the monitor-mode layout awdl0 expects). Only while
+     * the listener is active on this channel; awdl0 refuses it when it isn't up.
+     */
+    const size_t len = mbuf_len(m);
+    if (sc->sc_awdl_rx_forward && sc->sc_awdl_active && (unsigned)chanidx == sc->sc_awdl_channel &&
+        !mbuf_next(m)) {
+        const bool fromOwn = sc->sc_awdl_addr_known && !memcmp(frame + 10, sc->sc_awdl_addr, IEEE80211_ADDR_LEN);
+        bool handed = false;
+        if (sc->sc_awdl_svcmerge && !fromOwn) {
+            /* As iwx: note this frame's records, then hand up a copy with the peer's missing ones added. */
+            iwm_awdl_service_cache.note(frame + 10, frame, len);
+            mbuf_t merged = NULL;
+            if (!mbuf_getpacket(MBUF_DONTWAIT, &merged) && merged && mbuf_maxlen(merged) > len + 4) {
+                unsigned added = 0;
+                const size_t room = MIN((size_t)mbuf_maxlen(merged) - 4, ItlAWDL::kServiceMergeFrameMax);
+                const size_t n = iwm_awdl_service_cache.merge(frame + 10, frame, len,
+                                                              (uint8_t *)mbuf_data(merged), room, &added);
+                if (n) {
+                    memset((uint8_t *)mbuf_data(merged) + n, 0, 4);
+                    mbuf_setlen(merged, n + 4);
+                    mbuf_pkthdr_setlen(merged, n + 4);
+                    const IOReturn sent = itlAWDLReceiveAction(getController(), merged, n, (uint32_t)chanidx,
+                                                               rssi + IWM_MIN_DBM);
+                    if (sent == kIOReturnSuccess) {
+                        handed = true;
+                        sc->sc_awdl_rx_forwarded++;
+                        sc->sc_awdl_svc_merged++;
+                        sc->sc_awdl_svc_records += added;
+                    } else {
+                        sc->sc_awdl_svc_refused++;
+                        sc->sc_awdl_svc_last_err = (uint32_t)sent;
+                    }
+                }
+            }
+            if (merged)
+                mbuf_freem(merged);
+        }
+        mbuf_t copy = NULL;
+        if (!handed && !mbuf_getpacket(MBUF_DONTWAIT, &copy) && copy && mbuf_maxlen(copy) >= len + 4) {
+            memcpy(mbuf_data(copy), frame, len);
+            memset((uint8_t *)mbuf_data(copy) + len, 0, 4);
+            mbuf_setlen(copy, len + 4);
+            mbuf_pkthdr_setlen(copy, len + 4);
+            if (itlAWDLReceiveAction(getController(), copy, len, (uint32_t)chanidx, rssi + IWM_MIN_DBM) ==
+                kIOReturnSuccess)
+                sc->sc_awdl_rx_forwarded++;
+            else
+                sc->sc_awdl_rx_refused++;
+        }
+        if (copy)
+            mbuf_freem(copy);
+    }
+    /* Published from the task (not here, in the RX path): on the first frame and every 32nd. */
+    if (sc->sc_awdl_rx_frames == 1 || (sc->sc_awdl_rx_frames & 31) == 0)
+        iwm_add_task(sc, sc->sc_nswq, &sc->awdl_task);
+}
+
+/* 3c: one of macOS's AWDL sync frames every kTxIntervalMs while the listener and its station are up. */
+void ItlIwm::
+iwm_awdl_tx_timeout(void *arg)
+{
+    struct iwm_softc *sc = (struct iwm_softc *)arg;
+    ItlIwm *that = container_of(sc, ItlIwm, com);
+    if (!(sc->sc_flags & IWM_FLAG_SHUTDOWN))
+        that->iwm_add_task(sc, sc->sc_nswq, &sc->awdl_tx_task);
+}
+
+void ItlIwm::
+iwm_awdl_tx_task(void *arg)
+{
+    struct iwm_softc *sc = (struct iwm_softc *)arg;
+    ItlIwm *that = container_of(sc, ItlIwm, com);
+    int s = splnet();
+    that->iwm_awdl_tx_one(sc);
+    splx(s);
+}
+
+void ItlIwm::
+iwm_awdl_tx_one(struct iwm_softc *sc)
+{
+    mbuf_t p = NULL;
+    IOReturn r;
+    int err;
+    unsigned want = 0;
+    bool wantMulti = false;
+    int moved = 0;
+    const uint64_t now = iwm_awdl_uptime_us();
+
+    if ((sc->sc_flags & IWM_FLAG_SHUTDOWN) || !sc->sc_awdl_active || !sc->sc_awdl_sta_active ||
+        sc->sc_awdl_latched || !sc->sc_awdl_tx_enabled)
+        return;
+    /* The firmware's regulatory decision stands: checked before every tick. */
+    iwm_awdl_place(sc, &want, &wantMulti);
+    if (!want || want != sc->sc_awdl_channel || wantMulti != (sc->sc_awdl_multi != 0)) {
+        iwm_add_task(sc, sc->sc_nswq, &sc->awdl_task);
+        return;
+    }
+    /* macOS's data first, every tick; a sync frame at most every kTxIntervalMs. */
+    moved = iwm_awdl_data_pump(sc);
+    if (now - sc->sc_awdl_last_sync_us < IwmAwdl::kTxIntervalMs * 1000ULL)
+        goto rearm;
+    sc->sc_awdl_last_sync_us = now;
+    if (!IwmAwdl::txRoom(sc->txq[IwmAwdl::kQueue].queued)) {
+        sc->sc_awdl_tx_noroom++;
+        goto rearm;
+    }
+    /*
+     * The Airport layer builds only inside its workloop's gate (it returns
+     * kIOReturnNotReady, ItlwmAWDLSyncProbeStage "outside-gate", otherwise),
+     * as iwx's TX task runs entirely in getMainCommandGate(). Only the build
+     * goes in here; the address MODIFY below stays outside, so sc_awdl_lock is
+     * never taken while holding the gate.
+     */
+    r = getMainCommandGate()->runAction(
+        [](OSObject *, void *a0, void *a1, void *, void *) -> IOReturn {
+            auto *that = static_cast<ItlIwm *>(a0);
+            return itlAWDLBuildSyncProbe(that->getController(), static_cast<mbuf_t *>(a1), iwm_awdl_uptime_us());
+        }, this, &p);
+    if (r != kIOReturnSuccess || !p || mbuf_len(p) < 24 || mbuf_next(p)) {
+        if (r == kIOReturnNotReady)
+            sc->sc_awdl_tx_notready++;
+        else
+            sc->sc_awdl_tx_err++;
+        if (p)
+            mbuf_freem(p);
+        goto rearm;
+    }
+    sc->sc_awdl_tx_built++;
+    {
+        /* The firmware ACKs only its context's address: make it the one macOS sends from. */
+        const uint8_t *src = (const uint8_t *)mbuf_data(p) + 10;
+        if (!sc->sc_awdl_addr_known || memcmp(sc->sc_awdl_addr, src, IEEE80211_ADDR_LEN)) {
+            const int gen = sc->sc_generation;
+            memcpy(sc->sc_awdl_addr, src, IEEE80211_ADDR_LEN);
+            sc->sc_awdl_addr_known = 1;
+            IOLockLock(sc->sc_awdl_lock);
+            sc->sc_awdl_last_op = "mac-modify";
+            err = sc->sc_awdl_active ? iwm_awdl_mac_cmd(sc, IWM_FW_CTXT_ACTION_MODIFY) : ECANCELED;
+            sc->sc_awdl_last_op = NULL;
+            IOLockUnlock(sc->sc_awdl_lock);
+            if (err || gen != sc->sc_generation) {
+                mbuf_freem(p);
+                if (err && err != ECANCELED && gen == sc->sc_generation) {
+                    sc->sc_awdl_last_err = err;
+                    iwm_awdl_latch(sc, "MAC_CONTEXT MODIFY (address) failed");
+                }
+                return;
+            }
+            sc->sc_awdl_addr_changes++;
+        }
+    }
+    sc->sc_awdl_tx_ant = IwmAwdl::pickTxAnt(iwm_fw_valid_tx_ant(sc), iwm_coex_is_ant_avail(sc, 1),
+                                            iwm_coex_is_ant_avail(sc, 2));
+    if (!sc->sc_awdl_tx_ant) {
+        mbuf_freem(p);
+        sc->sc_awdl_tx_err++;
+        goto rearm;
+    }
+    err = getMainCommandGate()->runAction(
+        [](OSObject *, void *a0, void *a1, void *a2, void *) -> IOReturn {
+            auto *that = static_cast<ItlIwm *>(a0);
+            auto *sc = static_cast<struct iwm_softc *>(a1);
+            struct ieee80211com *ic = &sc->sc_ic;
+            if (!sc->sc_awdl_active || !sc->sc_awdl_sta_active || !ic->ic_bss) {
+                mbuf_freem(static_cast<mbuf_t>(a2));
+                return kIOReturnNotReady;
+            }
+            struct ieee80211_node *ni = ieee80211_ref_node(ic->ic_bss);
+            sc->sc_awdl_slot_kind[sc->txq[IwmAwdl::kQueue].cur] = IwmAwdl::kKindSync;
+            sc->sc_awdl_tx_override = 1;
+            int e = that->iwm_tx(sc, static_cast<mbuf_t>(a2), ni, EDCA_AC_BE);
+            sc->sc_awdl_tx_override = 0;
+            if (e)
+                ieee80211_release_node(ic, ni);
+            return e ? kIOReturnError : kIOReturnSuccess;
+        }, this, sc, p);
+    if (err)
+        sc->sc_awdl_tx_err++;
+    else
+        sc->sc_awdl_tx_sent++;
+rearm:
+    if (sc->sc_awdl_active && sc->sc_awdl_tx_enabled && !sc->sc_awdl_latched)
+        timeout_add_msec(&sc->sc_awdl_tx_to, moved ? IwmAwdl::kDataTickMs : IwmAwdl::kTxIntervalMs);
+}
+
+/*
+ * macOS's queued AWDL frames (data and the rest of awdl0's TX) out on queue 2,
+ * all inside the gate as the Airport layer requires. At most until queue 2
+ * holds kDataTxQueued. Returns how many were sent, or 1 if more are waiting.
+ */
+int ItlIwm::
+iwm_awdl_data_pump(struct iwm_softc *sc)
+{
+    if (!sc->sc_awdl_tx_ant)
+        sc->sc_awdl_tx_ant = IwmAwdl::pickTxAnt(iwm_fw_valid_tx_ant(sc), iwm_coex_is_ant_avail(sc, 1),
+                                                iwm_coex_is_ant_avail(sc, 2));
+    if (!sc->sc_awdl_tx_ant || !sc->sc_awdl_addr_known)
+        return 0;
+    return (int)getMainCommandGate()->runAction(
+        [](OSObject *, void *a0, void *a1, void *, void *) -> IOReturn {
+            auto *that = static_cast<ItlIwm *>(a0);
+            auto *sc = static_cast<struct iwm_softc *>(a1);
+            struct ieee80211com *ic = &sc->sc_ic;
+            unsigned sent = 0;
+            (void)itlAWDLServiceTransmit(that->getController());
+            while (sc->sc_awdl_active && sc->sc_awdl_sta_active && ic->ic_bss &&
+                   sc->txq[IwmAwdl::kQueue].queued < IwmAwdl::kDataTxQueued) {
+                mbuf_t m = NULL;
+                if (itlAWDLBuildTransmit(that->getController(), &m) != kIOReturnSuccess || !m)
+                    break;
+                if (mbuf_len(m) < 24 || mbuf_next(m)) {
+                    mbuf_freem(m);
+                    sc->sc_awdl_data_tx_err++;
+                    continue;
+                }
+                const uint8_t *hdr = static_cast<const uint8_t *>(mbuf_data(m));
+                const IwmAwdl::FrameKind kind = IwmAwdl::classify(hdr, mbuf_len(m), false);
+                sc->sc_awdl_slot_kind[sc->txq[IwmAwdl::kQueue].cur] = kind;
+                if (kind == IwmAwdl::kKindDataUcast) {
+                    sc->sc_awdl_d_last_uc_dst[0] = hdr[8];
+                    sc->sc_awdl_d_last_uc_dst[1] = hdr[9];
+                    sc->sc_awdl_d_last_uc_tx_us = iwm_awdl_uptime_us();
+                }
+                struct ieee80211_node *ni = ieee80211_ref_node(ic->ic_bss);
+                sc->sc_awdl_tx_override = 1;
+                int e = that->iwm_tx(sc, m, ni, EDCA_AC_BE);
+                sc->sc_awdl_tx_override = 0;
+                if (e) {
+                    ieee80211_release_node(ic, ni);
+                    sc->sc_awdl_data_tx_err++;
+                    break;
+                }
+                sc->sc_awdl_data_tx++;
+                sent++;
+            }
+            const bool more = itlAWDLTransmitQueued(that->getController()) != 0;
+            return (IOReturn)(sent || more ? 1 : 0);
+        }, this, sc);
+}
+
+/*
+ * From iwm_tx_fill_cmd() while sc_awdl_tx_override: explicit OFDM, no rate
+ * table, never CCK on either band. 6 Mbit/s for management and group frames,
+ * 24 Mbit/s for unicast data.
+ */
+void ItlIwm::
+iwm_awdl_tx_fill(struct iwm_softc *sc, struct iwm_tx_cmd *tx, const struct ieee80211_frame *wh)
+{
+    const bool isData = (wh->i_fc[0] & IEEE80211_FC0_TYPE_MASK) == IEEE80211_FC0_TYPE_DATA;
+    const bool isGroup = IEEE80211_IS_MULTICAST(wh->i_addr1);
+    tx->rts_retry_limit = IWM_RTS_DFAULT_RETRY_LIMIT;
+    tx->data_retry_limit = isData && !isGroup ? IWM_DEFAULT_TX_RETRY : IWM_MGMT_DFAULT_RETRY_LIMIT;
+    tx->tx_flags &= ~htole32(IWM_TX_CMD_FLG_STA_RATE);
+    tx->rate_n_flags = htole32(IwmAwdl::ofdmRateNFlags(IwmAwdl::listenerPlcp(isData, isGroup),
+                                                       sc->sc_awdl_tx_ant, RATE_MCS_ANT_POS));
+}
+
+/* TX completion on queue 2, counted per frame kind (the slot was tagged before iwm_tx()). */
+void ItlIwm::
+iwm_awdl_tx_done(struct iwm_softc *sc, uint32_t status, int slot)
+{
+    const bool ok = IwmAwdl::txAcked(status);
+    const uint8_t kind = (slot >= 0 && slot < IWM_TX_RING_COUNT) ? sc->sc_awdl_slot_kind[slot] : 0;
+    if (slot >= 0 && slot < IWM_TX_RING_COUNT)
+        sc->sc_awdl_slot_kind[slot] = IwmAwdl::kKindNone;
+    if (ok)
+        sc->sc_awdl_tx_ok++;
+    else
+        sc->sc_awdl_tx_fail++;
+    switch (kind) {
+        case IwmAwdl::kKindSync:
+            ok ? sc->sc_awdl_d_sync_ok++ : sc->sc_awdl_d_sync_fail++;
+            break;
+        case IwmAwdl::kKindDataUcast:
+            if (ok) {
+                sc->sc_awdl_d_uc_ok++;
+                sc->sc_awdl_d_last_uc_ack_us = iwm_awdl_uptime_us();
+            } else {
+                IwmAwdl::txNoAck(status) ? sc->sc_awdl_d_uc_noack++ : sc->sc_awdl_d_uc_otherfail++;
+                sc->sc_awdl_d_last_uc_fail_status = status & 0xff;
+            }
+            break;
+        case IwmAwdl::kKindDataGroup:
+            ok ? sc->sc_awdl_d_gr_ok++ : sc->sc_awdl_d_gr_fail++;
+            break;
+        default:
+            ok ? sc->sc_awdl_d_other_ok++ : sc->sc_awdl_d_other_fail++;
+            break;
+    }
+}
+
+void ItlIwm::
+iwm_awdl_publish(struct iwm_softc *sc)
+{
+    IORegistryEntry *root = IORegistryEntry::getRegistryRoot();
+    char buf[96];
+
+    if (!root)
+        return;
+    root->setProperty("ITLIwmAwdlMacEnabled", sc->sc_awdl_enabled != 0);
+    root->setProperty("ITLIwmAwdlMacActive", sc->sc_awdl_active != 0);
+    root->setProperty("ITLIwmAwdlMacChannel", (unsigned long long)(sc->sc_awdl_active ? sc->sc_awdl_channel : 0), 32);
+    root->setProperty("ITLIwmAwdlMacLastErr", (unsigned long long)(uint32_t)sc->sc_awdl_last_err, 32);
+    root->setProperty("ITLIwmAwdlMacLatched", sc->sc_awdl_latched != 0);
+    root->setProperty("ITLIwmAwdlMacLatchReason", sc->sc_awdl_latched && sc->sc_awdl_latch_reason ?
+                      sc->sc_awdl_latch_reason : "-");
+    snprintf(buf, sizeof(buf), "0x%02x", sc->sc_awdl_skip);
+    root->setProperty("ITLIwmAwdlMacSkip", buf);
+    root->setProperty("ITLIwmAwdlMacAdds", (unsigned long long)sc->sc_awdl_adds, 32);
+    root->setProperty("ITLIwmAwdlMacRemoves", (unsigned long long)sc->sc_awdl_removes, 32);
+    root->setProperty("ITLIwmAwdlRxFrames", (unsigned long long)sc->sc_awdl_rx_frames, 32);
+    root->setProperty("ITLIwmAwdlRxForwarded", (unsigned long long)sc->sc_awdl_rx_forwarded, 32);
+    root->setProperty("ITLIwmAwdlRxRefused", (unsigned long long)sc->sc_awdl_rx_refused, 32);
+    root->setProperty("ITLIwmAwdlStaEnabled", sc->sc_awdl_sta_enabled != 0);
+    root->setProperty("ITLIwmAwdlStaActive", sc->sc_awdl_sta_active != 0);
+    root->setProperty("ITLIwmAwdlTxEnabled", sc->sc_awdl_tx_enabled != 0);
+    snprintf(buf, sizeof(buf), "built %u sent %u ok %u fail %u notready %u err %u noroom %u queued %d ant %u",
+             sc->sc_awdl_tx_built, sc->sc_awdl_tx_sent, sc->sc_awdl_tx_ok, sc->sc_awdl_tx_fail,
+             sc->sc_awdl_tx_notready, sc->sc_awdl_tx_err, sc->sc_awdl_tx_noroom,
+             sc->txq[IwmAwdl::kQueue].queued, sc->sc_awdl_tx_ant);
+    root->setProperty("ITLIwmAwdlTx", buf);
+    root->setProperty("ITLIwmAwdlAddrChanges", (unsigned long long)sc->sc_awdl_addr_changes, 32);
+    root->setProperty("ITLIwmAwdlMultiEnabled", sc->sc_awdl_multi_enabled != 0);
+    root->setProperty("ITLIwmAwdlMode", !sc->sc_awdl_active ? "off" : sc->sc_awdl_multi ? "two-channel" : "same-channel");
+    snprintf(buf, sizeof(buf), "rx %u rx-bad %u tx %u tx-err %u", sc->sc_awdl_data_rx, sc->sc_awdl_data_rx_bad,
+             sc->sc_awdl_data_tx, sc->sc_awdl_data_tx_err);
+    root->setProperty("ITLIwmAwdlData", buf);
+    snprintf(buf, sizeof(buf), "sends %u err %u phy-err %u share %u/%u", sc->sc_awdl_quota_sends,
+             sc->sc_awdl_quota_err, sc->sc_awdl_phy_err, sc->sc_awdl_multi ? IwmAwdl::quotaFor(2) : 0,
+             IwmAwdl::kMaxQuota);
+    root->setProperty("ITLIwmAwdlQuota", buf);
+    root->setProperty("ITLIwmAwdlCmdRetries", (unsigned long long)sc->sc_awdl_cmd_retries, 32);
+    snprintf(buf, sizeof(buf), "%s merged %u records %u refused %u last-err 0x%x cache %u resets %u",
+             sc->sc_awdl_svcmerge ? "on" : "off", sc->sc_awdl_svc_merged, sc->sc_awdl_svc_records,
+             sc->sc_awdl_svc_refused, sc->sc_awdl_svc_last_err, iwm_awdl_service_cache.records,
+             iwm_awdl_service_cache.resets);
+    root->setProperty("ITLIwmAwdlSvcMerge", buf);
+    {
+        const uint64_t now = iwm_awdl_uptime_us();
+        auto ago = [now](uint64_t t) -> unsigned long long { return t ? (now - t) / 1000ULL : 0ULL; };
+        char d[256];
+        snprintf(d, sizeof(d),
+                 "sync ok %u fail %u | tx-ucast ack %u noack %u otherfail %u last-fail 0x%02x to ..:%02x:%02x "
+                 "last-tx %llums last-ack %llums ago | tx-group ok %u fail %u | other ok %u fail %u | "
+                 "rx-ucast-to-us %u rx-ucast-other %u rx-group %u last-rx %llums ago",
+                 sc->sc_awdl_d_sync_ok, sc->sc_awdl_d_sync_fail, sc->sc_awdl_d_uc_ok, sc->sc_awdl_d_uc_noack,
+                 sc->sc_awdl_d_uc_otherfail, sc->sc_awdl_d_last_uc_fail_status, sc->sc_awdl_d_last_uc_dst[0],
+                 sc->sc_awdl_d_last_uc_dst[1], ago(sc->sc_awdl_d_last_uc_tx_us), ago(sc->sc_awdl_d_last_uc_ack_us),
+                 sc->sc_awdl_d_gr_ok, sc->sc_awdl_d_gr_fail, sc->sc_awdl_d_other_ok, sc->sc_awdl_d_other_fail,
+                 sc->sc_awdl_d_rx_uc_us, sc->sc_awdl_d_rx_uc_other, sc->sc_awdl_d_rx_group, ago(sc->sc_awdl_d_last_rx_us));
+        root->setProperty("ITLIwmAwdlDiag", d);
+    }
+    root->setProperty("ITLIwmAwdlRxLastChannel", (unsigned long long)sc->sc_awdl_rx_last_channel, 32);
+    snprintf(buf, sizeof(buf), "%d", sc->sc_awdl_rx_last_rssi);
+    root->setProperty("ITLIwmAwdlRxLastRssi", buf);
+}
+
+/* From iwm_init_task, after the interrupt captured an error (iwm_fw_error_capture). */
+void ItlIwm::
+iwm_fw_error_publish(struct iwm_softc *sc)
+{
+    IORegistryEntry *root = IORegistryEntry::getRegistryRoot();
+    const char *name = iwm_desc_lookup(sc->sc_fw_err_id);
+    char buf[128];
+
+    sc->sc_fw_err_publish = 0;
+    IOLog("itlwm: FW: error #%u id 0x%08x (%s) blink2 0x%08x ilink1 0x%08x ilink2 0x%08x data1 0x%08x "
+          "fw-hcmd 0x%08x host-last-cmd 0x%x umac 0x%08x blink1 0x%08x blink2 0x%08x cmd 0x%08x%s\n",
+          sc->sc_fw_errors, sc->sc_fw_err_id, name, sc->sc_fw_err_blink2, sc->sc_fw_err_ilink1,
+          sc->sc_fw_err_ilink2, sc->sc_fw_err_data1, sc->sc_fw_err_hcmd, sc->sc_host_last_cmd,
+          sc->sc_fw_umac_err_id, sc->sc_fw_umac_blink1, sc->sc_fw_umac_blink2, sc->sc_fw_umac_cmd,
+          sc->sc_fw_err_awdl ? " [listener active]" : "");
+    if (sc->sc_fw_err_awdl && sc->sc_awdl_latched)
+        IOLog("itlwm: AWDL: listener latched off until the next boot: %s\n", sc->sc_awdl_latch_reason);
+    if (!root)
+        return;
+    root->setProperty("ITLIwmFwErrors", (unsigned long long)sc->sc_fw_errors, 32);
+    snprintf(buf, sizeof(buf), "0x%08x %s", sc->sc_fw_err_id, name);
+    root->setProperty("ITLIwmFwLastError", buf);
+    snprintf(buf, sizeof(buf), "blink2 0x%08x ilink1 0x%08x ilink2 0x%08x data1 0x%08x",
+             sc->sc_fw_err_blink2, sc->sc_fw_err_ilink1, sc->sc_fw_err_ilink2, sc->sc_fw_err_data1);
+    root->setProperty("ITLIwmFwLastErrorPc", buf);
+    snprintf(buf, sizeof(buf), "fw 0x%08x host 0x%x", sc->sc_fw_err_hcmd, sc->sc_host_last_cmd);
+    root->setProperty("ITLIwmFwLastErrorCmd", buf);
+    snprintf(buf, sizeof(buf), "0x%08x blink1 0x%08x blink2 0x%08x cmd 0x%08x", sc->sc_fw_umac_err_id,
+             sc->sc_fw_umac_blink1, sc->sc_fw_umac_blink2, sc->sc_fw_umac_cmd);
+    root->setProperty("ITLIwmFwLastUmacError", buf);
+    root->setProperty("ITLIwmFwLastErrorDuringAwdl", sc->sc_fw_err_awdl != 0);
+    iwm_awdl_publish(sc);
+}

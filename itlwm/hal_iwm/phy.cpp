@@ -511,6 +511,7 @@ iwm_send_cmd(struct iwm_softc *sc, struct iwm_host_cmd *hcmd)
     IOPhysicalSegment seg;
     
     code = hcmd->id;
+    sc->sc_host_last_cmd = code;    /* for ITLIwmFwHostLastCmd after an assert */
     async = hcmd->flags & IWM_CMD_ASYNC;
     idx = ring->cur;
 #ifdef AIRPORT_VTD

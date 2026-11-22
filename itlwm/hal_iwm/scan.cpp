@@ -838,8 +838,23 @@ iwm_mcc_update(struct iwm_softc *sc, struct iwm_mcc_chub_notif *notif)
         DPRINTFN(3, ("%s: firmware has detected regulatory domain '%s' "
                "(0x%x)\n", DEVNAME(sc), sc->sc_fw_mcc, le16toh(notif->mcc)));
     }
-    
-    /* TODO: Schedule a task to send MCC_UPDATE_CMD? */
+
+    /*
+     * Answer the notice with its own country and source, as iwlmvm's
+     * iwl_mvm_rx_chub_update_mcc() does, and apply the firmware's reply to
+     * ic_channels. The command sleeps, so it runs from mcc_task. Only the
+     * latest notice is kept; a withdrawal is answered like any other.
+     */
+    IOLog("itlwm: LAR: firmware notice %c%c source %u\n",
+          (char)(le16toh(notif->mcc) >> 8), (char)(le16toh(notif->mcc) & 0xff),
+          notif->source_id);
+    sc->sc_lar_notices++;
+    /* iwm_mcc_request() applies the same NVM lar_enabled check as at init. */
+    if (isset(sc->sc_enabled_capa, IWM_UCODE_TLV_CAPA_LAR_SUPPORT)) {
+        sc->sc_mcc_notif_mcc = le16toh(notif->mcc);
+        sc->sc_mcc_notif_src = notif->source_id;
+        iwm_add_task(sc, systq, &sc->mcc_task);
+    }
 }
 
 uint8_t ItlIwm::
