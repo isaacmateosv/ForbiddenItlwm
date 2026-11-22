@@ -1,0 +1,86 @@
+== macOS
+ProductName:		macOS
+ProductVersion:		26.7.3
+BuildVersion:		25G342
+25.6.0
+boot-args: shda-lang=en -nvmefaspm unfairgva=4 -btleadv -itlawdlcoexprobe -itlawdliface -itlawdlnativeup -itlawdlcoexrx -itlawdlcoextx -itlawdlcoexmulti -itlawdlcoexdata -itlawdlmitx -itlawdlelicit -itlawdlcaps -itlawdlsvcmerge -itlawdlawsync itlawdlintcoal=4 -itlawdlcoexbatx -itlawdlcoexpeerpause -itlawdlcoexbatrace itlawdltxqueue=4096 -iwmawdlmac -iwmawdltx -iwmawdlmulti -v keepsyms=1 debug=0x100
+
+== Kexts (expect ForbiddenItlwm and BTLEAdvFixup; no AirportItlwm, no IntelBTPatcher)
+   59    0 0xffffff8005400000 0xb000     0xb000     as.acidanthera.BlueToolFixup (2.7.3) B22FD309-7C29-3F22-BDC7-C6BFF9027ACD <56 9 7 6 3 2 1>
+   63    0 0xffffff8005f15000 0xd000     0xd000     org.forbiddenitlwm.BTLEAdvFixup (0.9.3) E3C18C4F-22F2-3B64-93E0-3412001C4DBC <56 9 7 6 3 2 1>
+   99    0 0xffffff80041b8000 0x1076000  0x1076000  org.forbiddenitlwm.ForbiddenItlwm (0.6.0) 46C7D783-79DD-361B-B59E-C6A6C6025434 <98 97 54 52 19 17 7 6 3 1>
+  124    0 0xffffff800541d000 0xaf8000   0xaf8000   com.zxystd.IntelBluetoothFirmware (2.5.0) EA4755DF-A909-35AF-B952-6994467464F4 <38 7 6 3>
+
+== Wi-Fi state
+          Card Type: Wi-Fi  (0x8086, 0x1010)
+          Firmware Version: itlwm: 2.4.1_forbidden fw: 36.ca7b901d.0
+          Country Code: ZZ
+          Supported PHY Modes: 802.11 a/b/g/n/ac
+          Supported Channels: 1 (2GHz), 2 (2GHz), 3 (2GHz), 4 (2GHz), 5 (2GHz), 6 (2GHz), 7 (2GHz), 8 (2GHz), 9 (2GHz), 10 (2GHz), 11 (2GHz), 12 (2GHz), 13 (2GHz), 36 (5GHz), 40 (5GHz), 44 (5GHz), 48 (5GHz), 52 (5GHz), 56 (5GHz), 60 (5GHz), 64 (5GHz), 68 (5GHz), 72 (5GHz), 76 (5GHz), 80 (5GHz), 84 (5GHz), 88 (5GHz), 92 (5GHz), 96 (5GHz), 100 (5GHz), 104 (5GHz), 108 (5GHz), 112 (5GHz), 116 (5GHz), 120 (5GHz), 124 (5GHz), 128 (5GHz), 132 (5GHz), 136 (5GHz), 140 (5GHz), 144 (5GHz), 149 (5GHz), 153 (5GHz), 157 (5GHz), 161 (5GHz), 165 (5GHz)
+          Status: Connected
+              PHY Mode: 802.11ac
+              Channel: 149 (5GHz, 80MHz)
+              Country Code: ZZ
+              PHY Mode: 802.11b/g/n/ac/ax
+              Channel: 5 (2GHz, 20MHz)
+              PHY Mode: 802.11b/g/n
+
+== awdl0
+awdl0: flags=8843<UP,BROADCAST,RUNNING,SIMPLEX,MULTICAST> mtu 1484
+	options=6460<TSO4,TSO6,CHANNEL_IO,PARTIAL_CSUM,ZEROINVERT_CSUM>
+	ether <mac>
+	inet6 <ipv6-link-local> prefixlen 64 scopeid 0x5 
+	nd6 options=201<PERFORMNUD,DAD>
+	media: autoselect
+
+== BTLEAdvFixup (BTLEAdvHookRouted should be Yes)
+"BTLEAdvFirstRequest" = 0
+"BTLEAdvHookRouted" = 1
+"BTLEAdvPipeHooks" = 5
+
+== AWDL interface (Airport layer)
+"ItlwmAWDLBuildCheck" = "verified"
+"ItlwmAWDLCreateResult" = 0
+"ItlwmAWDLInterfaceBuild" = "forbidden-0.6.0-beta.3"
+"ItlwmAWDLInterfaceTestEnabled" = Yes
+"ItlwmAWDLSyncProbeStage" = "frame-built"
+
+== LAR gate (ITLIwmLar*, ITLIwmAp*, ITLIwmAwdlGate)
+      "ITLIwmApCountry" = "<cc>"
+      "ITLIwmLarMode" = "static-nvm"
+      "ITLIwmAwdlGate" = "6=0x000 44=0x600 149=0x000"
+      "ITLIwmLarChannelFlags" = "6=0x034b 44=0x07e1 149=0x07c1"
+      "ITLIwmLarNvmEnabled" = No
+
+== iwm listener, station, TX and RX (ITLIwmAwdl*)
+      "ITLIwmAwdlStaEnabled" = Yes
+      "ITLIwmAwdlMacActive" = No
+      "ITLIwmAwdlData" = "rx 0 rx-bad 0 tx 24 tx-err 0"
+      "ITLIwmAwdlMacLatchReason" = "REMOVE_STA (listener) failed"
+      "ITLIwmAwdlRxRefused" = 0
+      "ITLIwmAwdlTxEnabled" = Yes
+      "ITLIwmAwdlMacLastErr" = 28
+      "ITLIwmAwdlMode" = "off"
+      "ITLIwmAwdlRxForwarded" = 97
+      "ITLIwmAwdlMacChannel" = 0
+      "ITLIwmAwdlMacSkip" = "0x02"
+      "ITLIwmAwdlMacRemoves" = 1
+      "ITLIwmAwdlDiag" = "sync ok 2489 fail 0 | tx-ucast ack 0 noack 0 otherfail 0 last-fail 0x00 to ..:<bssid> last-tx 0ms last-ack 0ms ago | tx-group ok 24 fail 0 | other ok 0 fail 0 | rx-ucast-to-us 0 rx-ucast-other 0 rx-group 0 last-rx 0ms ago"
+      "ITLIwmAwdlGate" = "6=0x000 44=0x600 149=0x000"
+      "ITLIwmAwdlMultiEnabled" = Yes
+      "ITLIwmAwdlMacAdds" = 1
+      "ITLIwmAwdlRxLastChannel" = 149
+      "ITLIwmAwdlAddrChanges" = 1
+      "ITLIwmAwdlMacLatched" = Yes
+      "ITLIwmAwdlStaActive" = No
+      "ITLIwmAwdlRxLastRssi" = "67"
+      "ITLIwmAwdlRxFrames" = 103
+      "ITLIwmAwdlMacEnabled" = Yes
+      "ITLIwmAwdlQuota" = "sends 2 err 1 phy-err 0 share 0/128"
+      "ITLIwmAwdlTx" = "built 2489 sent 2489 ok 2513 fail 0 notready 154 err 0 noroom 0 queued 0 ant 1"
+
+== Firmware asserts (ITLIwmFw*; absent means none since boot)
+(no firmware error since boot)
+
+== Log lines since boot
+Timestamp               Ty Process[PID:TID]

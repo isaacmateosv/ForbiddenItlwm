@@ -1,0 +1,58 @@
+# AWDL / AirDrop on the iwm HAL: Intel AC 8265 (work in progress)
+
+This branch ports the AWDL listener and coex logic of ForbiddenItlwm's **iwx** HAL to the **iwm** HAL, for the
+Intel Dual Band Wireless-AC 8265 (`8086:24fd`) with the stock, signed `iwlwifi-8265-36` firmware.
+
+- Base: `retropineaple/ForbiddenItlwm` @ `d9f31c0` (0.6.0-beta.3). GPL-2.0, as upstream.
+- Test machine: macOS 26.7.3 (25G342), OpenCore, booted from a separate USB stick (the internal EFI was never changed).
+- **Status: not working end to end yet.** The listener, TX, RX, two-channel mode and the regulatory gate run on
+  real hardware without firmware errors, but the iPhone has not listed the Mac yet. See [HISTORY.md](HISTORY.md).
+
+## Hard constraints kept throughout
+
+1. **No firmware modification.** Stock Intel `.ucode` only (`iwm-8265-36`, sha256 `d7d84c9b…7e5f`).
+2. **Regulatory: the device decides.** No change to NO_IR, radar/DFS, TX power, SAR or country tables. AWDL may only
+   start on 6, 44 or 149, and only where the gate (`itlwm/hal_iwm/iwm_lar.h`) allows it:
+   - **LAR mode** (`iwl_mvm_is_lar_supported()`): the firmware's MCC_UPDATE map, a country learned from Wi-Fi,
+     associated, and the AP's Country IE equal to that country.
+   - **Static-NVM mode** (LAR off in the NVM of an `IWL_NVM_EXT` part, as on the test card): the factory NVM map, as
+     Linux iwlwifi uses it; associated, AP Country IE present.
+   - Both: radar (bit 4) refused, indoor-only refused, NO_IR (`!ACTIVE`; also `!IBSS` in the static map) relaxed only
+     by cfg80211's GO-concurrent rule (same channel, or same U-NII band on 5 GHz, 165 exception).
+   - Not ported from iwx: beacon hints, `-itlawdlpeercctest`.
+3. **Any firmware error or failed listener command latches the listener off until the next boot.**
+
+## What changed (code)
+
+| Area | Files |
+|---|---|
+| LAR map applied from every MCC_UPDATE reply; notices answered from a task | `hal_iwm/tx.cpp`, `scan.cpp`, `lar.cpp` |
+| NVM flags: radar = bit 4 (bit 7 is `UNIFORM`); `!IBSS` → `NOADHOC` | `hal_iwm/mac80211.cpp`, `if_iwmreg.h` |
+| Regulatory gate (pure, host-tested) | `hal_iwm/iwm_lar.h`, `tests/iwm_lar_gate.cpp` |
+| Firmware error capture in release builds (LMAC/UMAC tables, last command) | `hal_iwm/mac80211.cpp`, `phy.cpp` |
+| AWDL listener: MAC id 1 `LISTENER`, station 2 on queue 2, sync + data TX at explicit OFDM (6M / 24M unicast data), RX hand-off to `awdl0`, service-record merge, two-channel mode (PHY 1 + own binding + `TIME_QUOTA` split), diagnostics | `hal_iwm/awdl.cpp`, `iwm_awdl.h`, `tests/iwm_awdl_mac.cpp`, hooks in `mac80211.cpp`, `ctxt.cpp` |
+| Channel exported to the Airport layer's frame builders while iwm's listener runs | `hal_iwx/ItlIwx.cpp` (2 functions) |
+| Build/test registration | `tools/sources.txt`, `tools/test_awdl.py` |
+
+## Boot-args added by this branch
+
+| Flag | Effect |
+|---|---|
+| `-iwmawdlmac` | Listener MAC context (stage 3a). Off without it. |
+| `-iwmawdlsta` | Its station and queue (3b). Implied by `-iwmawdltx`. |
+| `-iwmawdltx` | macOS's AWDL sync and data frames sent from the listener (3c/3d). |
+| `-iwmawdlmulti` | Two-channel mode when the station isn't on an allowed AWDL channel. |
+
+The rest of the test boot-args is upstream's tested set from `docs/BOOT-FLAGS.md` (with `-btleadv`), plus
+`-v keepsyms=1 debug=0x100`. BTLEAdvFixup was added and IntelBTPatcher disabled, as `docs/INSTALL.md` says.
+
+## Diagnostics (IORegistry root, no logs needed)
+
+`ioreg -l -w0 -d1 | grep ITLIwm`: `ITLIwmLar*` (map mode, flags, gate verdicts), `ITLIwmAwdl*` (listener state,
+TX/RX counters, per-frame ACK diagnostics, quota, service merge), `ITLIwmFw*` (present only after a firmware error).
+[`tools/collect-lar.sh`](tools/collect-lar.sh) writes a report; the test reports are in [`logs/`](logs/), redacted.
+
+## Build
+
+As `docs/INSTALL.md`: MacKernelSDK `3f75008`, `python3 tools/build.py --out build`. Host tests:
+`python3 tools/test_awdl.py` (includes `iwm_lar_gate` and `iwm_awdl_mac`).
