@@ -138,6 +138,17 @@ int main()
     assert(txAcked(0x01) && txAcked(0x02) && !txAcked(0x82));
     assert(txNoAck(0x82) && txNoAck(0x83) && !txNoAck(0x01) && !txNoAck(0x8e));
     assert(txAcked(0x1201) && txNoAck(0x3483));    // only the low byte counts
+
+    // Action frame TLV inspection.
+    uint8_t af[64] = {0xd0};
+    af[29] = 2; af[30] = 3;                          // version 2, MIF
+    af[40] = 6; af[41] = 5; af[42] = 0;              // TLV 6, 5 bytes
+    af[48] = 2; af[49] = 2; af[50] = 0;              // TLV 2, 2 bytes
+    ActionInfo ai{};
+    assert(actionInfo(af, 55, &ai) && ai.version == 2 && ai.subtype == 3 && ai.tlv6 && ai.tlv2 && ai.tlvCount == 2);
+    assert(actionInfo(af, 48, &ai) && ai.tlv6 && !ai.tlv2 && ai.tlvCount == 1);
+    assert(!actionInfo(af, 52, &ai));                // TLV 2 runs past the end
+    assert(!actionInfo(af, 39, &ai) && !actionInfo(nullptr, 64, &ai));
     puts("iwm_awdl_mac ok");
     return 0;
 }

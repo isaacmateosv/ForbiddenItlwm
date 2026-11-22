@@ -40,4 +40,4 @@ reg() { ioreg -l -w0 | grep -E "$1" | sed -E 's/^[ |]+//' | sort -u; }
     --predicate 'eventMessage CONTAINS "itlwm: LAR:" OR eventMessage CONTAINS "itlwm: AWDL:" OR eventMessage CONTAINS "itlwm: FW:"' 2>&1 | tail -n 200
 } > "$out" 2>&1
 echo "Saved $out"
-grep -E 'HookRouted|awdl0:|status:|"ITLIwm(LarMode|ApCountry|AwdlGate|AwdlMac(Active|Channel|Latched|LatchReason|LastErr)|AwdlSta|AwdlTx|AwdlRx(Frames|Forwarded|Refused)|AwdlMode|AwdlMultiEnabled|AwdlData|AwdlDiag|AwdlSvcMerge|AwdlQuota|Fw)' "$out" | tail -n 40
+grep -E 'HookRouted|awdl0:|status:|"ITLIwm(LarMode|ApCountry|AwdlGate|AwdlMac(Active|Channel|Latched|LatchReason|LastErr)|AwdlSta|AwdlTx|AwdlRx(Frames|Forwarded|Refused)|AwdlMode|AwdlMultiEnabled|AwdlData|AwdlDiag|AwdlSvcMerge|AwdlPeerFrames|AwdlQuota|Fw)' "$out" | tail -n 40

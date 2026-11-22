@@ -680,7 +680,14 @@ struct iwm_softc {
     uint32_t sc_awdl_cmd_retries;
     /* -itlawdlsvcmerge on iwm: the peer's service records merged into frames for awdl0, as iwx. */
     int sc_awdl_svcmerge;
-    uint32_t sc_awdl_svc_merged, sc_awdl_svc_records, sc_awdl_svc_refused, sc_awdl_svc_last_err;       /* listener commands retried after ENOSPC (command slot busy) */
+    uint32_t sc_awdl_svc_merged, sc_awdl_svc_records, sc_awdl_svc_refused, sc_awdl_svc_last_err;
+    /* Peer action-frame diagnostics: subtypes, TLV 6/2 presence, distinct senders (last 2 bytes). */
+    uint32_t sc_awdl_p_psf, sc_awdl_p_mif, sc_awdl_p_other, sc_awdl_p_bad, sc_awdl_p_tlv6, sc_awdl_p_tlv2;
+    uint32_t sc_awdl_p_own;
+    uint8_t sc_awdl_p_version;
+    uint16_t sc_awdl_p_peers[8];
+    uint32_t sc_awdl_p_peer_frames[8], sc_awdl_p_peer_tlv2[8];
+    unsigned sc_awdl_p_npeers;       /* listener commands retried after ENOSPC (command slot busy) */
 
 	int sc_intmask;
 	int sc_flags;

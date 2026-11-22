@@ -684,6 +684,30 @@ iwm_awdl_note_rx(struct iwm_softc *sc, mbuf_t m, int chanidx, int rssi)
     if (!IwmAwdl::isAppleAwdlAction(frame, flen))
         return;
     sc->sc_awdl_rx_frames++;
+    {
+        /* Diagnostics only: what the peers' action frames carry. */
+        IwmAwdl::ActionInfo ai;
+        if (sc->sc_awdl_addr_known && !memcmp(frame + 10, sc->sc_awdl_addr, IEEE80211_ADDR_LEN)) {
+            sc->sc_awdl_p_own++;
+        } else if (!IwmAwdl::actionInfo(frame, flen, &ai)) {
+            sc->sc_awdl_p_bad++;
+        } else {
+            ai.subtype == 0 ? sc->sc_awdl_p_psf++ : ai.subtype == 3 ? sc->sc_awdl_p_mif++ : sc->sc_awdl_p_other++;
+            sc->sc_awdl_p_version = ai.version;
+            if (ai.tlv6) sc->sc_awdl_p_tlv6++;
+            if (ai.tlv2) sc->sc_awdl_p_tlv2++;
+            const uint16_t tag = uint16_t(frame[14] << 8 | frame[15]);
+            unsigned i;
+            for (i = 0; i < sc->sc_awdl_p_npeers && sc->sc_awdl_p_peers[i] != tag; i++)
+                ;
+            if (i == sc->sc_awdl_p_npeers && i < nitems(sc->sc_awdl_p_peers))
+                sc->sc_awdl_p_peers[sc->sc_awdl_p_npeers++] = tag;
+            if (i < nitems(sc->sc_awdl_p_peers)) {
+                sc->sc_awdl_p_peer_frames[i]++;
+                if (ai.tlv2) sc->sc_awdl_p_peer_tlv2[i]++;
+            }
+        }
+    }
     sc->sc_awdl_rx_last_channel = (unsigned)chanidx;
     sc->sc_awdl_rx_last_rssi = rssi;
     /*
@@ -1025,6 +1049,17 @@ iwm_awdl_publish(struct iwm_softc *sc)
              sc->sc_awdl_svc_refused, sc->sc_awdl_svc_last_err, iwm_awdl_service_cache.records,
              iwm_awdl_service_cache.resets);
     root->setProperty("ITLIwmAwdlSvcMerge", buf);
+    {
+        char p[320];
+        int o = snprintf(p, sizeof(p), "own %u bad %u | psf %u mif %u other %u | tlv6 %u tlv2 %u | version %u | peers %u:",
+                         sc->sc_awdl_p_own, sc->sc_awdl_p_bad, sc->sc_awdl_p_psf, sc->sc_awdl_p_mif,
+                         sc->sc_awdl_p_other, sc->sc_awdl_p_tlv6, sc->sc_awdl_p_tlv2, sc->sc_awdl_p_version,
+                         sc->sc_awdl_p_npeers);
+        for (unsigned i = 0; i < sc->sc_awdl_p_npeers && o > 0 && (size_t)o < sizeof(p); i++)
+            o += snprintf(p + o, sizeof(p) - o, " ..:%02x:%02x frames %u tlv2 %u;", sc->sc_awdl_p_peers[i] >> 8,
+                          sc->sc_awdl_p_peers[i] & 0xff, sc->sc_awdl_p_peer_frames[i], sc->sc_awdl_p_peer_tlv2[i]);
+        root->setProperty("ITLIwmAwdlPeerFrames", p);
+    }
     {
         const uint64_t now = iwm_awdl_uptime_us();
         auto ago = [now](uint64_t t) -> unsigned long long { return t ? (now - t) / 1000ULL : 0ULL; };

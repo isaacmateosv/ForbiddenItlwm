@@ -149,6 +149,31 @@ inline FrameKind classify(const uint8_t *frame, size_t length, bool isSync)
 constexpr bool txAcked(uint32_t status) { return (status & 0xff) == 0x01 || (status & 0xff) == 0x02; }
 constexpr bool txNoAck(uint32_t status) { return (status & 0xff) == 0x82 || (status & 0xff) == 0x83; }
 
+/*
+ * Diagnostics on a received AWDL action frame (TLVs from byte 40, iwx's kActionTlvStart):
+ * version (byte 29), subtype (byte 30: 0 PSF, 3 MIF), and whether it carries TLV 6 (service
+ * update indicator) and TLV 2 (service records). Returns false for a malformed TLV list.
+ */
+struct ActionInfo { uint8_t version, subtype; bool tlv6, tlv2; unsigned tlvCount; };
+
+inline bool actionInfo(const uint8_t *f, size_t length, ActionInfo *out)
+{
+    if (!f || !out || length < 40)
+        return false;
+    *out = ActionInfo{f[29], f[30], false, false, 0};
+    size_t offset = 40;
+    while (length - offset >= 3) {
+        const size_t n = size_t(f[offset + 1]) | (size_t(f[offset + 2]) << 8);
+        if (n > length - offset - 3)
+            return false;
+        if (f[offset] == 6) out->tlv6 = true;
+        if (f[offset] == 2) out->tlv2 = true;
+        out->tlvCount++;
+        offset += 3 + n;
+    }
+    return true;
+}
+
 } // namespace IwmAwdl
 
 #endif /* IWM_AWDL_H */

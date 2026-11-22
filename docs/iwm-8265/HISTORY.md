@@ -1,6 +1,6 @@
 # Test history (2026-11-21 to 2026-11-22)
 
-Every version was booted from a USB stick on the 8265 test machine (macOS 26.7.3, 25G342). The internal EFI was never
+Every version (except the last, until tested) was booted from a USB stick on the 8265 test machine (macOS 26.7.3, 25G342). The internal EFI was never
 modified. "sha256" is the kext binary (`Contents/MacOS/ForbiddenItlwm`) that was on the stick for that test. The
 source for every version is the final code on this branch minus the later changes listed below; intermediate
 source trees were not kept separately, so only the final tree is committed.
@@ -17,7 +17,8 @@ source trees were not kept separately, so only the final tree is committed.
 | v8 | Data path (ServiceTransmit/BuildTransmit, ObserveData); two-channel mode (PHY 1 at 20 MHz, own binding, `TIME_QUOTA` 64/128); PHY 1 never inherits the station's width | Both modes run without errors (quota sends, err 0). The iPhone does not list the Mac | `53cca8da4e01570aaf62e0bb8b141d11c74a406f89bdff4ac0162a3b55c55d9d` |
 | v9 | Per-frame diagnostics: TX ACK/no-ACK per kind, RX unicast/group split | No unicast in either direction; only group data | `8a1d814e3803d8214268528d6c26f368ae82b71d66b90750c5b40baa5ce6b947` |
 | v10 | Listener commands retry `ENOSPC` (command slot busy) instead of latching off | Same-channel A/B on 149: iPhone heard (action + 18 group data frames), macOS answers with group frames, no unicast ever; not a presence/timing problem | `cf043c8d5ee6096415536e70df5ac689f78c2aad1f4496ffbce0fea4bfd67101` |
-| v11 | iwx's service-record merge (`-itlawdlsvcmerge`) ported to iwm RX | Not tested yet | `342ece7d91e776a9e9887323f81e783451bf772fb40c2771e139b0a038d6485f` |
+| v11 | iwx's service-record merge (`-itlawdlsvcmerge`) ported to iwm RX | Merge never had input: `merged 0 records 0 cache 0` over ~570 forwarded action frames, i.e. no heard frame carried a TLV 2 service record; still no unicast, no RX data | `342ece7d91e776a9e9887323f81e783451bf772fb40c2771e139b0a038d6485f` |
+| v12 | Peer action-frame diagnostics (`ITLIwmAwdlPeerFrames`): PSF/MIF subtypes, TLV 6/2 presence, AWDL version, distinct senders | Not tested yet | `34e2e692bcf1ad7e7661bcb47ac34f575829e8bc1ea3aa6c3dbbb518549c474a` |
 
 Other inputs: BTLEAdvFixup built from this tree against the Lilu 1.7.2 DEBUG SDK, sha256
 `cda1a4ccfe6d704c9755a5859b7902b4e8ef7b625941c69134bdd8e14dde1412`; MacKernelSDK `3f75008`; firmware
@@ -32,6 +33,6 @@ Other inputs: BTLEAdvFixup built from this tree against the Lilu 1.7.2 DEBUG SDK
 - The Airport layer's AWDL entry points (`itlAWDLBuildSyncProbe`, `BuildTransmit`, `ServiceTransmit`, `ObserveData`)
   return "not ready" outside the controller's command gate.
 - With full-time presence on the iPhone's channel the iPhone still never sends unicast: the open question is what it
-  needs to treat the Mac as an AirDrop peer (v11's service merge is the first candidate).
+  needs to treat the Mac as an AirDrop peer (v11's service merge found no service records to merge; v12 shows what the peers' frames do carry).
 
 Reports for each test: [`logs/`](logs/) (MAC/IPv6 addresses, partial BSSIDs and the AP's country redacted).
