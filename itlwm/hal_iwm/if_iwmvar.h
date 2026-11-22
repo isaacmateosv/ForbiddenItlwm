@@ -687,7 +687,12 @@ struct iwm_softc {
     uint8_t sc_awdl_p_version;
     uint16_t sc_awdl_p_peers[8];
     uint32_t sc_awdl_p_peer_frames[8], sc_awdl_p_peer_tlv2[8];
-    unsigned sc_awdl_p_npeers;       /* listener commands retried after ENOSPC (command slot busy) */
+    unsigned sc_awdl_p_npeers;
+    uint32_t sc_awdl_p_peer_rej[8];
+    /* Action frames awdl0's parser (ItlAWDL::parseAction) would refuse; no longer forwarded. */
+    uint32_t sc_awdl_rej_notawdl, sc_awdl_rej_unsupported, sc_awdl_rej_malformed;
+    uint8_t sc_awdl_rej_version, sc_awdl_rej_subtype, sc_awdl_rej_flags;
+    uint64_t sc_awdl_last_data_us;      /* last AWDL data sent or received (sync pacing) */       /* listener commands retried after ENOSPC (command slot busy) */
 
 	int sc_intmask;
 	int sc_flags;

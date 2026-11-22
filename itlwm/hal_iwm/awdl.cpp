@@ -36,9 +36,10 @@
 #include "rs.h"
 #include <AWDLDataFrame.hpp>
 #include <AWDLServiceMerge.hpp>
+#include <AWDLFrameParser.hpp>
 
-/* The peer's service records across its frames (iwx: awdlServiceCache). One HAL instance, RX in the gate. */
-static ItlAWDL::PeerServiceCache iwm_awdl_service_cache;
+/* Each peer's service records across its frames, one cache per sender (iwx keeps one). RX is in the gate. */
+static IwmAwdl::PeerCaches<4> iwm_awdl_service_caches;
 
 /* One AWDL data frame for awdl0, with the four zero bytes after it awdl0 expects (RX is in the gate). */
 static uint8_t iwm_awdl_data_buf[2304 + 4];
@@ -671,6 +672,7 @@ iwm_awdl_note_rx(struct iwm_softc *sc, mbuf_t m, int chanidx, int rssi)
                 else
                     sc->sc_awdl_d_rx_uc_other++;
                 sc->sc_awdl_d_last_rx_us = iwm_awdl_uptime_us();
+                sc->sc_awdl_last_data_us = sc->sc_awdl_d_last_rx_us;
                 memcpy(iwm_awdl_data_buf, frame, flen);
                 memset(iwm_awdl_data_buf + flen, 0, 4);
                 itlAWDLObserveData(getController(), iwm_awdl_data_buf, flen + 4);
@@ -705,6 +707,9 @@ iwm_awdl_note_rx(struct iwm_softc *sc, mbuf_t m, int chanidx, int rssi)
             if (i < nitems(sc->sc_awdl_p_peers)) {
                 sc->sc_awdl_p_peer_frames[i]++;
                 if (ai.tlv2) sc->sc_awdl_p_peer_tlv2[i]++;
+                ItlAWDL::ActionFrame probe;
+                if (ItlAWDL::parseAction(frame, flen, &probe) != ItlAWDL::ParseResult::Valid)
+                    sc->sc_awdl_p_peer_rej[i]++;
             }
         }
     }
@@ -720,15 +725,31 @@ iwm_awdl_note_rx(struct iwm_softc *sc, mbuf_t m, int chanidx, int rssi)
         !mbuf_next(m)) {
         const bool fromOwn = sc->sc_awdl_addr_known && !memcmp(frame + 10, sc->sc_awdl_addr, IEEE80211_ADDR_LEN);
         bool handed = false;
+        /*
+         * awdl0 runs every frame through ItlAWDL::parseAction() and refuses what it
+         * doesn't take (version 0x10, PSF/MIF, no DS/protected/order bits, no
+         * fragments, well-formed TLVs). Checked here first: counted by reason and not
+         * forwarded, so the service caches only see frames macOS will accept.
+         */
+        ItlAWDL::ActionFrame decoded;
+        const ItlAWDL::ParseResult pr = ItlAWDL::parseAction(frame, len, &decoded);
+        if (pr != ItlAWDL::ParseResult::Valid) {
+            pr == ItlAWDL::ParseResult::NotAWDL ? sc->sc_awdl_rej_notawdl++ :
+                pr == ItlAWDL::ParseResult::Unsupported ? sc->sc_awdl_rej_unsupported++ : sc->sc_awdl_rej_malformed++;
+            sc->sc_awdl_rej_version = len > 29 ? frame[29] : 0;
+            sc->sc_awdl_rej_subtype = len > 30 ? frame[30] : 0;
+            sc->sc_awdl_rej_flags = frame[1];
+            goto counted;
+        }
         if (sc->sc_awdl_svcmerge && !fromOwn) {
             /* As iwx: note this frame's records, then hand up a copy with the peer's missing ones added. */
-            iwm_awdl_service_cache.note(frame + 10, frame, len);
+            ItlAWDL::PeerServiceCache &cache = iwm_awdl_service_caches.forPeer(frame + 10);
+            cache.note(frame + 10, frame, len);
             mbuf_t merged = NULL;
             if (!mbuf_getpacket(MBUF_DONTWAIT, &merged) && merged && mbuf_maxlen(merged) > len + 4) {
                 unsigned added = 0;
                 const size_t room = MIN((size_t)mbuf_maxlen(merged) - 4, ItlAWDL::kServiceMergeFrameMax);
-                const size_t n = iwm_awdl_service_cache.merge(frame + 10, frame, len,
-                                                              (uint8_t *)mbuf_data(merged), room, &added);
+                const size_t n = cache.merge(frame + 10, frame, len, (uint8_t *)mbuf_data(merged), room, &added);
                 if (n) {
                     memset((uint8_t *)mbuf_data(merged) + n, 0, 4);
                     mbuf_setlen(merged, n + 4);
@@ -764,6 +785,7 @@ iwm_awdl_note_rx(struct iwm_softc *sc, mbuf_t m, int chanidx, int rssi)
         if (copy)
             mbuf_freem(copy);
     }
+counted:
     /* Published from the task (not here, in the RX path): on the first frame and every 32nd. */
     if (sc->sc_awdl_rx_frames == 1 || (sc->sc_awdl_rx_frames & 31) == 0)
         iwm_add_task(sc, sc->sc_nswq, &sc->awdl_task);
@@ -811,7 +833,12 @@ iwm_awdl_tx_one(struct iwm_softc *sc)
     }
     /* macOS's data first, every tick; a sync frame at most every kTxIntervalMs. */
     moved = iwm_awdl_data_pump(sc);
-    if (now - sc->sc_awdl_last_sync_us < IwmAwdl::kTxIntervalMs * 1000ULL)
+    if (moved)
+        sc->sc_awdl_last_data_us = now;
+    /* iwx's pacing: every 45 ms when idle, every 100 ms while data flows. */
+    if (now - sc->sc_awdl_last_sync_us <
+        IwmAwdl::syncIntervalMs(sc->sc_awdl_last_data_us &&
+                                now - sc->sc_awdl_last_data_us < IwmAwdl::kDataActiveMs * 1000ULL) * 1000ULL)
         goto rearm;
     sc->sc_awdl_last_sync_us = now;
     if (!IwmAwdl::txRoom(sc->txq[IwmAwdl::kQueue].queued)) {
@@ -894,7 +921,7 @@ iwm_awdl_tx_one(struct iwm_softc *sc)
         sc->sc_awdl_tx_sent++;
 rearm:
     if (sc->sc_awdl_active && sc->sc_awdl_tx_enabled && !sc->sc_awdl_latched)
-        timeout_add_msec(&sc->sc_awdl_tx_to, moved ? IwmAwdl::kDataTickMs : IwmAwdl::kTxIntervalMs);
+        timeout_add_msec(&sc->sc_awdl_tx_to, moved ? IwmAwdl::kDataTickMs : IwmAwdl::kSyncIdleMs);
 }
 
 /*
@@ -1046,9 +1073,16 @@ iwm_awdl_publish(struct iwm_softc *sc)
     root->setProperty("ITLIwmAwdlCmdRetries", (unsigned long long)sc->sc_awdl_cmd_retries, 32);
     snprintf(buf, sizeof(buf), "%s merged %u records %u refused %u last-err 0x%x cache %u resets %u",
              sc->sc_awdl_svcmerge ? "on" : "off", sc->sc_awdl_svc_merged, sc->sc_awdl_svc_records,
-             sc->sc_awdl_svc_refused, sc->sc_awdl_svc_last_err, iwm_awdl_service_cache.records,
-             iwm_awdl_service_cache.resets);
+             sc->sc_awdl_svc_refused, sc->sc_awdl_svc_last_err, iwm_awdl_service_caches.records(),
+             iwm_awdl_service_caches.resets());
     root->setProperty("ITLIwmAwdlSvcMerge", buf);
+    snprintf(buf, sizeof(buf), "peers %u evictions %u", iwm_awdl_service_caches.peers(),
+             iwm_awdl_service_caches.evictions);
+    root->setProperty("ITLIwmAwdlSvcPeers", buf);
+    snprintf(buf, sizeof(buf), "notawdl %u unsupported %u malformed %u | last v 0x%02x sub %u fc1 0x%02x",
+             sc->sc_awdl_rej_notawdl, sc->sc_awdl_rej_unsupported, sc->sc_awdl_rej_malformed,
+             sc->sc_awdl_rej_version, sc->sc_awdl_rej_subtype, sc->sc_awdl_rej_flags);
+    root->setProperty("ITLIwmAwdlRxReject", buf);
     {
         char p[320];
         int o = snprintf(p, sizeof(p), "own %u bad %u | psf %u mif %u other %u | tlv6 %u tlv2 %u | version %u | peers %u:",
@@ -1056,8 +1090,9 @@ iwm_awdl_publish(struct iwm_softc *sc)
                          sc->sc_awdl_p_other, sc->sc_awdl_p_tlv6, sc->sc_awdl_p_tlv2, sc->sc_awdl_p_version,
                          sc->sc_awdl_p_npeers);
         for (unsigned i = 0; i < sc->sc_awdl_p_npeers && o > 0 && (size_t)o < sizeof(p); i++)
-            o += snprintf(p + o, sizeof(p) - o, " ..:%02x:%02x frames %u tlv2 %u;", sc->sc_awdl_p_peers[i] >> 8,
-                          sc->sc_awdl_p_peers[i] & 0xff, sc->sc_awdl_p_peer_frames[i], sc->sc_awdl_p_peer_tlv2[i]);
+            o += snprintf(p + o, sizeof(p) - o, " ..:%02x:%02x frames %u tlv2 %u rej %u;", sc->sc_awdl_p_peers[i] >> 8,
+                          sc->sc_awdl_p_peers[i] & 0xff, sc->sc_awdl_p_peer_frames[i], sc->sc_awdl_p_peer_tlv2[i],
+                          sc->sc_awdl_p_peer_rej[i]);
         root->setProperty("ITLIwmAwdlPeerFrames", p);
     }
     {

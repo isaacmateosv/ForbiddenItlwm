@@ -149,6 +149,42 @@ int main()
     assert(actionInfo(af, 48, &ai) && ai.tlv6 && !ai.tlv2 && ai.tlvCount == 1);
     assert(!actionInfo(af, 52, &ai));                // TLV 2 runs past the end
     assert(!actionInfo(af, 39, &ai) && !actionInfo(nullptr, 64, &ai));
+
+    // Pacing and caps.
+    assert(syncIntervalMs(false) == 45 && syncIntervalMs(true) == 100);
+    assert(kDataTxQueued < kTxMaxQueued && kTxMaxQueued < 224);
+
+    // Per-peer service caches: two peers alternating keep their own records.
+    {
+        static PeerCaches<4> pc{};
+        auto frame = [](uint8_t peerLast, uint16_t sui, uint8_t rec, uint8_t *f) -> size_t {
+            memset(f, 0, 80);
+            f[0] = 0xd0; f[15] = peerLast;
+            f[40] = 6; f[41] = 5; f[42] = 0; f[46] = uint8_t(sui); f[47] = uint8_t(sui >> 8);
+            f[48] = 2; f[49] = 2; f[50] = 0; f[51] = rec; f[52] = rec;
+            return 53;
+        };
+        uint8_t f[80];
+        for (int round = 0; round < 10; round++) {
+            for (uint8_t p = 1; p <= 2; p++) {
+                size_t n = frame(p, 7, uint8_t(round % 3 + p * 10), f);
+                pc.forPeer(f + 10).note(f + 10, f, n);
+            }
+        }
+        assert(pc.peers() == 2);
+        assert(pc.resets() == 0);          // alternating peers no longer reset each other
+        assert(pc.records() == 6);         // 3 distinct records per peer kept
+        // A changed SUI still resets that peer's records, as iwx intends.
+        size_t n = frame(1, 8, 99, f);
+        pc.forPeer(f + 10).note(f + 10, f, n);
+        assert(pc.resets() == 1 && pc.records() == 4);
+        // Five peers in four slots: the least recently used one is evicted.
+        for (uint8_t p = 3; p <= 5; p++) {
+            n = frame(p, 1, 1, f);
+            pc.forPeer(f + 10).note(f + 10, f, n);
+        }
+        assert(pc.peers() == 4 && pc.evictions == 1);
+    }
     puts("iwm_awdl_mac ok");
     return 0;
 }

@@ -7,6 +7,8 @@
 
 #include <stdint.h>
 #include <stddef.h>
+#include <string.h>
+#include <AWDLServiceMerge.hpp>
 
 namespace IwmAwdl {
 
@@ -66,9 +68,12 @@ inline void listenerAddress(const uint8_t station[6], uint8_t out[6])
 /* Stage 3b/3c: the listener's station and queue, as Linux's snif station. */
 constexpr uint8_t kStaId = 2;        /* IWM_MONITOR_STA_ID; unused in station mode */
 constexpr uint8_t kQueue = 2;        /* IWM_DQA_INJECT_MONITOR_QUEUE; its ring is allocated at attach */
-constexpr unsigned kTxIntervalMs = 100;
+constexpr unsigned kTxIntervalMs = 100;     /* sync interval while data flows (iwx) */
+constexpr unsigned kSyncIdleMs = 45;        /* sync interval when idle (iwx kSyncIdleIntervalUS) */
+constexpr unsigned kDataActiveMs = 1000;    /* "data flows" = data sent or received this recently */
+constexpr unsigned syncIntervalMs(bool dataActive) { return dataActive ? kTxIntervalMs : kSyncIdleMs; }
 /* Never let the listener's ring fill: a full ring would set OACTIVE and stall the station too. */
-constexpr unsigned kTxMaxQueued = 8;
+constexpr unsigned kTxMaxQueued = 112;   /* sync frames still go out above the data cap */
 
 constexpr bool txRoom(unsigned queued) { return queued < kTxMaxQueued; }
 
@@ -128,7 +133,7 @@ constexpr uint32_t ofdmRateNFlags(uint8_t plcp, uint8_t ant, unsigned antPos)
 
 /* Pump pacing: sync frames every kTxIntervalMs; data ticks faster while macOS has frames queued. */
 constexpr unsigned kDataTickMs = 10;
-constexpr unsigned kDataTxQueued = 32;   /* ring 2 never gets near IWM_TX_RING_HIMARK (224) */
+constexpr unsigned kDataTxQueued = 96;   /* below kTxMaxQueued; ring 2 never gets near IWM_TX_RING_HIMARK (224) */
 
 /* Diagnostics: what each queue-2 frame was, so its completion can be counted per kind. */
 enum FrameKind : uint8_t { kKindNone = 0, kKindSync = 1, kKindDataUcast = 2, kKindDataGroup = 3, kKindOther = 4 };
@@ -173,6 +178,45 @@ inline bool actionInfo(const uint8_t *f, size_t length, ActionInfo *out)
     }
     return true;
 }
+
+/*
+ * One ItlAWDL::PeerServiceCache per sender. iwx keeps a single cache, so with two Apple
+ * devices nearby each one's frame wiped the other's records (iwm v11: 4005 resets in
+ * 4208 frames). A peer keeps its slot; a new peer takes a free slot or the least
+ * recently used one.
+ */
+template <unsigned N>
+struct PeerCaches {
+    ItlAWDL::PeerServiceCache cache[N];
+    uint32_t lastUse[N];
+    uint32_t clock;
+    uint32_t evictions;
+
+    ItlAWDL::PeerServiceCache &forPeer(const uint8_t peer[6])
+    {
+        unsigned victim = 0;
+        ++clock;
+        for (unsigned i = 0; i < N; i++) {
+            if (cache[i].valid && !memcmp(cache[i].peer, peer, 6)) {
+                lastUse[i] = clock;
+                return cache[i];
+            }
+        }
+        for (unsigned i = 0; i < N; i++) {
+            if (!cache[i].valid) { victim = i; goto take; }
+            if (lastUse[i] < lastUse[victim]) victim = i;
+        }
+        ++evictions;
+    take:
+        cache[victim].clear();
+        memcpy(cache[victim].peer, peer, 6);
+        lastUse[victim] = clock;
+        return cache[victim];
+    }
+    unsigned records() const { unsigned r = 0; for (unsigned i = 0; i < N; i++) r += cache[i].records; return r; }
+    uint32_t resets() const { uint32_t r = 0; for (unsigned i = 0; i < N; i++) r += cache[i].resets; return r; }
+    unsigned peers() const { unsigned p = 0; for (unsigned i = 0; i < N; i++) p += cache[i].valid ? 1 : 0; return p; }
+};
 
 } // namespace IwmAwdl
 
