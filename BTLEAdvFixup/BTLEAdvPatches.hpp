@@ -145,21 +145,25 @@ static_assert(sizeof(randomAddressFind) == sizeof(randomAddressReplace), "patch 
 static_assert(sizeof(extendedConnectionFind) == sizeof(extendedConnectionReplace), "patch size");
 #endif
 
-// Every patch this build tries, in the order they're applied. scanningOnly ones are skipped with -btlenoscan.
-struct Patch { const uint8_t *find; const uint8_t *replace; size_t size; bool scanningOnly; };
-#define BTLEADV_PATCH(f, r, scan) Patch{f, r, sizeof(f), scan}
+// Every patch this build tries, in the order they're applied. scanningOnly ones are skipped with -btlenoscan;
+// with -btleadvlegacy (Bluetooth 4.x) both scanningOnly and connectionOnly ones are, as the controller has
+// neither extended scanning nor extended connections (Amossella/continuity-latitude-5580's legacy mask).
+struct Patch { const uint8_t *find; const uint8_t *replace; size_t size; bool scanningOnly; bool connectionOnly; };
+#define BTLEADV_PATCH(f, r, scan) Patch{f, r, sizeof(f), scan, false}
+#define BTLEADV_CONN_PATCH(f, r) Patch{f, r, sizeof(f), false, true}
 static const Patch kPatches[] = {
     BTLEADV_PATCH(advertisingFind, advertisingReplace, false),
     BTLEADV_PATCH(randomAddressFind, randomAddressReplace, false),
-    BTLEADV_PATCH(extendedConnectionFind, extendedConnectionReplace, false),
+    BTLEADV_CONN_PATCH(extendedConnectionFind, extendedConnectionReplace),
     BTLEADV_PATCH(scanningFind, scanningReplace, true),
 #if !defined(BTLEADV_SEQUOIA) && !defined(BTLEADV_SONOMA)
     BTLEADV_PATCH(advertisingFind2673, advertisingReplace2673, false),
     BTLEADV_PATCH(randomAddressFind2673, randomAddressReplace2673, false),
-    BTLEADV_PATCH(extendedConnectionFind2673, extendedConnectionReplace2673, false),
+    BTLEADV_CONN_PATCH(extendedConnectionFind2673, extendedConnectionReplace2673),
     BTLEADV_PATCH(scanningFind2673, scanningReplace2673, true),
-    BTLEADV_PATCH(extendedConnectionFind2672, extendedConnectionReplace2672, false),
+    BTLEADV_CONN_PATCH(extendedConnectionFind2672, extendedConnectionReplace2672),
 #endif
 };
 #undef BTLEADV_PATCH
+#undef BTLEADV_CONN_PATCH
 }

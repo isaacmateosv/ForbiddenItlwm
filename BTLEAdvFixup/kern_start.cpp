@@ -11,15 +11,23 @@
 #include <Headers/plugin_start.hpp>
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/usb/IOUSBHostDevice.h>
+#include <IOKit/IOLib.h>
 #include <kern/clock.h>
+#include <kern/thread_call.h>
 #include <mach/mach_time.h>
 #include "BTLEAdvPatches.hpp"
 #include "BTLEAdvHci.hpp"
+#include "BTLEAdvLegacy.hpp"
 
 // Patches bluetoothd's pages as they're validated, the same way BlueToolFixup does.
 // Lilu's onProcLoad route was tried first and didn't apply to this process.
 static mach_vm_address_t orig_cs_validate {};
 static bool patchScanning {};
+// -btleadvlegacy: Bluetooth 4.x controllers (8260/8265, ...). bluetoothd's advertising set commands are
+// translated to legacy advertising (BTLEAdvLegacy.hpp, from Amossella/continuity-latitude-5580), and the
+// extended scanning and extended connection patches stay off.
+static bool legacyMode {};
+static bool patchExtendedConnection {true};
 
 static void patched_cs_validate_page(vnode_t vp, memory_object_t pager, memory_object_offset_t page_offset,
                                      const void *data, int *validated_p, int *tainted_p, int *nx_p) {
@@ -30,7 +38,7 @@ static void patched_cs_validate_page(vnode_t vp, memory_object_t pager, memory_o
         return;
     // Each set only matches its own bluetoothd build; on any other build nothing changes.
     for (const auto &patch : BTLEAdv::kPatches)
-        if (!patch.scanningOnly || patchScanning)
+        if ((!patch.scanningOnly || patchScanning) && (!patch.connectionOnly || patchExtendedConnection))
             KernelPatcher::findAndReplace(const_cast<void *>(data), PAGE_SIZE, patch.find, patch.size,
                                           patch.replace, patch.size);
 }
@@ -115,23 +123,304 @@ static IOReturn sendExtra(void *that, IOService *provider, const StandardUSB::De
     return result;
 }
 
+// ---------------------------------------------------------------------------------------------
+// Legacy translator glue (-btleadvlegacy). Ported from Amossella/continuity-latitude-5580 @ 38a1239
+// (GPL-3.0-only); event pipe from this file's own capture (interruptPipe) instead of
+// getEndpointDescriptor, and the async io hook shared with the LE data length fix below.
+//
+// Commands: bluetoothd's deviceRequest is intercepted as before. Advertising set commands are
+// swapped for the translator's harmless read, and the translator's own legacy commands go out
+// from a thread call, one at a time.
+// Events: HCI events come back on the controller's interrupt IN pipe. Its transfers are wrapped
+// so the translator can rewrite each event in place before bluetoothd's completion runs.
+// ---------------------------------------------------------------------------------------------
+namespace Legacy = BTLEAdv::Legacy;
+
+static IOSimpleLock *legacyLock {};
+static Legacy::Core legacyCore;
+static void *legacyDevice {};                      // IOUSBHostDevice of the Intel controller, retained
+static IOService *legacyProvider {};               // bluetoothd's client, retained
+static StandardUSB::DeviceRequest legacyTemplate {};
+static bool legacyHaveTemplate {};
+static thread_call_t legacyWork {}, legacyTimer {};
+
+static uint32_t ioAsync {}, ioSync {}, ioWrapped {}, poolEmpty {}, eventsMatched {}, eventsChanged {};
+static uint32_t replacedSync {}, replacedAsync {}, ownUsbFail {}, waitedForOwn {}, prepareFail {};
+static bool routedPipeSync {};
+
+static uint64_t nowMs() { return nowNanoseconds() / 1000000ULL; }
+
+// The translator's state is touched from bluetoothd's threads, USB completions and the thread
+// calls. Held only around translator calls, never across a USB call.
+struct Locked {
+    IOInterruptState state;
+    Locked() { state = IOSimpleLockLockDisableInterrupt(legacyLock); legacyCore.now = nowMs(); }
+    ~Locked() { IOSimpleLockUnlockEnableInterrupt(legacyLock, state); }
+};
+
+// Completion contexts: one per wrapped transfer, from a fixed pool.
+struct IoCtx {
+    volatile UInt32 busy;
+    IOUSBHostCompletion mine, orig;
+    IOMemoryDescriptor *desc;
+    void *pipe;
+    IOBufferMemoryDescriptor *own;
+    uint32_t origLength;
+};
+static IoCtx ctxPool[64];
+static IoCtx *ctxAlloc() {
+    for (auto &c : ctxPool)
+        if (OSCompareAndSwap(0, 1, &c.busy)) return &c;
+    return nullptr;
+}
+static void ctxFree(IoCtx *c) { OSCompareAndSwap(1, 0, &c->busy); }
+
+// The Intel controller's HCI event pipe, as captured at its creation.
+static bool legacyEventPipe(void *pipe) { return pipe && pipe == interruptPipe; }
+
+static void kickWork() { if (legacyWork) thread_call_enter(legacyWork); }
+
+// An HCI event just arrived from the controller: let the translator rewrite it in place.
+static void processEvent(IOMemoryDescriptor *desc, uint32_t bytes) {
+    uint8_t buf[300];
+    if (!desc || bytes < 3 || bytes > sizeof(buf)) return;
+    // The completion runs after IOUSBHostFamily unwired the caller's buffer; readBytes on an
+    // unwired descriptor panics ("IOGMD: not wired for the IODMACommand"), so wire it around the access.
+    if (desc->prepare() != kIOReturnSuccess) { ++prepareFail; return; }
+    bool matched = false, changed = false, work = false;
+    if (desc->readBytes(0, buf, bytes) == bytes) {
+        Locked l;
+        changed = legacyCore.onEvent(buf, bytes, matched);
+        work = legacyCore.wantsWork();
+    }
+    if (changed && desc->writeBytes(0, buf, bytes) == bytes) ++eventsChanged;
+    desc->complete();
+    if (matched) ++eventsMatched;
+    if (work) kickWork();
+}
+
+static void eventComplete(void *, void *parameter, IOReturn status, uint32_t bytes) {
+    auto *c = static_cast<IoCtx *>(parameter);
+    const IOUSBHostCompletion orig = c->orig;
+    if (status == kIOReturnSuccess) processEvent(c->desc, bytes);
+    ctxFree(c);
+    if (orig.action) orig.action(orig.owner, orig.parameter, status, bytes);
+}
+
+static void requestComplete(void *, void *parameter, IOReturn status, uint32_t bytes) {
+    auto *c = static_cast<IoCtx *>(parameter);
+    const IOUSBHostCompletion orig = c->orig;
+    const uint32_t origLength = c->origLength;
+    c->own->complete(kIODirectionOut);
+    c->own->release();
+    ctxFree(c);
+    // bluetoothd sent a longer command than went out; report its own length back.
+    if (orig.action) orig.action(orig.owner, orig.parameter, status, status == kIOReturnSuccess ? origLength : bytes);
+}
+
+// Sends the translator's replacement in place of bluetoothd's command.
+static IOReturn sendReplacement(void *that, IOService *provider, StandardUSB::DeviceRequest &request, const uint8_t *bytes,
+                                size_t size, unsigned int &length, IOUSBHostCompletion *completion, uint32_t timeout) {
+    auto *md = IOBufferMemoryDescriptor::withBytes(bytes, size, kIODirectionOut);
+    if (!md) return kIOReturnNoMemory;
+    if (md->prepare(kIODirectionOut) != kIOReturnSuccess) { md->release(); return kIOReturnNoMemory; }
+    StandardUSB::DeviceRequest replacement = request;
+    replacement.wLength = uint16_t(size);
+    unsigned int replacementLength = uint32_t(size);
+    const uint32_t origLength = request.wLength;
+    if (!completion) {
+        const IOReturn result = FunctionCast(patched_device_request, orig_device_request)(that, provider, replacement, nullptr, md, replacementLength, nullptr, timeout);
+        md->complete(kIODirectionOut);
+        md->release();
+        if (result == kIOReturnSuccess) length = origLength;
+        ++replacedSync;
+        return result;
+    }
+    auto *c = ctxAlloc();
+    if (!c) { md->complete(kIODirectionOut); md->release(); ++poolEmpty; return kIOReturnNoResources; }
+    c->orig = *completion;
+    c->own = md;
+    c->origLength = origLength;
+    c->mine.owner = completion->owner;
+    c->mine.action = requestComplete;
+    c->mine.parameter = c;
+    const IOReturn result = FunctionCast(patched_device_request, orig_device_request)(that, provider, replacement, nullptr, md, replacementLength, &c->mine, timeout);
+    if (result != kIOReturnSuccess) { md->complete(kIODirectionOut); md->release(); ctxFree(c); }
+    ++replacedAsync;
+    return result;
+}
+
+// Sends one of the translator's own commands to the controller, the way bluetoothd does.
+static IOReturn sendOwn(const uint8_t *bytes, size_t size) {
+    void *device = nullptr;
+    IOService *provider = nullptr;
+    StandardUSB::DeviceRequest request {};
+    {
+        Locked l;
+        if (legacyHaveTemplate && legacyDevice && legacyProvider) {
+            device = legacyDevice;
+            provider = legacyProvider;
+            request = legacyTemplate;
+            static_cast<OSObject *>(device)->retain();
+            provider->retain();
+        }
+    }
+    if (!device) return kIOReturnNotReady;
+    const IOReturn result = sendExtra(device, provider, request, bytes, size, kExtraTimeoutMS);
+    provider->release();
+    static_cast<OSObject *>(device)->release();
+    return result;
+}
+
+static void legacyWorkFn(thread_call_param_t, thread_call_param_t) {
+    uint8_t out[Legacy::kMaxCommand];
+    size_t n = 0;
+    {
+        Locked l;
+        if (legacyHaveTemplate) n = legacyCore.nextOwn(out);
+    }
+    if (!n) return;
+    if (sendOwn(out, n) != kIOReturnSuccess) {
+        ++ownUsbFail;
+        Locked l;
+        legacyCore.ownSendFailed();
+    }
+}
+
+static void setNumber(OSDictionary *d, const char *key, uint64_t value) {
+    if (auto *n = OSNumber::withNumber(value, 64)) { d->setObject(key, n); n->release(); }
+}
+
+// Everything worth knowing after a test boot, in the I/O Registry root as "BTLEAdvLegacy".
+static void publishStats() {
+    Legacy::Stats s;
+    { Locked l; s = legacyCore.st; }
+    auto *d = OSDictionary::withCapacity(40);
+    if (!d) return;
+    setNumber(d, "HostCommands", s.hostCommands); setNumber(d, "Translated", s.translated);
+    setNumber(d, "Rewritten", s.rewritten); setNumber(d, "Unmatched", s.unmatched);
+    setNumber(d, "OwnSent", s.ownSent); setNumber(d, "OwnDone", s.ownDone); setNumber(d, "NopEvents", s.nopEvents);
+    setNumber(d, "LastOwnOp", s.lastOwnOp); setNumber(d, "LastOwnStatus", s.lastOwnStatus);
+    setNumber(d, "AddrFail", s.addrFail); setNumber(d, "ParamFail", s.paramFail); setNumber(d, "DataFail", s.dataFail);
+    setNumber(d, "EnableOk", s.enableOk); setNumber(d, "EnableFail", s.enableFail); setNumber(d, "DisableOk", s.disableOk);
+    setNumber(d, "Rotations", s.rotations); setNumber(d, "Stuck", s.stuck); setNumber(d, "Truncated", s.truncated);
+    setNumber(d, "Connections", s.connections); setNumber(d, "SupportedPatched", s.supportedPatched);
+    setNumber(d, "EnabledSets", s.enabledSets); setNumber(d, "CurrentHandle", s.currentHandle);
+    setNumber(d, "IoAsync", ioAsync); setNumber(d, "IoSync", ioSync); setNumber(d, "IoWrapped", ioWrapped);
+    setNumber(d, "PoolEmpty", poolEmpty); setNumber(d, "EventsMatched", eventsMatched); setNumber(d, "EventsChanged", eventsChanged);
+    setNumber(d, "ReplacedSync", replacedSync); setNumber(d, "ReplacedAsync", replacedAsync);
+    setNumber(d, "OwnUsbFail", ownUsbFail); setNumber(d, "WaitedForOwn", waitedForOwn); setNumber(d, "PrepareFail", prepareFail);
+    setNumber(d, "RoutedPipeSync", routedPipeSync); setNumber(d, "HaveTemplate", legacyHaveTemplate);
+    setNumber(d, "EventPipeKnown", interruptPipe != nullptr);
+    IORegistryEntry::getRegistryRoot()->setProperty("BTLEAdvLegacy", d);
+    d->release();
+}
+
+static void armTimer() {
+    uint64_t deadline = 0;
+    clock_interval_to_deadline(20, kMillisecondScale, &deadline);
+    thread_call_enter_delayed(legacyTimer, deadline);
+}
+
+// Every 20 ms: rotation, stuck commands, pending work; statistics every 2 s.
+static void legacyTimerFn(thread_call_param_t, thread_call_param_t) {
+    static uint64_t lastPublish;
+    const uint64_t t = nowMs();
+    bool work;
+    {
+        Locked l;
+        legacyCore.tick(t);
+        work = legacyCore.wantsWork();
+    }
+    if (work) legacyWorkFn(nullptr, nullptr);
+    if (t - lastPublish >= 2000) {
+        lastPublish = t;
+        publishStats();
+    }
+    armTimer();
+}
+
+static bool legacyInflight() { Locked l; return legacyCore.inflight; }
+
+static IOReturn legacyDeviceRequest(void *that, IOService *provider, StandardUSB::DeviceRequest &request, void *data,
+                                    IOMemoryDescriptor *descriptor, unsigned int &length, IOUSBHostCompletion *completion,
+                                    uint32_t timeout, const uint8_t *hci, size_t hciLength) {
+    // Remember how to reach the controller, for the translator's own commands.
+    if (provider != legacyProvider || that != legacyDevice) {
+        IOService *oldProvider = nullptr;
+        void *oldDevice = nullptr;
+        provider->retain();
+        static_cast<OSObject *>(that)->retain();
+        {
+            Locked l;
+            oldProvider = legacyProvider; oldDevice = legacyDevice;
+            legacyProvider = provider; legacyDevice = that;
+            legacyTemplate = request;
+            legacyHaveTemplate = true;
+        }
+        if (oldProvider) oldProvider->release();
+        if (oldDevice) static_cast<OSObject *>(oldDevice)->release();
+    }
+    // Intel controllers take one command at a time: let the translator's own command finish.
+    for (int i = 0; i < 30 && legacyInflight(); ++i) { if (i == 0) ++waitedForOwn; IOSleep(1); }
+    bool legacyScanAddress = false;
+    IOLockLock(hciLock);
+    if (hciOwner != that) { hciState = BTLEAdv::State{}; hciOwner = that; }
+    legacyScanAddress = BTLEAdv::wantsLegacyScanAddress(hciState, hci, hciLength);
+    IOLockUnlock(hciLock);
+    if (legacyScanAddress) {
+        // IntelBTPatcher's workaround, sent before the scan command like the original. Its
+        // answer is hidden from bluetoothd too.
+        uint8_t fixed[9] = {0x05, 0x20, 0x06};
+        lilu_os_memcpy(fixed + 3, BTLEAdv::kFixedPatcherAddress, 6);
+        { Locked l; legacyCore.noteSilent(Legacy::kOpLeSetRandomAddress); }
+        sendExtra(that, provider, request, fixed, sizeof(fixed), timeout);
+    }
+    uint8_t out[Legacy::kMaxCommand];
+    bool replaced = false, work = false;
+    size_t n;
+    {
+        Locked l;
+        n = legacyCore.onHostCommand(hci, hciLength, out, replaced);
+        work = legacyCore.wantsWork();
+    }
+    IOReturn result;
+    if (replaced)
+        result = sendReplacement(that, provider, request, out, n, length, completion, timeout);
+    else
+        result = FunctionCast(patched_device_request, orig_device_request)(that, provider, request, data, descriptor, length, completion, timeout);
+    if (work) kickWork();
+    return result;
+}
+// ---------------------------------------------------------------------------------------------
+
 static IOReturn patched_device_request(void *that, IOService *provider, StandardUSB::DeviceRequest &request, void *data,
                                        IOMemoryDescriptor *descriptor, unsigned int &length,
                                        IOUSBHostCompletion *completion, uint32_t timeout) {
-    uint8_t hci[32] = {};
+    // 260 covers the longest advertising data command (0x2037: 3 + 4 + 251), read in legacy mode only.
+    uint8_t hci[260] = {};
+    const size_t limit = legacyMode ? sizeof(hci) : 32;
     size_t hciLength = 0;
     // Every USB device comes through here, so only look at the Intel Bluetooth controller.
     // Class requests to the device carry HCI commands; bRequest isn't reliable for this.
     // HCI commands are class requests, host to device, addressed to the device (or its interface).
     if (hciLock && (request.bmRequestType == 0x20 || request.bmRequestType == 0x21) && isIntelBluetooth(that)) {
         if (data) {
-            hciLength = min(size_t(request.wLength), sizeof(hci));
+            hciLength = min(size_t(request.wLength), limit);
             lilu_os_memcpy(hci, data, hciLength);
         } else if (descriptor && descriptor->prepare(kIODirectionOut) == kIOReturnSuccess) {
-            hciLength = min(size_t(descriptor->getLength()), sizeof(hci));
+            hciLength = min(min(size_t(descriptor->getLength()), size_t(request.wLength)), limit);
             descriptor->readBytes(0, hci, hciLength);
             descriptor->complete(kIODirectionOut);
         }
+    }
+    if (legacyMode && hciLength >= 3 && provider) {
+        static bool sawLegacyCommand {};
+        if (!sawLegacyCommand) {
+            sawLegacyCommand = true;
+            noteHook("BTLEAdvFirstRequest", request.bRequest);
+        }
+        return legacyDeviceRequest(that, provider, request, data, descriptor, length, completion, timeout, hci, hciLength);
     }
     bool legacyScanAddress = false;
     unsigned remoteReads = 0;
@@ -331,8 +620,12 @@ static IOReturn patched_pipe_io(void *that, IOMemoryDescriptor *dataBuffer, uint
         noteChanged("BTLEAdvLengthExpired", expired, lengthExpiredSeen);
         noteChanged("BTLEAdvLengthAborts", aborts, lengthAbortsSeen);
     }
+    // What the USB stack is given: the caller's completion, wrapped by the data length fix when it
+    // waits for this read, and that wrapped again by the legacy translator, whose rewrite runs first.
+    IOUSBHostCompletion *effective = completion;
+    DelayedCompletion *delayed = nullptr;
     if (wrap) {
-        auto *delayed = static_cast<DelayedCompletion *>(IOMalloc(sizeof(DelayedCompletion)));
+        delayed = static_cast<DelayedCompletion *>(IOMalloc(sizeof(DelayedCompletion)));
         if (delayed) {
             // The caller's completion is never modified: ours is a copy held in the same allocation, so
             // a caller that reuses its structure can't send a read pointing at a freed wrapper, and a
@@ -342,17 +635,49 @@ static IOReturn patched_pipe_io(void *that, IOMemoryDescriptor *dataBuffer, uint
             delayed->wrapped = *completion;
             delayed->wrapped.action = rewriteCompletion;
             delayed->wrapped.owner = delayed;
-            const IOReturn result = FunctionCast(patched_pipe_io, orig_pipe_io)(that, dataBuffer, bytesTransferred,
-                                                                                &delayed->wrapped, completionTimeoutMs);
-            // A refused submit never calls the completion, so nothing else would free this. That is the
-            // documented contract: IOUSBHostIOSource::io (which IOUSBHostPipe::io refers to) returns
-            // "kIOReturnSuccess if the completion will be called in the future, otherwise error" (audit V-2).
-            if (result != kIOReturnSuccess)
-                IOFree(delayed, sizeof(*delayed));
-            return result;
+            effective = &delayed->wrapped;
         }
     }
-    return FunctionCast(patched_pipe_io, orig_pipe_io)(that, dataBuffer, bytesTransferred, completion, completionTimeoutMs);
+    IoCtx *ctx = nullptr;
+    if (legacyMode && completion && dataBuffer && legacyEventPipe(that)) {
+        ++ioAsync;
+        ctx = ctxAlloc();
+        if (ctx) {
+            ctx->orig = *effective;
+            ctx->desc = dataBuffer;
+            ctx->pipe = that;
+            ctx->mine.owner = effective->owner;
+            ctx->mine.action = eventComplete;
+            ctx->mine.parameter = ctx;
+            effective = &ctx->mine;
+        } else {
+            ++poolEmpty;
+        }
+    }
+    const IOReturn result = FunctionCast(patched_pipe_io, orig_pipe_io)(that, dataBuffer, bytesTransferred, effective,
+                                                                        completionTimeoutMs);
+    // A refused submit never calls the completion, so nothing else would free these. That is the
+    // documented contract: IOUSBHostIOSource::io (which IOUSBHostPipe::io refers to) returns
+    // "kIOReturnSuccess if the completion will be called in the future, otherwise error" (audit V-2).
+    if (result != kIOReturnSuccess) {
+        if (ctx) ctxFree(ctx);
+        if (delayed) IOFree(delayed, sizeof(*delayed));
+    } else if (ctx) {
+        ++ioWrapped;
+    }
+    return result;
+}
+
+// The synchronous read some builds use for the event pipe: rewritten after it returns.
+static mach_vm_address_t orig_pipe_io_sync {};
+static IOReturn patched_pipe_io_sync(void *pipe, IOMemoryDescriptor *desc, uint32_t length, uint32_t &transferred,
+                                     uint32_t timeout) {
+    const IOReturn result = FunctionCast(patched_pipe_io_sync, orig_pipe_io_sync)(pipe, desc, length, transferred, timeout);
+    if (legacyMode && result == kIOReturnSuccess && desc && legacyEventPipe(pipe)) {
+        ++ioSync;
+        processEvent(desc, transferred);
+    }
+    return result;
 }
 
 static const char *usbHostPaths[] {"/System/Library/Extensions/IOUSBHostFamily.kext/Contents/MacOS/IOUSBHostFamily"};
@@ -385,14 +710,31 @@ PluginConfiguration ADDPR(config) {
         // Off unless asked for, so this kext can sit in the EFI doing nothing.
         if (!checkKernelArgument("-btleadv"))
             return;
-        // Advertising alone, to compare with both.
-        patchScanning = !checkKernelArgument("-btlenoscan");
+        legacyMode = checkKernelArgument("-btleadvlegacy");
+        // Advertising alone, to compare with both. Legacy controllers have neither extended scanning
+        // nor extended connections: only the advertising and random address patches.
+        patchScanning = !legacyMode && !checkKernelArgument("-btlenoscan");
+        patchExtendedConnection = !legacyMode;
         lilu.onPatcherLoadForce([](void *, KernelPatcher &patcher) {
             KernelPatcher::RouteRequest route("_cs_validate_page", patched_cs_validate_page, orig_cs_validate);
             if (!patcher.routeMultipleLong(KernelPatcher::KernelID, &route, 1))
                 SYSLOG("btleadv", "failed to route cs validation");
         });
         hciLock = IOLockAlloc();
+        if (legacyMode) {
+            legacyLock = IOSimpleLockAlloc();
+            legacyCore.init();
+            legacyWork = thread_call_allocate(legacyWorkFn, nullptr);
+            legacyTimer = thread_call_allocate(legacyTimerFn, nullptr);
+            if (!legacyLock || !legacyWork || !legacyTimer) {
+                SYSLOG("btleadv", "legacy translator: allocation failed, staying off");
+                legacyMode = false;
+            } else {
+                SYSLOG("btleadv", "legacy translator on");
+                armTimer();
+            }
+            noteHook("BTLEAdvLegacyMode", legacyMode ? 1 : 0);
+        }
         lengthLock = IOSimpleLockAlloc();
         if (!lengthLock)
             SYSLOG("btleadv", "no lock for the data length fix, it stays off");
@@ -431,6 +773,15 @@ PluginConfiguration ADDPR(config) {
             if (!configRouted && !initRouted)
                 SYSLOG("btleadv", "failed to route pipe creation");
             noteHook("BTLEAdvPipeHooks", (configRouted ? 1U : 0U) | (initRouted ? 2U : 0U) | (ioRouted ? 4U : 0U));
+            if (legacyMode) {
+                KernelPatcher::RouteRequest syncRoute("__ZN13IOUSBHostPipe2ioEP18IOMemoryDescriptorjRjj",
+                                                      patched_pipe_io_sync, orig_pipe_io_sync);
+                routedPipeSync = patcher.routeMultiple(index, &syncRoute, 1, address, size);
+                if (!routedPipeSync) {
+                    SYSLOG("btleadv", "failed to route sync pipe io");
+                    patcher.clearError();
+                }
+            }
         });
     }
 };

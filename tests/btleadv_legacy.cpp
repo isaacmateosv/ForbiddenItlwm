@@ -1,0 +1,227 @@
+// Host tests for the extended-to-legacy advertising translator (BTLEAdvLegacy.hpp).
+#include <BTLEAdvLegacy.hpp>
+#include <cassert>
+#include <cstdio>
+#include <cstring>
+#include <vector>
+using namespace BTLEAdv::Legacy;
+typedef std::vector<uint8_t> Bytes;
+
+static Core c;
+static uint16_t opOf(const std::vector<uint8_t> &v, int line) { if (v.size() < 3) { fprintf(stderr, "empty own command at line %d\n", line); assert(false); } return uint16_t(v[0] | v[1] << 8); }
+#define OP(v) opOf(v, __LINE__)
+
+static size_t host(Bytes cmd, uint8_t *out, bool &replaced) { return c.onHostCommand(cmd.data(), cmd.size(), out, replaced); }
+
+// The controller's Command Complete for opcode op with the given return parameters.
+static Bytes complete(uint16_t op, Bytes ret) {
+    Bytes e = {0x0e, uint8_t(3 + ret.size()), 1, uint8_t(op), uint8_t(op >> 8)};
+    e.insert(e.end(), ret.begin(), ret.end());
+    return e;
+}
+
+// Sends a translated host command and answers the harmless read; returns the event bluetoothd sees.
+static Bytes translated(Bytes cmd) {
+    uint8_t out[kMaxCommand]; bool replaced = false;
+    size_t n = host(cmd, out, replaced);
+    assert(replaced && n == 3 && out[2] == 0);
+    const uint16_t sent = rd16(out);
+    Bytes ev = sent == kOpLeReadBufferSize ? complete(sent, {0x00, 0xfb, 0x00, 0x0f}) : complete(sent, {0x00, 0x09});
+    bool matched = false;
+    assert(c.onEvent(ev.data(), ev.size(), matched) && matched);
+    return ev;
+}
+
+// Takes the next own command and answers it with status.
+static Bytes own(uint8_t status = 0) {
+    uint8_t out[kMaxCommand];
+    size_t n = c.nextOwn(out);
+    if (!n) return {};
+    Bytes cmd(out, out + n);
+    Bytes ev = complete(rd16(out), {status});
+    bool matched = false;
+    assert(c.onEvent(ev.data(), ev.size(), matched) && matched);
+    assert(ev[3] == 0 && ev[4] == 0);          // hidden from bluetoothd as a no-op
+    return cmd;
+}
+
+static Bytes params(uint8_t handle, uint16_t props, uint32_t interval, uint8_t ownType) {
+    Bytes p = {0x36, 0x20, 25, handle, uint8_t(props), uint8_t(props >> 8),
+               uint8_t(interval), uint8_t(interval >> 8), 0, uint8_t(interval), uint8_t(interval >> 8), 0,
+               7, ownType, 0, 0, 0, 0, 0, 0, 0, 0, 0x7f, 1, 0, 1, 0, 0};
+    assert(p.size() == 28);
+    return p;
+}
+static Bytes data(uint8_t handle, Bytes d, uint8_t op = 3, uint16_t opcode = 0x2037) {
+    Bytes p = {uint8_t(opcode), uint8_t(opcode >> 8), uint8_t(4 + d.size()), handle, op, 1, uint8_t(d.size())};
+    p.insert(p.end(), d.begin(), d.end());
+    return p;
+}
+static Bytes enable(bool on, Bytes handles) {
+    Bytes p = {0x39, 0x20, uint8_t(2 + 4 * handles.size()), uint8_t(on), uint8_t(handles.size())};
+    for (auto h : handles) { p.push_back(h); p.push_back(0); p.push_back(0); p.push_back(0); }
+    return p;
+}
+
+int main() {
+    c.init();
+    c.tick(1000);
+
+    // Capability reads answer as Bluetooth 5 would.
+    Bytes ev = translated({0x3b, 0x20, 0});
+    assert(ev[3] == 0x3b && ev[4] == 0x20 && ev[5] == 0 && ev[6] == kNumSetsReported);
+    ev = translated({0x3a, 0x20, 0});
+    assert(ev[3] == 0x3a && ev[5] == 0 && ev[6] == 31 && ev[7] == 0);
+
+    // Supported commands: the set command bits are added, the rest untouched.
+    uint8_t out[kMaxCommand]; bool replaced = true;
+    assert(host({0x02, 0x10, 0}, out, replaced) == 3 && !replaced);
+    Bytes ret(65, 0x11); ret[0] = 0; ev = complete(0x1002, ret);
+    bool matched = false;
+    assert(c.onEvent(ev.data(), ev.size(), matched) && matched);
+    assert(ev[6 + 36] == (0x11 | 0xfe) && ev[6 + 37] == (0x11 | 0x03) && ev[6 + 35] == 0x11);
+
+    // An unrelated pass-through command is left alone, and so is its answer.
+    assert(host({0x0b, 0x20, 7, 1, 0x30, 0, 0x30, 0, 0, 0}, out, replaced) == 10 && !replaced);
+    ev = complete(0x200b, {0});
+    assert(!c.onEvent(ev.data(), ev.size(), matched) && matched);
+
+    // Nothing to program yet.
+    assert(c.nextOwn(out) == 0);
+
+    // One set: address, connectable+scannable legacy params, data, enable.
+    const uint8_t addr[6] = {1, 2, 3, 4, 5, 0xc6};
+    Bytes ra = {0x35, 0x20, 7, 0}; ra.insert(ra.end(), addr, addr + 6);
+    ev = translated(ra); assert(ev[3] == 0x35 && ev[5] == 0);
+    ev = translated(params(0, 0x13, 0x30, 1)); assert(ev[3] == 0x36 && ev[5] == 0 && ev[6] == 9);
+    Bytes adv = {0x02, 0x01, 0x1a, 0x09, 0xff, 0x4c, 0x00, 0x10, 0x05, 0x01, 0x18, 0x41, 0x0a};
+    translated(data(0, adv));
+    translated(data(0, {0x03, 0x09, 'M', 'a'}, 3, 0x2038));
+    assert(c.nextOwn(out) == 0);                  // not enabled yet
+    translated(enable(true, {0}));
+
+    Bytes cmd = own();                            // controller not advertising: no disable
+    assert(OP(cmd) == 0x2005 && !memcmp(cmd.data() + 3, addr, 6));
+    cmd = own();
+    assert(OP(cmd) == 0x2006 && cmd.size() == 18);
+    assert(rd16(cmd.data() + 3) == 0x30 && cmd[7] == 0x00 && cmd[8] == 1 && cmd[16] == 7);
+    cmd = own();
+    assert(OP(cmd) == 0x2008 && cmd.size() == 35 && cmd[3] == adv.size() && !memcmp(cmd.data() + 4, adv.data(), adv.size()));
+    cmd = own();
+    assert(OP(cmd) == 0x2009 && cmd[3] == 4 && cmd[5] == 0x09);
+    cmd = own();
+    assert(OP(cmd) == 0x200a && cmd[3] == 1);
+    assert(c.ctrlEnabled && c.current == 0 && c.st.enableOk == 1);
+    assert(own().empty());
+
+    // Rotation needs two sets; one alone stays put.
+    c.tick(2000); assert(own().empty());
+
+    // Second set, non-connectable, short interval clamped to 100 ms, no address set: own type kept.
+    translated(params(1, 0x10, 0x20, 1));
+    translated(data(1, {0x07, 0xff, 0x4c, 0x00, 0x12, 0x02, 0x00, 0x03}));
+    translated(enable(true, {1}));
+    // Enabling marks dirty: the current set is reprogrammed (disable first).
+    cmd = own(); assert(OP(cmd) == 0x200a && cmd[3] == 0);
+    cmd = own(); assert(OP(cmd) == 0x2005);
+    cmd = own(); assert(OP(cmd) == 0x2006);
+    own(); own(); cmd = own(); assert(OP(cmd) == 0x200a && cmd[3] == 1);
+    assert(c.current == 0);
+    // Time to rotate: set 1 goes on air.
+    c.tick(2300);
+    cmd = own(); assert(OP(cmd) == 0x200a && cmd[3] == 0);
+    cmd = own(); assert(OP(cmd) == 0x2006);          // no address for set 1
+    assert(rd16(cmd.data() + 3) == 0xa0 && cmd[7] == 0x03 && cmd[8] == 1);
+    own(); own(); cmd = own(); assert(OP(cmd) == 0x200a && cmd[3] == 1);
+    assert(c.current == 1 && c.st.rotations == 1);
+    // Next turn goes back to set 0.
+    c.tick(2400); assert(own().empty());                       // too soon
+    c.tick(2600); own(); own(); own(); own(); own(); own();
+    assert(c.current == 0 && c.st.rotations == 2);
+
+    // Third turn: set 1 again, straight to parameters since it has no address.
+    c.tick(2900);
+    cmd = own(); assert(OP(cmd) == 0x200a && cmd[3] == 0);
+    cmd = own(); assert(OP(cmd) == 0x2006);
+    while (!own().empty()) {}
+    assert(c.current == 1 && c.st.rotations == 3 && c.ctrlEnabled);
+
+    // Bad parameters: the set isn't enabled and isn't retried until bluetoothd changes it.
+    c.init(); c.tick(5000);
+    translated(params(2, 0x13, 0x30, 0));
+    translated(enable(true, {2}));
+    cmd = own(0x12); assert(OP(cmd) == 0x2006 && cmd[8] == 0);   // public: no address step
+    assert(c.st.paramFail == 1);
+    assert(own().empty() && !c.ctrlEnabled);
+    translated(params(2, 0x13, 0x40, 0));                      // changed: tried again
+    cmd = own(); assert(OP(cmd) == 0x2006 && rd16(cmd.data() + 3) == 0x40);
+
+    // Address failure path, from scratch.
+    c.init(); c.tick(6000);
+    translated(ra);
+    translated(params(0, 0x13, 0x30, 1));
+    translated(enable(true, {0}));
+    cmd = own(0x0c); assert(OP(cmd) == 0x2005);
+    cmd = own(); assert(OP(cmd) == 0x2006 && cmd[8] == 0 && c.st.addrFail == 1);
+    while (!own().empty()) {}
+    assert(c.ctrlEnabled);
+
+    // A central connects: advertising stopped, so it is turned back on.
+    Bytes conn = {0x3e, 19, 0x01, 0x00, 0x40, 0x00, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+    assert(!c.onEvent(conn.data(), conn.size(), matched) && !c.ctrlEnabled);
+    cmd = own(); assert(OP(cmd) == 0x2005);          // no disable needed
+    while (!own().empty()) {}
+    assert(c.ctrlEnabled);
+
+    // Disabling all: one disable, then idle.
+    translated(enable(false, {}));
+    cmd = own(); assert(OP(cmd) == 0x200a && cmd[3] == 0);
+    assert(own().empty() && !c.ctrlEnabled && c.current == -1);
+
+    // Data fragments are joined; long data keeps only whole AD structures that fit.
+    c.init(); c.tick(7000);
+    translated(params(3, 0x10, 0xa0, 0));
+    Bytes a1 = {0x10, 0xff}; a1.resize(17, 0x41);             // 17 bytes
+    Bytes a2 = {0x10, 0xff}; a2.resize(17, 0x42);             // 17 more: only the first fits
+    translated(data(3, a1, 1)); translated(data(3, a2, 2));
+    assert(c.find(3)->dataLen == 34);
+    translated(enable(true, {3}));
+    own(); cmd = own();
+    assert(OP(cmd) == 0x2008 && cmd[3] == 17 && cmd[4 + 16] == 0x41 && c.st.truncated == 1);
+
+    // Stuck own command is dropped after kStuckMs and the turn restarts.
+    c.init(); c.tick(8000);
+    translated(params(4, 0x10, 0xa0, 0)); translated(enable(true, {4}));
+    assert(c.nextOwn(out) == 18 && c.inflight);
+    c.tick(8500); assert(c.inflight);
+    c.tick(9100); assert(!c.inflight && c.st.stuck == 1 && c.dirty);
+    assert(c.nextOwn(out) == 18);
+
+    // A busy host command holds own commands back.
+    c.init(); c.tick(10000);
+    translated(params(5, 0x10, 0xa0, 0)); translated(enable(true, {5}));
+    assert(host({0x0c, 0x20, 2, 1, 0}, out, replaced) == 5);  // scan enable, unanswered
+    assert(c.nextOwn(out) == 0);
+    c.tick(10300); assert(c.nextOwn(out) == 18);               // old enough to ignore
+
+    // Silent commands (IntelBTPatcher's scan address) are hidden too.
+    c.noteSilent(0x2005);
+    ev = complete(0x2005, {0});
+    assert(c.onEvent(ev.data(), ev.size(), matched) && matched && ev[3] == 0);
+
+    // Unknown Command Complete with no tracked command: untouched.
+    ev = complete(0x0c14, {0, 'x'});
+    assert(!c.onEvent(ev.data(), ev.size(), matched) && !matched);
+
+    // Truncated event buffers are ignored.
+    Bytes shortEv = {0x0e, 10, 1, 0x07};
+    assert(!c.onEvent(shortEv.data(), shortEv.size(), matched));
+
+    // HCI Reset forgets sets and controller state but keeps statistics.
+    const uint32_t before = c.st.hostCommands;
+    host({0x03, 0x0c, 0}, out, replaced);
+    assert(!c.find(5) && !c.ctrlEnabled && c.st.hostCommands == before + 1);
+
+    puts("btleadv_legacy: ok");
+    return 0;
+}

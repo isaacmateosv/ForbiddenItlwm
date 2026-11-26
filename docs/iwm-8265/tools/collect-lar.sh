@@ -21,7 +21,9 @@ reg() { ioreg -l -w0 | grep -E "$1" | sed -E 's/^[ |]+//' | sort -u; }
   ifconfig awdl0 2>&1 | head -8
   echo
   echo "== BTLEAdvFixup (BTLEAdvHookRouted should be Yes)"
-  reg '"BTLEAdv(HookRouted|PipeHooks|SetAddresses|FirstRequest|ExtraFailures)"' || echo "(none)"
+  reg '"BTLEAdv(HookRouted|PipeHooks|SetAddresses|FirstRequest|ExtraFailures|LegacyMode)"' || echo "(none)"
+  echo "-- legacy advertising translator (-btleadvlegacy): EnableOk, Rotations and OwnDone should rise"
+  ioreg -l -w0 -d1 | grep -E '"BTLEAdvLegacy"' | sed -E 's/,"/,\n  "/g' || echo "(translator off)"
   echo
   echo "== AWDL interface (Airport layer)"
   reg '"ItlwmAWDL(BuildCheck|InterfaceBuild|InterfaceTestEnabled|CreateResult|ActivationBlocked|SyncProbeStage)"' || echo "(none)"
@@ -40,4 +42,4 @@ reg() { ioreg -l -w0 | grep -E "$1" | sed -E 's/^[ |]+//' | sort -u; }
     --predicate 'eventMessage CONTAINS "itlwm: LAR:" OR eventMessage CONTAINS "itlwm: AWDL:" OR eventMessage CONTAINS "itlwm: FW:"' 2>&1 | tail -n 200
 } > "$out" 2>&1
 echo "Saved $out"
-grep -E 'HookRouted|awdl0:|status:|"ITLIwm(LarMode|ApCountry|AwdlGate|AwdlMac(Active|Channel|Latched|LatchReason|LastErr)|AwdlSta|AwdlTx|AwdlRx(Frames|Forwarded|Refused)|AwdlMode|AwdlMultiEnabled|AwdlData|AwdlDiag|AwdlSvcMerge|AwdlPeerFrames|AwdlRxReject|AwdlSvcPeers|AwdlQuota|Fw)' "$out" | tail -n 40
+grep -E 'HookRouted|LegacyMode|"EnableOk"|"Rotations"|"EnableFail"|awdl0:|status:|"ITLIwm(LarMode|ApCountry|AwdlGate|AwdlMac(Active|Channel|Latched|LatchReason|LastErr)|AwdlSta|AwdlTx|AwdlRx(Frames|Forwarded|Refused)|AwdlMode|AwdlMultiEnabled|AwdlData|AwdlDiag|AwdlSvcMerge|AwdlPeerFrames|AwdlRxReject|AwdlSvcPeers|AwdlQuota|Fw)' "$out" | tail -n 40
