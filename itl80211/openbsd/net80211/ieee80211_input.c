@@ -1017,14 +1017,28 @@ void
 ieee80211_input_ba_gap_timeout(void *arg)
 {
     struct ieee80211_rx_ba *ba = (struct ieee80211_rx_ba *)arg;
-    struct ieee80211_node *ni = ba->ba_ni;
-    struct ieee80211com *ic = ni->ni_ic;
+    struct ieee80211_node *ni = ba ? ba->ba_ni : NULL;
+    struct ieee80211com *ic = ni ? ni->ni_ic : NULL;
     int s, skipped;
+    
+    /*
+     * The session may have been torn down after this timer was armed: its
+     * reorder buffer is then gone (AirportItlwm 2.4 panicked here on
+     * ba->ba_buf == NULL, ieee80211_input_ba_gap_timeout + 87, with heavy RX
+     * traffic and Bluetooth coex on an 8265). Nothing to skip without one.
+     */
+    if (ic == NULL || ba->ba_buf == NULL || ba->ba_state != IEEE80211_BA_AGREED)
+        return;
     
     ic->ic_stats.is_ht_rx_ba_window_gap_timeout++;
     
     s = splnet();
     
+    /* Checked again under splnet: teardown may have run in between. */
+    if (ba->ba_buf == NULL || ba->ba_state != IEEE80211_BA_AGREED) {
+        splx(s);
+        return;
+    }
     skipped = ieee80211_input_ba_gap_skip(ba);
     ic->ic_stats.is_ht_rx_ba_frame_lost += skipped;
     if (skipped) {
@@ -3255,10 +3269,21 @@ ieee80211_addba_req_refuse(struct ieee80211com *ic, struct ieee80211_node *ni,
                            uint8_t tid)
 {
     struct ieee80211_rx_ba *ba = &ni->ni_rx_ba[tid];
+    int i;
     
-    free(ba->ba_buf);
-    ba->ba_buf = NULL;
+    /*
+     * As the DELBA paths do: the session's timers go before its buffer, so a
+     * gap timer armed for an earlier agreement can't fire on a freed one.
+     */
     ba->ba_state = IEEE80211_BA_INIT;
+    timeout_del(&ba->ba_to);
+    timeout_del(&ba->ba_gap_to);
+    if (ba->ba_buf != NULL) {
+        for (i = 0; i < IEEE80211_BA_MAX_WINSZ; i++)
+            mbuf_freem(ba->ba_buf[i].m);
+        free(ba->ba_buf);
+        ba->ba_buf = NULL;
+    }
     
     /* MLME-ADDBA.response */
     IEEE80211_SEND_ACTION(ic, ni, IEEE80211_CATEG_BA,
