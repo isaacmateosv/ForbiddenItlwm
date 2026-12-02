@@ -150,9 +150,72 @@ int main()
     assert(!actionInfo(af, 52, &ai));                // TLV 2 runs past the end
     assert(!actionInfo(af, 39, &ai) && !actionInfo(nullptr, 64, &ai));
 
-    // Pacing and caps.
+    // Pacing, caps, and SCD byte-count table encoding.
     assert(syncIntervalMs(false) == 45 && syncIntervalMs(true) == 100);
-    assert(kDataTxQueued < kTxMaxQueued && kTxMaxQueued < 224);
+    assert(kDataTxQueued < kTxMaxQueued && kTxMaxQueued < 64);
+    assert(scdByteCountEntry(8, 0) == 2);
+    assert(scdByteCountEntry(8, 2) == (2u | (2u << 12)));
+    assert(scdByteCountEntry(9, 2) == (3u | (2u << 12)));
+    assert(scdByteCountEntry(1500, 2) == (375u | (2u << 12)));
+    assert((scdByteCountEntry(100, 0x12) >> 12) == 2);
+
+    // AW-timed sync and tick pacing.
+    assert(!syncDue(7999, false, true));
+    assert(syncDue(8000, false, true));
+    assert(!syncDue(8000, true, true));     // data active ignores AW-timed sync
+    assert(!syncDue(44999, false, false));
+    assert(syncDue(45000, false, false));
+    assert(!syncDue(99999, true, false));
+    assert(syncDue(100000, true, false));
+    assert(nextTickMs(true, true, 5000) == kDataTickMs);
+    assert(nextTickMs(false, false, 5000) == kIdleTickMs);
+    assert(nextTickMs(false, true, 0) == kIdleTickMs);
+    assert(nextTickMs(false, true, 50000) == kIdleTickMs);
+    assert(nextTickMs(false, true, 5000) == 5);
+    assert(nextTickMs(false, true, 400) == 1);
+
+    // Per-peer AW schedules: two peers on channel 149 both wake the listener without starving each other.
+    {
+        static PeerSchedules<4> ps{};
+        ps.clear();
+        auto makeSyncFrame = [](uint16_t awCounter, uint16_t downTU, uint8_t ch, uint8_t *out) -> size_t {
+            memset(out, 0, 128);
+            out[0] = 0xd0;
+            // TLV 4 (sync params, 31 bytes) at offset 40
+            out[40] = 4; out[41] = 31; out[42] = 0;
+            uint8_t *v4 = out + 43;
+            v4[1] = uint8_t(downTU & 0xff); v4[2] = uint8_t(downTU >> 8);
+            v4[5] = 16; v4[6] = 0;          // awPeriodTU = 16 TU -> EAW = 64 TU = 65536 us, AW = 16384 us
+            v4[27] = 4;                     // presence mode 4
+            v4[29] = uint8_t(awCounter & 0xff); v4[30] = uint8_t(awCounter >> 8);
+            // TLV 18 (channel sequence, 38 bytes) at offset 74
+            out[74] = 18; out[75] = 38; out[76] = 0;
+            uint8_t *v18 = out + 77;
+            v18[0] = 15; v18[1] = 3; v18[2] = 0; v18[3] = 3; v18[4] = 0xff; v18[5] = 0xff;
+            for (unsigned k = 0; k < 16; k++) {
+                v18[6 + 2 * k] = ch;
+                v18[7 + 2 * k] = ch <= 14 ? 81 : 124;
+            }
+            return 77 + 38;
+        };
+        uint8_t sf[128];
+        const uint8_t p1[6] = {0x02, 0, 0, 0, 0, 0x01};
+        const uint8_t p2[6] = {0x02, 0, 0, 0, 0, 0x02};
+        const uint64_t t0 = 1000000ULL;
+        // Peer 1: downCounter = 16 TU (16384 us) -> next EAW starts at t0 + 16384 us.
+        size_t n1 = makeSyncFrame(4, 16, 149, sf);
+        assert(ps.noteAction(p1, sf, n1, t0, 149));
+        // Peer 2: downCounter = 8 TU (8192 us) -> next EAW starts at t0 + 8192 us (sooner than peer 1!).
+        size_t n2 = makeSyncFrame(8, 8, 149, sf);
+        assert(ps.noteAction(p2, sf, n2, t0, 149));
+        assert(ps.freshCount(t0) == 2);
+        assert(ps.minUsUntilPresentAw(t0) == 8192ULL);
+        assert(ps.anyInPresentAwStart(t0 + 8192ULL + 500ULL, kAwSyncWindowUS));
+        assert(ps.anyInPresentAwStart(t0 + 16384ULL + 500ULL, kAwSyncWindowUS));
+        assert(!ps.anyInPresentAwStart(t0 + 4000ULL, kAwSyncWindowUS));
+        ps.clear();
+        assert(ps.freshCount(t0) == 0 && ps.minUsUntilPresentAw(t0) == 0);
+    }
 
     // Per-peer service caches: two peers alternating keep their own records.
     {

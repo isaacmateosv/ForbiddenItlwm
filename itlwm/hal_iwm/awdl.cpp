@@ -40,6 +40,8 @@
 
 /* Each peer's service records across its frames, one cache per sender (iwx keeps one). RX is in the gate. */
 static IwmAwdl::PeerCaches<4> iwm_awdl_service_caches;
+/* Per-peer AWDL schedules for -itlawdlawsync. All reads, writes and clears run inside the main command gate. */
+static IwmAwdl::PeerSchedules<4> iwm_awdl_peer_schedules;
 
 /* One AWDL data frame for awdl0, with the four zero bytes after it awdl0 expects (RX is in the gate). */
 static uint8_t iwm_awdl_data_buf[2304 + 4];
@@ -118,6 +120,9 @@ iwm_awdl_attach(struct iwm_softc *sc)
     sc->sc_awdl_rx_forward = sc->sc_awdl_enabled;
     /* The same flag iwx parses: macOS's peer manager needs the peer's whole service set in each frame. */
     sc->sc_awdl_svcmerge = sc->sc_awdl_enabled && PE_parse_boot_argn("-itlawdlsvcmerge", &dummy, sizeof(dummy));
+    /* -itlawdlawsync: wake for peers' Availability Windows on our channel, as iwx. */
+    sc->sc_awdl_awsync = sc->sc_awdl_tx_enabled && PE_parse_boot_argn("-itlawdlawsync", &dummy, sizeof(dummy));
+    iwm_awdl_peer_schedules.clear();
     /* Two-channel mode: the listener on PHY 1 when the station isn't on an allowed AWDL channel. */
     sc->sc_awdl_multi_enabled = sc->sc_awdl_sta_enabled &&
         PE_parse_boot_argn("-iwmawdlmulti", &dummy, sizeof(dummy));
@@ -366,6 +371,28 @@ iwm_awdl_sta_remove(struct iwm_softc *sc)
 
     if (!sc->sc_awdl_sta_active)
         return;
+    /*
+     * Close TX inside the command gate BEFORE flushing or removing the station/queue:
+     * the synchronous firmware commands below sleep (releasing the gate), so awdl_tx_task
+     * on sc_nswq could otherwise enter the gate and ring WRPTR on a disabled queue.
+     */
+    auto closeTx = [](struct iwm_softc *s) {
+        s->sc_awdl_sta_active = 0;
+        iwm_awdl_peer_schedules.clear();
+    };
+    if (getMainWorkLoop() && getMainWorkLoop()->inGate()) {
+        closeTx(sc);
+    } else if (getMainCommandGate()) {
+        getMainCommandGate()->runAction(
+            [](OSObject *, void *a0, void *, void *, void *) -> IOReturn {
+                auto *s = static_cast<struct iwm_softc *>(a0);
+                s->sc_awdl_sta_active = 0;
+                iwm_awdl_peer_schedules.clear();
+                return kIOReturnSuccess;
+            }, sc);
+    } else {
+        closeTx(sc);
+    }
     sc->sc_awdl_last_op = "queue-flush";
     err = iwm_flush_tx_path(sc, 1 << IwmAwdl::kQueue);
     if (err && gen == sc->sc_generation)
@@ -389,7 +416,6 @@ iwm_awdl_sta_remove(struct iwm_softc *sc)
         (void)iwm_send_cmd_pdu(sc, IWM_SCD_QUEUE_CFG, 0, sizeof(q), &q);
     }
     iwm_reset_tx_ring(sc, &sc->txq[IwmAwdl::kQueue]);
-    sc->sc_awdl_sta_active = 0;
 }
 
 /*
@@ -465,6 +491,15 @@ iwm_awdl_mac_add(struct iwm_softc *sc)
             goto fail;
         }
     }
+    if (getMainWorkLoop() && getMainWorkLoop()->inGate()) {
+        iwm_awdl_peer_schedules.clear();
+    } else if (getMainCommandGate()) {
+        getMainCommandGate()->runAction(
+            [](OSObject *, void *, void *, void *, void *) -> IOReturn {
+                iwm_awdl_peer_schedules.clear();
+                return kIOReturnSuccess;
+            });
+    }
     sc->sc_awdl_last_op = NULL;
     sc->sc_awdl_last_err = 0;
     sc->sc_awdl_active = 1;
@@ -475,7 +510,7 @@ iwm_awdl_mac_add(struct iwm_softc *sc)
     IOLog("itlwm: AWDL: listener added on channel %u (%s, station %d)\n", ch,
           multi ? "own PHY and binding, quota split" : "station's binding", sc->sc_awdl_sta_active);
     if (sc->sc_awdl_tx_enabled && sc->sc_awdl_sta_active)
-        timeout_add_msec(&sc->sc_awdl_tx_to, IwmAwdl::kTxIntervalMs);
+        timeout_add_msec(&sc->sc_awdl_tx_to, IwmAwdl::kIdleTickMs);
     return 0;
 
 fail:
@@ -524,7 +559,19 @@ iwm_awdl_mac_remove(struct iwm_softc *sc, const char *why)
         /* The firmware restarted: nothing of the listener is left in it. */
         timeout_del(&sc->sc_awdl_tx_to);
         itlIwmAwdlChannel = 0;
-        sc->sc_awdl_sta_active = 0;
+        if (getMainWorkLoop() && getMainWorkLoop()->inGate()) {
+            sc->sc_awdl_sta_active = 0;
+            iwm_awdl_peer_schedules.clear();
+        } else if (getMainCommandGate()) {
+            getMainCommandGate()->runAction(
+                [](OSObject *, void *a0, void *, void *, void *) -> IOReturn {
+                    static_cast<struct iwm_softc *>(a0)->sc_awdl_sta_active = 0;
+                    iwm_awdl_peer_schedules.clear();
+                    return kIOReturnSuccess;
+                }, sc);
+        } else {
+            sc->sc_awdl_sta_active = 0;
+        }
         sc->sc_awdl_multi = 0;
         sc->sc_awdl_active = 0;
         IOLockUnlock(sc->sc_awdl_lock);
@@ -629,7 +676,17 @@ iwm_awdl_hold(struct iwm_softc *sc, bool on, const char *why)
     if (!sc->sc_awdl_enabled)
         return;
     if (on) {
-        sc->sc_awdl_held = 1;
+        if (getMainWorkLoop() && getMainWorkLoop()->inGate()) {
+            sc->sc_awdl_held = 1;
+        } else if (getMainCommandGate()) {
+            getMainCommandGate()->runAction(
+                [](OSObject *, void *a0, void *, void *, void *) -> IOReturn {
+                    static_cast<struct iwm_softc *>(a0)->sc_awdl_held = 1;
+                    return kIOReturnSuccess;
+                }, sc);
+        } else {
+            sc->sc_awdl_held = 1;
+        }
         iwm_awdl_mac_remove(sc, why);
     } else {
         sc->sc_awdl_held = 0;
@@ -673,6 +730,9 @@ iwm_awdl_note_rx(struct iwm_softc *sc, mbuf_t m, int chanidx, int rssi)
                     sc->sc_awdl_d_rx_uc_other++;
                 sc->sc_awdl_d_last_rx_us = iwm_awdl_uptime_us();
                 sc->sc_awdl_last_data_us = sc->sc_awdl_d_last_rx_us;
+                if (sc->sc_awdl_awsync && !(frame[10] & 1) &&
+                    !(sc->sc_awdl_addr_known && !memcmp(frame + 10, sc->sc_awdl_addr, IEEE80211_ADDR_LEN)))
+                    iwm_awdl_peer_schedules.noteDataFrame(frame + 10, sc->sc_awdl_d_last_rx_us);
                 memcpy(iwm_awdl_data_buf, frame, flen);
                 memset(iwm_awdl_data_buf + flen, 0, 4);
                 itlAWDLObserveData(getController(), iwm_awdl_data_buf, flen + 4);
@@ -740,6 +800,11 @@ iwm_awdl_note_rx(struct iwm_softc *sc, mbuf_t m, int chanidx, int rssi)
             sc->sc_awdl_rej_subtype = len > 30 ? frame[30] : 0;
             sc->sc_awdl_rej_flags = frame[1];
             goto counted;
+        }
+        if (sc->sc_awdl_awsync && !fromOwn && !(frame[10] & 1)) {
+            if (iwm_awdl_peer_schedules.noteAction(frame + 10, frame, len, iwm_awdl_uptime_us(),
+                                                   uint8_t(sc->sc_awdl_channel)))
+                sc->sc_awdl_awsync_heard++;
         }
         if (sc->sc_awdl_svcmerge && !fromOwn) {
             /* As iwx: note this frame's records, then hand up a copy with the peer's missing ones added. */
@@ -823,7 +888,7 @@ iwm_awdl_tx_one(struct iwm_softc *sc)
     const uint64_t now = iwm_awdl_uptime_us();
 
     if ((sc->sc_flags & IWM_FLAG_SHUTDOWN) || !sc->sc_awdl_active || !sc->sc_awdl_sta_active ||
-        sc->sc_awdl_latched || !sc->sc_awdl_tx_enabled)
+        sc->sc_awdl_held || sc->sc_awdl_latched || !sc->sc_awdl_tx_enabled)
         return;
     /* The firmware's regulatory decision stands: checked before every tick. */
     iwm_awdl_place(sc, &want, &wantMulti);
@@ -831,14 +896,29 @@ iwm_awdl_tx_one(struct iwm_softc *sc)
         iwm_add_task(sc, sc->sc_nswq, &sc->awdl_task);
         return;
     }
-    /* macOS's data first, every tick; a sync frame at most every kTxIntervalMs. */
+    /* macOS's data first, every tick; a sync frame at most every syncIntervalMs, or at a peer's AW start. */
     moved = iwm_awdl_data_pump(sc);
     if (moved)
         sc->sc_awdl_last_data_us = now;
-    /* iwx's pacing: every 45 ms when idle, every 100 ms while data flows. */
-    if (now - sc->sc_awdl_last_sync_us <
-        IwmAwdl::syncIntervalMs(sc->sc_awdl_last_data_us &&
-                                now - sc->sc_awdl_last_data_us < IwmAwdl::kDataActiveMs * 1000ULL) * 1000ULL)
+    const bool dataActive = moved != 0 ||
+        (sc->sc_awdl_last_data_us && now - sc->sc_awdl_last_data_us < IwmAwdl::kDataActiveMs * 1000ULL);
+    bool awTimed = false;
+    uint64_t untilAwUS = 0;
+    if (sc->sc_awdl_awsync && !dataActive) {
+        struct AwQuery { uint64_t now; bool inStart; uint64_t until; } q{now, false, 0};
+        getMainCommandGate()->runAction(
+            [](OSObject *, void *a0, void *, void *, void *) -> IOReturn {
+                auto *q = static_cast<AwQuery *>(a0);
+                q->inStart = iwm_awdl_peer_schedules.anyInPresentAwStart(q->now, IwmAwdl::kAwSyncWindowUS);
+                q->until = iwm_awdl_peer_schedules.minUsUntilPresentAw(q->now);
+                return kIOReturnSuccess;
+            }, &q);
+        awTimed = q.inStart;
+        untilAwUS = q.until;
+    }
+    /* iwx's pacing: every 45 ms idle (or at a peer's AW start with -itlawdlawsync), every 100 ms while data flows. */
+    const uint64_t sinceSync = now - sc->sc_awdl_last_sync_us;
+    if (!IwmAwdl::syncDue(sinceSync, dataActive, awTimed))
         goto rearm;
     sc->sc_awdl_last_sync_us = now;
     if (!IwmAwdl::txRoom(sc->txq[IwmAwdl::kQueue].queued)) {
@@ -902,7 +982,7 @@ iwm_awdl_tx_one(struct iwm_softc *sc)
             auto *that = static_cast<ItlIwm *>(a0);
             auto *sc = static_cast<struct iwm_softc *>(a1);
             struct ieee80211com *ic = &sc->sc_ic;
-            if (!sc->sc_awdl_active || !sc->sc_awdl_sta_active || !ic->ic_bss) {
+            if (!sc->sc_awdl_active || !sc->sc_awdl_sta_active || sc->sc_awdl_held || !ic->ic_bss) {
                 mbuf_freem(static_cast<mbuf_t>(a2));
                 return kIOReturnNotReady;
             }
@@ -915,13 +995,28 @@ iwm_awdl_tx_one(struct iwm_softc *sc)
                 ieee80211_release_node(ic, ni);
             return e ? kIOReturnError : kIOReturnSuccess;
         }, this, sc, p);
-    if (err)
+    if (err) {
         sc->sc_awdl_tx_err++;
-    else
+    } else {
         sc->sc_awdl_tx_sent++;
+        if (awTimed)
+            sc->sc_awdl_awsync_sent++;
+    }
 rearm:
-    if (sc->sc_awdl_active && sc->sc_awdl_tx_enabled && !sc->sc_awdl_latched)
-        timeout_add_msec(&sc->sc_awdl_tx_to, moved ? IwmAwdl::kDataTickMs : IwmAwdl::kSyncIdleMs);
+    if (sc->sc_awdl_active && sc->sc_awdl_sta_active && !sc->sc_awdl_held &&
+        sc->sc_awdl_tx_enabled && !sc->sc_awdl_latched) {
+        if (sc->sc_awdl_awsync && !dataActive && awTimed) {
+            uint64_t nextAw = 0;
+            getMainCommandGate()->runAction(
+                [](OSObject *, void *a0, void *, void *, void *) -> IOReturn {
+                    *static_cast<uint64_t *>(a0) = iwm_awdl_peer_schedules.minUsUntilPresentAw(iwm_awdl_uptime_us());
+                    return kIOReturnSuccess;
+                }, &nextAw);
+            untilAwUS = nextAw;
+        }
+        timeout_add_msec(&sc->sc_awdl_tx_to,
+                         IwmAwdl::nextTickMs(dataActive, sc->sc_awdl_awsync != 0, untilAwUS));
+    }
 }
 
 /*
@@ -944,7 +1039,7 @@ iwm_awdl_data_pump(struct iwm_softc *sc)
             struct ieee80211com *ic = &sc->sc_ic;
             unsigned sent = 0;
             (void)itlAWDLServiceTransmit(that->getController());
-            while (sc->sc_awdl_active && sc->sc_awdl_sta_active && ic->ic_bss &&
+            while (sc->sc_awdl_active && sc->sc_awdl_sta_active && !sc->sc_awdl_held && ic->ic_bss &&
                    sc->txq[IwmAwdl::kQueue].queued < IwmAwdl::kDataTxQueued) {
                 mbuf_t m = NULL;
                 if (itlAWDLBuildTransmit(that->getController(), &m) != kIOReturnSuccess || !m)
@@ -1079,6 +1174,9 @@ iwm_awdl_publish(struct iwm_softc *sc)
     snprintf(buf, sizeof(buf), "peers %u evictions %u", iwm_awdl_service_caches.peers(),
              iwm_awdl_service_caches.evictions);
     root->setProperty("ITLIwmAwdlSvcPeers", buf);
+    snprintf(buf, sizeof(buf), "%s heard %u sent %u", sc->sc_awdl_awsync ? "on" : "off",
+             sc->sc_awdl_awsync_heard, sc->sc_awdl_awsync_sent);
+    root->setProperty("ITLIwmAwdlAwSync", buf);
     snprintf(buf, sizeof(buf), "notawdl %u unsupported %u malformed %u | last v 0x%02x sub %u fc1 0x%02x",
              sc->sc_awdl_rej_notawdl, sc->sc_awdl_rej_unsupported, sc->sc_awdl_rej_malformed,
              sc->sc_awdl_rej_version, sc->sc_awdl_rej_subtype, sc->sc_awdl_rej_flags);

@@ -9,6 +9,7 @@
 #include <stddef.h>
 #include <string.h>
 #include <AWDLServiceMerge.hpp>
+#include <AWDLPeerSchedule.hpp>
 
 namespace IwmAwdl {
 
@@ -72,10 +73,26 @@ constexpr unsigned kTxIntervalMs = 100;     /* sync interval while data flows (i
 constexpr unsigned kSyncIdleMs = 45;        /* sync interval when idle (iwx kSyncIdleIntervalUS) */
 constexpr unsigned kDataActiveMs = 1000;    /* "data flows" = data sent or received this recently */
 constexpr unsigned syncIntervalMs(bool dataActive) { return dataActive ? kTxIntervalMs : kSyncIdleMs; }
-/* Never let the listener's ring fill: a full ring would set OACTIVE and stall the station too. */
-constexpr unsigned kTxMaxQueued = 112;   /* sync frames still go out above the data cap */
+/* -itlawdlawsync: wake for the start of each peer's AW on our channel, at most once per 8 ms (iwx). */
+constexpr uint64_t kAwSyncWindowUS = 2000;
+constexpr uint64_t kAwSyncMinGapUS = 8000;
+/* Keep queue 2 strictly below IWM_FRAME_LIMIT (64) so SCD window/frame limit is never exceeded. */
+constexpr unsigned kTxMaxQueued = 56;       /* sync frames still go out above the data cap */
 
 constexpr bool txRoom(unsigned queued) { return queued < kTxMaxQueued; }
+
+/* SCD byte-count table entry: dword count in bits 0..11, sta_id in bits 12..15. */
+constexpr uint16_t scdByteCountEntry(uint16_t lenBytes, uint8_t staId)
+{
+    return uint16_t((((lenBytes + 3u) / 4u) & 0x0fffu) | (uint16_t(staId & 0x0fu) << 12));
+}
+
+constexpr bool syncDue(uint64_t sinceSyncUS, bool dataActive, bool awTimed)
+{
+    if (!dataActive && awTimed && sinceSyncUS >= kAwSyncMinGapUS)
+        return true;
+    return sinceSyncUS >= uint64_t(syncIntervalMs(dataActive)) * 1000ULL;
+}
 
 /*
  * One TX chain (mask 1 = A, 2 = B) from the firmware's valid set, preferring one
@@ -131,9 +148,21 @@ constexpr uint32_t ofdmRateNFlags(uint8_t plcp, uint8_t ant, unsigned antPos)
     return uint32_t(plcp) | (uint32_t(ant) << antPos);
 }
 
-/* Pump pacing: sync frames every kTxIntervalMs; data ticks faster while macOS has frames queued. */
-constexpr unsigned kDataTickMs = 10;
-constexpr unsigned kDataTxQueued = 96;   /* below kTxMaxQueued; ring 2 never gets near IWM_TX_RING_HIMARK (224) */
+/* Pump pacing: 2 ms while data is active, up to 20 ms idle (or sooner for a peer's next AW). */
+constexpr unsigned kDataTickMs = 2;
+constexpr unsigned kIdleTickMs = 20;
+constexpr unsigned kDataTxQueued = 48;   /* strictly below kTxMaxQueued (56) and IWM_FRAME_LIMIT (64) */
+
+constexpr unsigned nextTickMs(bool dataActive, bool awSyncOn, uint64_t untilAwUS)
+{
+    unsigned ms = dataActive ? kDataTickMs : kIdleTickMs;
+    if (!dataActive && awSyncOn && untilAwUS) {
+        const unsigned awMs = untilAwUS >= 1000ULL ? unsigned(untilAwUS / 1000ULL) : 1u;
+        if (awMs < ms)
+            ms = awMs;
+    }
+    return ms;
+}
 
 /* Diagnostics: what each queue-2 frame was, so its completion can be counted per kind. */
 enum FrameKind : uint8_t { kKindNone = 0, kKindSync = 1, kKindDataUcast = 2, kKindDataGroup = 3, kKindOther = 4 };
@@ -216,6 +245,125 @@ struct PeerCaches {
     unsigned records() const { unsigned r = 0; for (unsigned i = 0; i < N; i++) r += cache[i].records; return r; }
     uint32_t resets() const { uint32_t r = 0; for (unsigned i = 0; i < N; i++) r += cache[i].resets; return r; }
     unsigned peers() const { unsigned p = 0; for (unsigned i = 0; i < N; i++) p += cache[i].valid ? 1 : 0; return p; }
+};
+
+/*
+ * Per-peer AWDL schedule table (up to N nearby Apple devices) for -itlawdlawsync.
+ * Unlike a single slot, an idle nearby device cannot starve another peer that just
+ * opened AirDrop. All accesses happen under the workloop command gate.
+ */
+template <unsigned N>
+struct PeerSchedules {
+    struct Entry {
+        bool used;
+        uint8_t peer[6];
+        uint32_t lastUse;
+        ItlAWDL::PeerSchedule sched;
+    };
+    Entry entries[N];
+    uint32_t clock;
+
+    void clear()
+    {
+        for (unsigned i = 0; i < N; i++) {
+            entries[i].used = false;
+            entries[i].lastUse = 0;
+            entries[i].sched.assumeZero = true;
+            entries[i].sched.reset();
+        }
+        clock = 0;
+    }
+
+    int find(const uint8_t peer[6]) const
+    {
+        for (unsigned i = 0; i < N; i++)
+            if (entries[i].used && !memcmp(entries[i].peer, peer, 6))
+                return int(i);
+        return -1;
+    }
+
+    Entry &forPeer(const uint8_t peer[6], uint64_t nowUS)
+    {
+        ++clock;
+        int idx = find(peer);
+        if (idx >= 0) {
+            entries[idx].lastUse = clock;
+            return entries[idx];
+        }
+        unsigned victim = 0;
+        for (unsigned i = 0; i < N; i++) {
+            if (!entries[i].used || !entries[i].sched.fresh(nowUS)) {
+                victim = i;
+                goto take;
+            }
+            if (entries[i].lastUse < entries[victim].lastUse)
+                victim = i;
+        }
+    take:
+        entries[victim].used = true;
+        memcpy(entries[victim].peer, peer, 6);
+        entries[victim].lastUse = clock;
+        entries[victim].sched.assumeZero = true;
+        entries[victim].sched.reset();
+        return entries[victim];
+    }
+
+    bool noteAction(const uint8_t peer[6], const uint8_t *frame, size_t len, uint64_t nowUS, uint8_t channel)
+    {
+        ItlAWDL::PeerSyncInfo sync{};
+        bool badSeq = false;
+        if (ItlAWDL::peerSyncFromAction(frame, len, &sync, &badSeq)) {
+            Entry &e = forPeer(peer, nowUS);
+            e.sched.notePeerFrame(nowUS);
+            e.sched.note(sync, nowUS, channel);
+            return true;
+        }
+        const int idx = find(peer);
+        if (idx >= 0) {
+            if (badSeq)
+                entries[idx].sched.invalidate();
+            else
+                entries[idx].sched.notePeerFrame(nowUS);
+        }
+        return false;
+    }
+
+    void noteDataFrame(const uint8_t peer[6], uint64_t nowUS)
+    {
+        const int idx = find(peer);
+        if (idx >= 0)
+            entries[idx].sched.notePeerFrame(nowUS);
+    }
+
+    bool anyInPresentAwStart(uint64_t nowUS, uint64_t windowUS) const
+    {
+        for (unsigned i = 0; i < N; i++)
+            if (entries[i].used && entries[i].sched.inPresentAwStart(nowUS, windowUS, true))
+                return true;
+        return false;
+    }
+
+    uint64_t minUsUntilPresentAw(uint64_t nowUS) const
+    {
+        uint64_t best = 0;
+        for (unsigned i = 0; i < N; i++) {
+            if (!entries[i].used)
+                continue;
+            const uint64_t u = entries[i].sched.usUntilPresentAw(nowUS, true);
+            if (u && (!best || u < best))
+                best = u;
+        }
+        return best;
+    }
+
+    unsigned freshCount(uint64_t nowUS) const
+    {
+        unsigned n = 0;
+        for (unsigned i = 0; i < N; i++)
+            if (entries[i].used && entries[i].sched.fresh(nowUS))
+                n++;
+        return n;
+    }
 };
 
 } // namespace IwmAwdl

@@ -124,6 +124,7 @@
 #include <IOKit/IOCommandGate.h>
 #include <net80211/ieee80211_priv.h>
 #include "rs.h"
+#include "iwm_awdl.h"
 
 #ifdef IWM_DEBUG
 int iwm_debug = 1;
@@ -1865,7 +1866,8 @@ iwm_tx(struct iwm_softc *sc, mbuf_t m, struct ieee80211_node *ni, int ac)
     if (!IEEE80211_IS_MULTICAST(wh->i_addr1))
         flags |= IWM_TX_CMD_FLG_ACK;
     
-    if (type == IEEE80211_FC0_TYPE_DATA &&
+    if (!sc->sc_awdl_tx_override &&
+        type == IEEE80211_FC0_TYPE_DATA &&
         !IEEE80211_IS_MULTICAST(wh->i_addr1) &&
         (totlen + IEEE80211_CRC_LEN > rtsthres ||
          (ic->ic_flags & IEEE80211_F_USEPROT)))
@@ -2033,8 +2035,10 @@ iwm_update_sched(struct iwm_softc *sc, int qid, int cur, uint8_t sta_id, uint16_
     uint8_t sec_ctl = 0;
     uint16_t bc_ent;
     struct iwm_tx_ring *txq = &sc->txq[qid];
-    iwm_tx_cmd *tx = (struct iwm_tx_cmd *)txq->cmd;
-    sec_ctl = tx->sec_ctl;
+    if (qid != sc->cmdqid) {
+        const struct iwm_tx_cmd *tx = (const struct iwm_tx_cmd *)txq->cmd[cur].data;
+        sec_ctl = tx->sec_ctl;
+    }
 
     scd_bc_tbl = (struct iwm_agn_scd_bc_tbl *)sc->sched_dma.vaddr;
     len += (IWM_TX_CRC_SIZE + IWM_TX_DELIMITER_SIZE);
@@ -2051,8 +2055,7 @@ iwm_update_sched(struct iwm_softc *sc, int qid, int cur, uint8_t sta_id, uint16_
         break;
     }
 
-    len = howmany(len, 4);
-    bc_ent = htole16(len | (IWM_STATION_ID << 12));
+    bc_ent = htole16(IwmAwdl::scdByteCountEntry(len, sta_id));
     scd_bc_tbl[qid].tfd_offset[cur] = bc_ent;
     if (cur < IWM_TFD_QUEUE_SIZE_BC_DUP) {
         scd_bc_tbl[qid].tfd_offset[IWM_TFD_QUEUE_SIZE_MAX + cur] = bc_ent;

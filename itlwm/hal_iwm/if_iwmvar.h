@@ -692,7 +692,10 @@ struct iwm_softc {
     /* Action frames awdl0's parser (ItlAWDL::parseAction) would refuse; no longer forwarded. */
     uint32_t sc_awdl_rej_notawdl, sc_awdl_rej_unsupported, sc_awdl_rej_malformed;
     uint8_t sc_awdl_rej_version, sc_awdl_rej_subtype, sc_awdl_rej_flags;
-    uint64_t sc_awdl_last_data_us;      /* last AWDL data sent or received (sync pacing) */       /* listener commands retried after ENOSPC (command slot busy) */
+    uint64_t sc_awdl_last_data_us;      /* last AWDL data sent or received (sync pacing) */
+    /* -itlawdlawsync: wake for peers' Availability Windows on our channel, as iwx. */
+    int sc_awdl_awsync;
+    uint32_t sc_awdl_awsync_heard, sc_awdl_awsync_sent;
 
 	int sc_intmask;
 	int sc_flags;
