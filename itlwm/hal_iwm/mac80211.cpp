@@ -1403,13 +1403,15 @@ iwm_rx_tx_cmd_single(struct iwm_softc *sc, struct iwm_tx_resp *tx_resp,
                 break;
             }
 
-            if ((status & IWM_TX_STATUS_MSK) != IWM_TX_STATUS_SUCCESS &&
-                ieee80211_is_mgmt(txd->fc))
-                iwm_toggle_tx_ant(sc, &sc->sc_mgmt_last_antenna_idx);
-            
-            if ((status & IWM_TX_STATUS_MSK) != IWM_TX_STATUS_SUCCESS &&
-                sc->sc_ic.ic_state <= IEEE80211_S_RUN)
-                iwm_toggle_tx_ant(sc, &sc->sc_tx_ant);
+            if (qid != IWM_DQA_INJECT_MONITOR_QUEUE || sc->sc_ic.ic_opmode == IEEE80211_M_MONITOR) {
+                if ((status & IWM_TX_STATUS_MSK) != IWM_TX_STATUS_SUCCESS &&
+                    ieee80211_is_mgmt(txd->fc))
+                    iwm_toggle_tx_ant(sc, &sc->sc_mgmt_last_antenna_idx);
+
+                if ((status & IWM_TX_STATUS_MSK) != IWM_TX_STATUS_SUCCESS &&
+                    sc->sc_ic.ic_state <= IEEE80211_S_RUN)
+                    iwm_toggle_tx_ant(sc, &sc->sc_tx_ant);
+            }
                 
 
             /*
@@ -2013,7 +2015,7 @@ iwm_tx(struct iwm_softc *sc, mbuf_t m, struct ieee80211_node *ni, int ac)
         sc->qfullmsk |= 1 << ring->qid;
     }
     
-    if (ic->ic_if.if_flags & IFF_UP)
+    if (!sc->sc_awdl_tx_override && (ic->ic_if.if_flags & IFF_UP))
         sc->sc_tx_timer[ring->qid] = 15;
     
 #ifdef AIRPORT_WCL
@@ -3798,6 +3800,7 @@ iwm_stop(struct _ifnet *ifp)
     sc->sc_awdl_sta_active = 0;
     sc->sc_awdl_multi = 0;
     sc->sc_awdl_held = 0;
+    sc->sc_awdl_last_op = NULL;
     itlIwmAwdlChannel = 0;
 
     iwm_stop_device(sc);
@@ -4465,6 +4468,7 @@ iwm_intr_msix(OSObject *object, IOInterruptEventSource* sender, int count)
     if ((inta_fh & IWM_MSIX_FH_INT_CAUSES_FH_ERR) ||
         (inta_hw & IWM_MSIX_HW_INT_CAUSES_REG_SW_ERR) ||
         (inta_hw & IWM_MSIX_HW_INT_CAUSES_REG_SW_ERR_V2)) {
+        that->iwm_fw_error_capture(sc);
 #ifdef IWM_DEBUG
         int i;
         

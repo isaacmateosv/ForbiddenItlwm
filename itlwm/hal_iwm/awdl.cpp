@@ -378,6 +378,8 @@ iwm_awdl_sta_remove(struct iwm_softc *sc)
      */
     auto closeTx = [](struct iwm_softc *s) {
         s->sc_awdl_sta_active = 0;
+        s->sc_tx_timer[IwmAwdl::kQueue] = 0;
+        memset(s->sc_awdl_slot_kind, 0, sizeof(s->sc_awdl_slot_kind));
         iwm_awdl_peer_schedules.clear();
     };
     if (getMainWorkLoop() && getMainWorkLoop()->inGate()) {
@@ -387,6 +389,8 @@ iwm_awdl_sta_remove(struct iwm_softc *sc)
             [](OSObject *, void *a0, void *, void *, void *) -> IOReturn {
                 auto *s = static_cast<struct iwm_softc *>(a0);
                 s->sc_awdl_sta_active = 0;
+                s->sc_tx_timer[IwmAwdl::kQueue] = 0;
+                memset(s->sc_awdl_slot_kind, 0, sizeof(s->sc_awdl_slot_kind));
                 iwm_awdl_peer_schedules.clear();
                 return kIOReturnSuccess;
             }, sc);
@@ -657,9 +661,11 @@ iwm_awdl_mac_update(struct iwm_softc *sc, const char *why)
     if (skip || (sc->sc_awdl_active &&
                  (sc->sc_awdl_channel != want || (sc->sc_awdl_multi != 0) != wantMulti))) {
         iwm_awdl_mac_remove(sc, why);
-    } else if (!sc->sc_awdl_active && sc->sc_awdl_lock) {
+    }
+    if (!skip && !sc->sc_awdl_latched && !sc->sc_awdl_active && sc->sc_awdl_lock) {
         IOLockLock(sc->sc_awdl_lock);
-        if (!sc->sc_awdl_active && !sc->sc_awdl_held) {
+        if (!sc->sc_awdl_active && !sc->sc_awdl_held && !sc->sc_awdl_latched &&
+            !(sc->sc_flags & IWM_FLAG_SHUTDOWN)) {
             sc->sc_awdl_want_ch = want;
             sc->sc_awdl_want_multi = wantMulti;
             iwm_awdl_mac_add(sc);
@@ -956,7 +962,8 @@ iwm_awdl_tx_one(struct iwm_softc *sc)
             sc->sc_awdl_addr_known = 1;
             IOLockLock(sc->sc_awdl_lock);
             sc->sc_awdl_last_op = "mac-modify";
-            err = sc->sc_awdl_active ? iwm_awdl_mac_cmd(sc, IWM_FW_CTXT_ACTION_MODIFY) : ECANCELED;
+            err = (sc->sc_awdl_active && !(sc->sc_flags & IWM_FLAG_SHUTDOWN)) ?
+                iwm_awdl_mac_cmd(sc, IWM_FW_CTXT_ACTION_MODIFY) : ECANCELED;
             sc->sc_awdl_last_op = NULL;
             IOLockUnlock(sc->sc_awdl_lock);
             if (err || gen != sc->sc_generation) {
@@ -1003,8 +1010,8 @@ iwm_awdl_tx_one(struct iwm_softc *sc)
             sc->sc_awdl_awsync_sent++;
     }
 rearm:
-    if (sc->sc_awdl_active && sc->sc_awdl_sta_active && !sc->sc_awdl_held &&
-        sc->sc_awdl_tx_enabled && !sc->sc_awdl_latched) {
+    if (!(sc->sc_flags & IWM_FLAG_SHUTDOWN) && sc->sc_awdl_active && sc->sc_awdl_sta_active &&
+        !sc->sc_awdl_held && sc->sc_awdl_tx_enabled && !sc->sc_awdl_latched) {
         if (sc->sc_awdl_awsync && !dataActive && awTimed) {
             uint64_t nextAw = 0;
             getMainCommandGate()->runAction(

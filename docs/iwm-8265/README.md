@@ -5,8 +5,7 @@ Intel Dual Band Wireless-AC 8265 (`8086:24fd`) with the stock, signed `iwlwifi-8
 
 - Base: `retropineaple/ForbiddenItlwm` @ `d9f31c0` (0.6.0-beta.3). GPL-2.0, as upstream.
 - Test machine: macOS 26.7.3 (25G342), OpenCore, booted from a separate USB stick (the internal EFI was never changed).
-- **Status: first AirDrop transfer works (Mac → iPhone 6s, same-channel on 149, v11).** The other direction and
-  Mac-to-Mac discovery don't yet. See [HISTORY.md](HISTORY.md).
+- **Status: bidirectional AirDrop works (send to 2 peers + receive on the Yoga 920, including `two-channel` mode, zero firmware asserts in v16).** Ongoing stability/soak testing (sleep/wake, roaming, large transfers). See [HISTORY.md](HISTORY.md).
 
 ## Hard constraints kept throughout
 
