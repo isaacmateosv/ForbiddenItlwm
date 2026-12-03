@@ -420,6 +420,7 @@ public:
     void   iwm_awdl_place(struct iwm_softc *, unsigned *, bool *);
     int    iwm_awdl_own_binding_cmd(struct iwm_softc *, uint32_t);
     int    iwm_awdl_data_pump(struct iwm_softc *);
+    void   iwm_awdl_set_quota_boost(struct iwm_softc *, bool);
     void   iwm_awdl_tx_done(struct iwm_softc *, uint32_t, int);
     void   iwm_awdl_attach(struct iwm_softc *);
     void   iwm_awdl_detach(struct iwm_softc *);

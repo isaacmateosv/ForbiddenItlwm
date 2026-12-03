@@ -136,9 +136,25 @@ inline Placement choosePlacement(unsigned station, uint32_t ref6, uint32_t ref44
     return {0, false};
 }
 
-/* Two bindings share the firmware's session (IWM_MAX_QUOTA fragments) equally, as iwlmvm does. */
+/* Two bindings share the firmware's session (IWM_MAX_QUOTA fragments), as iwlmvm quota.c does. */
 constexpr unsigned kMaxQuota = 128;
+constexpr unsigned kQuotaIdleAwdl = 64;     /* 50% AWDL / 50% station while idle */
+constexpr unsigned kQuotaBoostAwdl = 104;   /* 81.25% AWDL / 18.75% station while AirDrop data flows */
+constexpr uint64_t kQuotaBoostHoldUS = 12000000ULL;  /* hold boosted 12 s after last data frame */
 constexpr unsigned quotaFor(unsigned bindingsActive) { return bindingsActive ? kMaxQuota / bindingsActive : 0; }
+
+struct QuotaSplit { unsigned station, listener; };
+
+constexpr QuotaSplit twoChannelQuota(bool boost)
+{
+    const unsigned l = boost ? kQuotaBoostAwdl : kQuotaIdleAwdl;
+    return {kMaxQuota - l, l};
+}
+
+constexpr bool quotaBoostWanted(uint64_t nowUS, uint64_t lastDataUS, bool hasQueuedTx)
+{
+    return hasQueuedTx || (lastDataUS && nowUS >= lastDataUS && nowUS - lastDataUS < kQuotaBoostHoldUS);
+}
 
 /* Data frames: OFDM 24 Mbit/s (PLCP 9) unicast, 6 Mbit/s (PLCP 13) group; management always 6. */
 constexpr uint8_t listenerPlcp(bool isData, bool isGroup) { return (isData && !isGroup) ? 9 : 13; }
@@ -372,7 +388,7 @@ struct PeerSchedules {
         return best ? best->peer : nullptr;
     }
 
-    bool gateClosedFor(const uint8_t peer[6], uint64_t nowUS, GateCounters *c = nullptr)
+    bool gateClosedFor(const uint8_t peer[6], uint64_t nowUS, GateCounters *c = nullptr, bool allowDoze = true)
     {
         if (!peer)
             return false;
@@ -385,7 +401,7 @@ struct PeerSchedules {
             e.gateKind = 0;
             return false;
         }
-        const bool dozing = e.sched.presentEntries() <= ItlAWDL::kPeerDozeMaxEntries &&
+        const bool dozing = allowDoze && e.sched.presentEntries() <= ItlAWDL::kPeerDozeMaxEntries &&
             (!e.lastRxUS || nowUS - e.lastRxUS > kGateAwakeUS);
         const auto gate = e.sched.sendGate(nowUS, dozing, kGateAwWindowUS);
         if (gate == ItlAWDL::PeerSchedule::SendGate::Open) {

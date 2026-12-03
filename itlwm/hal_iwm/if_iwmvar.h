@@ -667,6 +667,9 @@ struct iwm_softc {
     uint64_t sc_awdl_last_sync_us;
     uint32_t sc_awdl_data_rx, sc_awdl_data_rx_bad, sc_awdl_data_tx, sc_awdl_data_tx_err;
     uint32_t sc_awdl_quota_sends, sc_awdl_quota_err, sc_awdl_phy_err;
+    int sc_awdl_quota_boost;            /* two-channel active AirDrop boost (104/128 vs 64/128) */
+    uint32_t sc_awdl_quota_boosts;
+    uint64_t sc_awdl_last_publish_us;
     /* Diagnostics: queue-2 frame kind per ring slot (IwmAwdl::FrameKind), completions per kind. */
     uint8_t sc_awdl_slot_kind[IWM_TX_RING_COUNT];
     uint32_t sc_awdl_d_sync_ok, sc_awdl_d_sync_fail;

@@ -233,8 +233,43 @@ int main()
             ps.noteDataFrame(p3, t0 + 100ULL + 16384ULL + 1000ULL);
             assert(!ps.gateClosedFor(p3, t0 + 100ULL + 16384ULL + 6000ULL, &gc));
         }
+        // Two-channel Away-only gating (allowDoze=false) vs same-channel (allowDoze=true):
+        // peer present in entry 0 (ch 149) only, idle > kGateAwakeUS, past the 4 ms AW window.
+        {
+            uint8_t sf149[128];
+            size_t n149 = makeSyncFrame(0, 64, 161, sf149); // start of EAW 0 (downTU=64)
+            sf149[77 + 6] = 149; sf149[77 + 7] = 124;      // entry 0 is on ch 149; entries 1..15 away on 161
+            const uint8_t p4[6] = {0x02, 0, 0, 0, 0, 0x04};
+            assert(ps.noteAction(p4, sf149, n149, t0, 149));
+            // 10 ms into EAW 0 (present on ch 149, past 4 ms AW window):
+            // make lastRxUS older than kGateAwakeUS so peer counts as dozing.
+            ps.entries[ps.find(p4)].lastRxUS = 0;
+            GateCounters gcMulti{}, gcSame{};
+            // allowDoze=false (two-channel): open while peer is on ch 149!
+            assert(!ps.gateClosedFor(p4, t0 + 10000ULL, &gcMulti, false));
+            assert(gcMulti.dozeTicks == 0 && gcMulti.awayTicks == 0);
+            // allowDoze=true (same-channel): closed for Doze past the 4 ms AW window!
+            assert(ps.gateClosedFor(p4, t0 + 10000ULL, &gcSame, true));
+            assert(gcSame.dozeTicks == 1);
+            // At t0 + 70000 us (entry 1, peer is on ch 161 -> Away): BOTH modes close the gate!
+            assert(ps.gateClosedFor(p4, t0 + 70000ULL, &gcMulti, false));
+            assert(gcMulti.awayTicks == 1);
+        }
         ps.clear();
         assert(ps.freshCount(t0) == 0 && ps.minUsUntilPresentAw(t0) == 0);
+    }
+
+    // Two-channel demand-driven quota split (idle 64/64, active AirDrop boost 24/104, 12 s hold).
+    {
+        const QuotaSplit idle = twoChannelQuota(false);
+        const QuotaSplit active = twoChannelQuota(true);
+        assert(idle.station == 64 && idle.listener == 64 && idle.station + idle.listener == kMaxQuota);
+        assert(active.station == 24 && active.listener == 104 && active.station + active.listener == kMaxQuota);
+        assert(active.station > 0 && active.listener > idle.listener);
+        assert(!quotaBoostWanted(1000000ULL, 0, false));
+        assert(quotaBoostWanted(1000000ULL, 0, true));
+        assert(quotaBoostWanted(5000000ULL, 1000000ULL, false));
+        assert(!quotaBoostWanted(1000000ULL + kQuotaBoostHoldUS, 1000000ULL, false));
     }
 
     // Per-peer service caches: two peers alternating keep their own records.

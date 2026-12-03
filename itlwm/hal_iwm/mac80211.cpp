@@ -2297,7 +2297,9 @@ iwm_update_quotas(struct iwm_softc *sc, struct iwm_node *in, int running)
     /*
      * The FW's scheduling session consists of
      * IWM_MAX_QUOTA fragments. Divide these fragments
-     * equally between all the bindings that require quota
+     * between all the bindings that require quota. When two-channel AWDL is
+     * active (station PHY 0 + listener PHY 1), apply IwmAwdl::twoChannelQuota()
+     * so active AirDrop traffic gets 104/128 without starving station beacons.
      */
     num_active_macs = 0;
     for (i = 0; i < IWM_MAX_BINDINGS; i++) {
@@ -2305,9 +2307,14 @@ iwm_update_quotas(struct iwm_softc *sc, struct iwm_node *in, int running)
         num_active_macs += n_ifs[i];
     }
     
+    const bool awdlSplit = sc->sc_awdl_multi && num_active_macs == 2 &&
+        in && in->in_phyctxt && in->in_phyctxt->id != sc->sc_phyctxt[1].id &&
+        n_ifs[in->in_phyctxt->id] == 1 && n_ifs[sc->sc_phyctxt[1].id] == 1;
+    const IwmAwdl::QuotaSplit split = IwmAwdl::twoChannelQuota(sc->sc_awdl_quota_boost != 0);
+
     quota = 0;
     quota_rem = 0;
-    if (num_active_macs) {
+    if (!awdlSplit && num_active_macs) {
         quota = IWM_MAX_QUOTA / num_active_macs;
         quota_rem = IWM_MAX_QUOTA % num_active_macs;
     }
@@ -2322,6 +2329,10 @@ iwm_update_quotas(struct iwm_softc *sc, struct iwm_node *in, int running)
         if (n_ifs[i] <= 0) {
             cmd.quotas[idx].quota = htole32(0);
             cmd.quotas[idx].max_duration = htole32(0);
+        } else if (awdlSplit) {
+            const unsigned share = (i == sc->sc_phyctxt[1].id) ? split.listener : split.station;
+            cmd.quotas[idx].quota = htole32(share);
+            cmd.quotas[idx].max_duration = htole32(0);
         } else {
             cmd.quotas[idx].quota = htole32(quota * n_ifs[i]);
             cmd.quotas[idx].max_duration = htole32(0);
@@ -2330,7 +2341,8 @@ iwm_update_quotas(struct iwm_softc *sc, struct iwm_node *in, int running)
     }
     
     /* Give the remainder of the session to the first binding */
-    cmd.quotas[0].quota = htole32(le32toh(cmd.quotas[0].quota) + quota_rem);
+    if (!awdlSplit)
+        cmd.quotas[0].quota = htole32(le32toh(cmd.quotas[0].quota) + quota_rem);
     
     if (isset(sc->sc_ucode_api, IWM_UCODE_TLV_API_QUOTA_LOW_LATENCY)) {
         struct iwm_time_quota_cmd cmd_v2;
@@ -3799,6 +3811,7 @@ iwm_stop(struct _ifnet *ifp)
     sc->sc_awdl_active = 0;
     sc->sc_awdl_sta_active = 0;
     sc->sc_awdl_multi = 0;
+    sc->sc_awdl_quota_boost = 0;
     sc->sc_awdl_held = 0;
     sc->sc_awdl_last_op = NULL;
     itlIwmAwdlChannel = 0;
