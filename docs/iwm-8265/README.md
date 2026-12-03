@@ -5,7 +5,7 @@ Intel Dual Band Wireless-AC 8265 (`8086:24fd`) with the stock, signed `iwlwifi-8
 
 - Base: `retropineaple/ForbiddenItlwm` @ `d9f31c0` (0.6.0-beta.3). GPL-2.0, as upstream.
 - Test machine: macOS 26.7.3 (25G342), OpenCore, booted from a separate USB stick (the internal EFI was never changed).
-- **Status: bidirectional AirDrop works (send to 2 peers + receive on the Yoga 920, including `two-channel` mode, zero firmware asserts in v16).** Ongoing stability/soak testing (sleep/wake, roaming, large transfers). See [HISTORY.md](HISTORY.md).
+- **Status: bidirectional AirDrop works (send + receive on the Yoga 920, ~98–99% unicast ACK on 5 GHz ch 149, `enable_netagent = 1`, zero firmware asserts in v16–v18; v19 refines `sendGate` for `two-channel` coexistence).** See [HISTORY.md](HISTORY.md).
 
 ## Hard constraints kept throughout
 
@@ -42,8 +42,13 @@ Intel Dual Band Wireless-AC 8265 (`8086:24fd`) with the stock, signed `iwlwifi-8
 | `-iwmawdltx` | macOS's AWDL sync and data frames sent from the listener (3c/3d). |
 | `-iwmawdlmulti` | Two-channel mode when the station isn't on an allowed AWDL channel. |
 
-The rest of the test boot-args is upstream's tested set from `docs/BOOT-FLAGS.md` (with `-btleadv`), plus
-`-v keepsyms=1 debug=0x100`. BTLEAdvFixup was added and IntelBTPatcher disabled, as `docs/INSTALL.md` says.
+Minimal production boot-args for Intel AC 8265 (no dead `hal_iwx`-only flags, plus OpenCore `Kernel > Quirks > PowerTimeoutKernelPanic = false` on Tahoe 26.x so `net.link.generic.system.enable_netagent = 1`):
+
+```text
+-btleadv -btleadvlegacy -itlawdliface -itlawdlnativeup -itlawdlcoexdata -itlawdlmitx -itlawdlelicit -itlawdlcaps itlawdltxqueue=4096 -itlawdlsvcmerge -itlawdlawsync -iwmawdlmac -iwmawdltx -iwmawdlmulti
+```
+
+`BTLEAdvFixup.kext` is enabled and `IntelBTPatcher.kext` disabled, as `docs/INSTALL.md` says.
 
 ## Diagnostics (IORegistry root, no logs needed)
 
