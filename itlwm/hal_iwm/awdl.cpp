@@ -908,10 +908,11 @@ iwm_awdl_tx_one(struct iwm_softc *sc)
     }
     /* macOS's data first, every tick; a sync frame at most every syncIntervalMs, or at a peer's AW start. */
     moved = iwm_awdl_data_pump(sc);
-    if (moved)
+    if (moved == 2)
         sc->sc_awdl_last_data_us = now;
-    const bool dataActive = moved != 0 ||
+    const bool dataActive = moved == 2 ||
         (sc->sc_awdl_last_data_us && now - sc->sc_awdl_last_data_us < IwmAwdl::kDataActiveMs * 1000ULL);
+    const bool fastTick = dataActive || moved != 0;
     bool awTimed = false;
     uint64_t untilAwUS = 0;
     if (sc->sc_awdl_awsync && !dataActive) {
@@ -1026,7 +1027,7 @@ rearm:
             untilAwUS = nextAw;
         }
         timeout_add_msec(&sc->sc_awdl_tx_to,
-                         IwmAwdl::nextTickMs(dataActive, sc->sc_awdl_awsync != 0, untilAwUS));
+                         IwmAwdl::nextTickMs(fastTick, sc->sc_awdl_awsync != 0, untilAwUS));
     }
 }
 
@@ -1052,7 +1053,13 @@ iwm_awdl_data_pump(struct iwm_softc *sc)
             (void)itlAWDLServiceTransmit(that->getController());
             const uint8_t *holdPeer = NULL;
             bool gateClosed = false;
-            if (sc->sc_awdl_gate_enabled) {
+            /*
+             * Gate data TX only in same-channel mode when frames are actually queued:
+             * in two-channel mode (50/50 TIME_QUOTA split) holding for a 4 ms peer AW
+             * collides with our own off-channel quota slice.
+             */
+            if (sc->sc_awdl_gate_enabled && !sc->sc_awdl_multi &&
+                itlAWDLTransmitQueued(that->getController()) != 0) {
                 const uint64_t gateNow = iwm_awdl_uptime_us();
                 const uint8_t *target = (sc->sc_awdl_tx_peer_valid &&
                     iwm_awdl_peer_schedules.find(sc->sc_awdl_tx_peer) >= 0) ?
@@ -1100,7 +1107,7 @@ iwm_awdl_data_pump(struct iwm_softc *sc)
                 sent++;
             }
             const bool more = itlAWDLTransmitQueued(that->getController()) != 0;
-            return (IOReturn)(sent || more ? 1 : 0);
+            return (IOReturn)(sent ? 2 : more ? 1 : 0);
         }, this, sc);
 }
 
