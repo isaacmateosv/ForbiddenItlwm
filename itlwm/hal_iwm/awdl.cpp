@@ -38,6 +38,15 @@
 #include <AWDLServiceMerge.hpp>
 #include <AWDLFrameParser.hpp>
 
+static_assert(IwmAwdl::kRateHtMsk == RATE_MCS_HT_MSK, "HT rate bit mismatch");
+static_assert(IwmAwdl::kRateVhtMsk == RATE_MCS_VHT_MSK, "VHT rate bit mismatch");
+static_assert(IwmAwdl::kRateBw80 == RATE_MCS_CHAN_WIDTH_80, "BW80 rate bit mismatch");
+static_assert(IwmAwdl::kRateSgiMsk == RATE_MCS_SGI_MSK, "SGI rate bit mismatch");
+static_assert(IwmAwdl::kRateAntPos == RATE_MCS_ANT_POS, "ANT pos mismatch");
+static_assert(IwmAwdl::kRateAntAbMsk == RATE_MCS_ANT_AB_MSK, "ANT_AB mask mismatch");
+static_assert(IwmAwdl::kRateHtNssPos == RATE_HT_MCS_NSS_POS, "HT NSS pos mismatch");
+static_assert(IwmAwdl::kRateVhtNssPos == RATE_VHT_MCS_NSS_POS, "VHT NSS pos mismatch");
+
 /* Each peer's service records across its frames, one cache per sender (iwx keeps one). RX is in the gate. */
 static IwmAwdl::PeerCaches<4> iwm_awdl_service_caches;
 /* Per-peer AWDL schedules for -itlawdlawsync. All reads, writes and clears run inside the main command gate. */
@@ -359,6 +368,10 @@ iwm_awdl_sta_add(struct iwm_softc *sc)
     IEEE80211_ADDR_COPY(&cmd.addr, etheranyaddr);
     cmd.tfd_queue_msk = htole32(1 << IwmAwdl::kQueue);
     cmd.tid_disable_tx = htole16(0xffff);
+    uint32_t sta_flags = sc->sc_awdl_width == 80 ? IWM_STA_FLG_FAT_EN_80MHZ :
+        sc->sc_awdl_width == 40 ? IWM_STA_FLG_FAT_EN_40MHZ : IWM_STA_FLG_FAT_EN_20MHZ;
+    sta_flags |= iwm_mimo_enabled(sc) ? IWM_STA_FLG_MIMO_EN_MIMO2 : IWM_STA_FLG_MIMO_EN_SISO;
+    cmd.station_flags = htole32(sta_flags);
     cmd.station_flags_msk = htole32(IWM_STA_FLG_FAT_EN_MSK | IWM_STA_FLG_MIMO_EN_MSK);
     cmdsize = isset(sc->sc_ucode_api, IWM_UCODE_TLV_API_STA_TYPE) ? sizeof(cmd) :
         sizeof(struct iwm_add_sta_cmd_v7);
@@ -400,6 +413,9 @@ iwm_awdl_sta_remove(struct iwm_softc *sc)
         s->sc_awdl_sta_active = 0;
         s->sc_tx_timer[IwmAwdl::kQueue] = 0;
         s->sc_awdl_tx_peer_valid = 0;
+        s->sc_awdl_tx_rate_step = 0;
+        s->sc_awdl_tx_rate_win_ok = 0;
+        s->sc_awdl_tx_rate_win_fail = 0;
         memset(s->sc_awdl_slot_kind, 0, sizeof(s->sc_awdl_slot_kind));
         iwm_awdl_peer_schedules.clear();
     };
@@ -412,6 +428,9 @@ iwm_awdl_sta_remove(struct iwm_softc *sc)
                 s->sc_awdl_sta_active = 0;
                 s->sc_tx_timer[IwmAwdl::kQueue] = 0;
                 s->sc_awdl_tx_peer_valid = 0;
+                s->sc_awdl_tx_rate_step = 0;
+                s->sc_awdl_tx_rate_win_ok = 0;
+                s->sc_awdl_tx_rate_win_fail = 0;
                 memset(s->sc_awdl_slot_kind, 0, sizeof(s->sc_awdl_slot_kind));
                 iwm_awdl_peer_schedules.clear();
                 return kIOReturnSuccess;
@@ -511,6 +530,10 @@ iwm_awdl_mac_add(struct iwm_softc *sc)
         }
         stage = 3;
     }
+    sc->sc_awdl_width = width;
+    sc->sc_awdl_tx_rate_step = 0;
+    sc->sc_awdl_tx_rate_win_ok = 0;
+    sc->sc_awdl_tx_rate_win_fail = 0;
     if (sc->sc_awdl_sta_enabled) {
         err = iwm_awdl_sta_add(sc);
         if (gen != sc->sc_generation)
@@ -566,12 +589,14 @@ fail:
     }
     sc->sc_awdl_multi = 0;
     sc->sc_awdl_quota_boost = 0;
+    sc->sc_awdl_width = 0;
     sc->sc_awdl_last_op = NULL;
     iwm_awdl_latch(sc, what);
     return err;
 cancelled:
     sc->sc_awdl_multi = 0;
     sc->sc_awdl_quota_boost = 0;
+    sc->sc_awdl_width = 0;
     sc->sc_awdl_last_op = NULL;
     return ECANCELED;
 }
@@ -764,30 +789,50 @@ iwm_awdl_note_rx(struct iwm_softc *sc, mbuf_t m, int chanidx, int rssi, uint32_t
             !mbuf_next(m) && flen + 4 <= sizeof(iwm_awdl_data_buf)) {
             const auto res = ItlAWDL::parseDataFrame(frame, flen, false, &view);
             if (res == ItlAWDL::ParseResult::Valid) {
-                if (frame[4] & 1)
+                if (frame[4] & 1) {
                     sc->sc_awdl_d_rx_group++;
-                else if (sc->sc_awdl_addr_known && !memcmp(frame + 4, sc->sc_awdl_addr, IEEE80211_ADDR_LEN))
+                } else if (sc->sc_awdl_addr_known && !memcmp(frame + 4, sc->sc_awdl_addr, IEEE80211_ADDR_LEN)) {
                     sc->sc_awdl_d_rx_uc_us++;
-                else
+                    if (frame[1] & IEEE80211_FC1_RETRY)
+                        sc->sc_awdl_d_rx_retry++;
+                } else {
                     sc->sc_awdl_d_rx_uc_other++;
+                }
                 const auto rbucket = IwmAwdl::classifyRxRate(
                     (rate_n_flags & RATE_MCS_HT_MSK) != 0,
                     (rate_n_flags & RATE_MCS_VHT_MSK) != 0,
                     (rate_n_flags & RATE_MCS_CHAN_WIDTH_MSK) >> RATE_MCS_CHAN_WIDTH_POS);
                 sc->sc_awdl_rx_rate[rbucket]++;
-                sc->sc_awdl_d_last_rx_us = iwm_awdl_uptime_us();
-                sc->sc_awdl_last_data_us = sc->sc_awdl_d_last_rx_us;
+                const uint64_t now = iwm_awdl_uptime_us();
+                const uint64_t prevDataUS = sc->sc_awdl_last_data_us;
+                sc->sc_awdl_d_last_rx_us = now;
+                sc->sc_awdl_last_data_us = now;
                 if (sc->sc_awdl_awsync && !(frame[10] & 1) &&
                     !(sc->sc_awdl_addr_known && !memcmp(frame + 10, sc->sc_awdl_addr, IEEE80211_ADDR_LEN)))
-                    iwm_awdl_peer_schedules.noteDataFrame(frame + 10, sc->sc_awdl_d_last_rx_us);
+                    iwm_awdl_peer_schedules.noteDataFrame(frame + 10, now);
                 memcpy(iwm_awdl_data_buf, frame, flen);
                 memset(iwm_awdl_data_buf + flen, 0, 4);
                 itlAWDLObserveData(getController(), iwm_awdl_data_buf, flen + 4);
                 sc->sc_awdl_data_rx++;
+                /* Wake the TX pump immediately when transitioning out of idle or when quota boost / replies need action. */
+                if (!(sc->sc_flags & IWM_FLAG_SHUTDOWN) && sc->sc_awdl_tx_enabled && sc->sc_awdl_sta_active &&
+                    !sc->sc_awdl_held && !sc->sc_awdl_latched &&
+                    (!prevDataUS || now - prevDataUS >= 50000ULL ||
+                     (sc->sc_awdl_multi && !sc->sc_awdl_quota_boost) ||
+                     itlAWDLTransmitQueued(getController()) != 0)) {
+                    iwm_add_task(sc, sc->sc_nswq, &sc->awdl_tx_task);
+                }
             } else if (res != ItlAWDL::ParseResult::NotAWDL) {
                 sc->sc_awdl_data_rx_bad++;
             }
         }
+        return;
+    }
+    /* Read-only count of incoming 802.11 Block Ack ADDBA Requests addressed to our AWDL MAC. */
+    if (flen >= 33 && frame[0] == 0xd0 && frame[24] == 3 && frame[25] == 0 &&
+        sc->sc_awdl_active && (unsigned)chanidx == sc->sc_awdl_channel &&
+        sc->sc_awdl_addr_known && !memcmp(frame + 4, sc->sc_awdl_addr, IEEE80211_ADDR_LEN)) {
+        sc->sc_awdl_d_rx_addba++;
         return;
     }
     if (!IwmAwdl::isAppleAwdlAction(frame, flen))
@@ -807,8 +852,12 @@ iwm_awdl_note_rx(struct iwm_softc *sc, mbuf_t m, int chanidx, int rssi, uint32_t
             if (ai.tlv2) {
                 sc->sc_awdl_p_tlv2++;
                 /* Active peer AirDrop/Bonjour service advertisement: boost two-channel quota before TCP SYN. */
-                if (sc->sc_awdl_multi && sc->sc_awdl_active && (unsigned)chanidx == sc->sc_awdl_channel)
+                if (sc->sc_awdl_multi && sc->sc_awdl_active && (unsigned)chanidx == sc->sc_awdl_channel) {
                     sc->sc_awdl_last_peer_svc_us = iwm_awdl_uptime_us();
+                    if (!sc->sc_awdl_quota_boost && !(sc->sc_flags & IWM_FLAG_SHUTDOWN) &&
+                        sc->sc_awdl_tx_enabled && sc->sc_awdl_sta_active && !sc->sc_awdl_held && !sc->sc_awdl_latched)
+                        iwm_add_task(sc, sc->sc_nswq, &sc->awdl_tx_task);
+                }
             }
             const uint16_t tag = uint16_t(frame[14] << 8 | frame[15]);
             unsigned i;
@@ -1030,8 +1079,13 @@ iwm_awdl_tx_one(struct iwm_softc *sc)
             sc->sc_awdl_addr_changes++;
         }
     }
-    sc->sc_awdl_tx_ant = IwmAwdl::pickTxAnt(iwm_fw_valid_tx_ant(sc), iwm_coex_is_ant_avail(sc, 1),
-                                            iwm_coex_is_ant_avail(sc, 2));
+    {
+        const uint8_t validAnt = iwm_fw_valid_tx_ant(sc);
+        const bool availA = iwm_coex_is_ant_avail(sc, 1);
+        const bool availB = iwm_coex_is_ant_avail(sc, 2);
+        sc->sc_awdl_tx_ant = IwmAwdl::pickTxAnt(validAnt, availA, availB);
+        sc->sc_awdl_tx_two_ant = ((validAnt & 3) == 3 && availA && availB) ? 1 : 0;
+    }
     if (!sc->sc_awdl_tx_ant) {
         mbuf_freem(p);
         sc->sc_awdl_tx_err++;
@@ -1079,7 +1133,7 @@ rearm:
             untilAwUS = nextAw;
         }
         timeout_add_msec(&sc->sc_awdl_tx_to,
-                         IwmAwdl::nextTickMs(fastTick, sc->sc_awdl_awsync != 0, untilAwUS));
+                         IwmAwdl::nextTickMs(fastTick, sc->sc_awdl_awsync != 0, untilAwUS, moved != 0));
     }
 }
 
@@ -1131,9 +1185,11 @@ iwm_awdl_set_quota_boost(struct iwm_softc *sc, bool boost)
 int ItlIwm::
 iwm_awdl_data_pump(struct iwm_softc *sc)
 {
-    if (!sc->sc_awdl_tx_ant)
-        sc->sc_awdl_tx_ant = IwmAwdl::pickTxAnt(iwm_fw_valid_tx_ant(sc), iwm_coex_is_ant_avail(sc, 1),
-                                                iwm_coex_is_ant_avail(sc, 2));
+    const uint8_t validAnt = iwm_fw_valid_tx_ant(sc);
+    const bool availA = iwm_coex_is_ant_avail(sc, 1);
+    const bool availB = iwm_coex_is_ant_avail(sc, 2);
+    sc->sc_awdl_tx_ant = IwmAwdl::pickTxAnt(validAnt, availA, availB);
+    sc->sc_awdl_tx_two_ant = ((validAnt & 3) == 3 && availA && availB) ? 1 : 0;
     if (!sc->sc_awdl_tx_ant || !sc->sc_awdl_addr_known)
         return 0;
     return (int)getMainCommandGate()->runAction(
@@ -1146,9 +1202,11 @@ iwm_awdl_data_pump(struct iwm_softc *sc)
             const uint8_t *holdPeer = NULL;
             bool gateClosed = false;
             /*
-             * Gate queued unicast data TX against the peer's channel schedule:
-             * same-channel keeps full Away+Doze gating; two-channel gates only
-             * on Away (peer off our channel) so we never collide with a 4 ms Doze window.
+             * Gate queued bulk unicast data TX against the peer's channel schedule:
+             * same-channel keeps Away+Doze gating; two-channel gates only on Away
+             * (and never while live data is arriving from the peer). Because hal_iwm
+             * uses a single FIFO queue, holdEverySize is false so short frames (TCP
+             * ACKs, TLS/HTTP/QUIC control) are never stalled behind a schedule hold.
              */
             if (sc->sc_awdl_gate_enabled &&
                 itlAWDLTransmitQueued(that->getController()) != 0) {
@@ -1169,7 +1227,7 @@ iwm_awdl_data_pump(struct iwm_softc *sc)
             while (sc->sc_awdl_active && sc->sc_awdl_sta_active && !sc->sc_awdl_held && ic->ic_bss &&
                    sc->txq[IwmAwdl::kQueue].queued < IwmAwdl::kDataTxQueued) {
                 mbuf_t m = NULL;
-                if (itlAWDLBuildTransmit(that->getController(), &m, holdPeer, gateClosed) != kIOReturnSuccess || !m)
+                if (itlAWDLBuildTransmit(that->getController(), &m, holdPeer, false) != kIOReturnSuccess || !m)
                     break;
                 if (mbuf_len(m) < 24 || mbuf_next(m)) {
                     mbuf_freem(m);
@@ -1198,15 +1256,17 @@ iwm_awdl_data_pump(struct iwm_softc *sc)
                 sc->sc_awdl_data_tx++;
                 sent++;
             }
+            /* Hand finished Skywalk packets back to awdl0 immediately so its ring keeps moving. */
+            (void)itlAWDLServiceTransmit(that->getController());
             const bool more = itlAWDLTransmitQueued(that->getController()) != 0;
             return (IOReturn)(sent ? 2 : more ? 1 : 0);
         }, this, sc);
 }
 
 /*
- * From iwm_tx_fill_cmd() while sc_awdl_tx_override: explicit OFDM, no rate
- * table, never CCK on either band. 6 Mbit/s for management and group frames,
- * 24 Mbit/s for unicast data.
+ * From iwm_tx_fill_cmd() while sc_awdl_tx_override: explicit rate_n_flags, no
+ * rate table, never CCK on either band. 6 Mbit/s OFDM for management and group
+ * frames; adaptive OFDM 24 -> HT20 1SS/2SS -> VHT80 2SS ladder for unicast data.
  */
 void ItlIwm::
 iwm_awdl_tx_fill(struct iwm_softc *sc, struct iwm_tx_cmd *tx, const struct ieee80211_frame *wh)
@@ -1216,8 +1276,13 @@ iwm_awdl_tx_fill(struct iwm_softc *sc, struct iwm_tx_cmd *tx, const struct ieee8
     tx->rts_retry_limit = IWM_RTS_DFAULT_RETRY_LIMIT;
     tx->data_retry_limit = isData && !isGroup ? IWM_DEFAULT_TX_RETRY : IWM_MGMT_DFAULT_RETRY_LIMIT;
     tx->tx_flags &= ~htole32(IWM_TX_CMD_FLG_STA_RATE);
-    tx->rate_n_flags = htole32(IwmAwdl::ofdmRateNFlags(IwmAwdl::listenerPlcp(isData, isGroup),
-                                                       sc->sc_awdl_tx_ant, RATE_MCS_ANT_POS));
+    if (isData && !isGroup) {
+        tx->rate_n_flags = htole32(IwmAwdl::unicastRateNFlags(sc->sc_awdl_tx_rate_step, sc->sc_awdl_tx_ant,
+                                                              sc->sc_awdl_width, sc->sc_awdl_tx_two_ant != 0));
+    } else {
+        tx->rate_n_flags = htole32(IwmAwdl::ofdmRateNFlags(IwmAwdl::listenerPlcp(isData, isGroup),
+                                                           sc->sc_awdl_tx_ant, RATE_MCS_ANT_POS));
+    }
 }
 
 /* TX completion on queue 2, counted per frame kind (the slot was tagged before iwm_tx()). */
@@ -1244,6 +1309,9 @@ iwm_awdl_tx_done(struct iwm_softc *sc, uint32_t status, int slot)
                 IwmAwdl::txNoAck(status) ? sc->sc_awdl_d_uc_noack++ : sc->sc_awdl_d_uc_otherfail++;
                 sc->sc_awdl_d_last_uc_fail_status = status & 0xff;
             }
+            IwmAwdl::stepTxRate(sc->sc_awdl_tx_rate_step, sc->sc_awdl_tx_rate_win_ok, sc->sc_awdl_tx_rate_win_fail,
+                                sc->sc_awdl_tx_rate_ups, sc->sc_awdl_tx_rate_downs, ok,
+                                IwmAwdl::maxTxRateStep(sc->sc_awdl_width, sc->sc_awdl_tx_two_ant != 0));
             break;
         case IwmAwdl::kKindDataGroup:
             ok ? sc->sc_awdl_d_gr_ok++ : sc->sc_awdl_d_gr_fail++;
@@ -1251,6 +1319,13 @@ iwm_awdl_tx_done(struct iwm_softc *sc, uint32_t status, int slot)
         default:
             ok ? sc->sc_awdl_d_other_ok++ : sc->sc_awdl_d_other_fail++;
             break;
+    }
+    /* Refill queue 2 immediately once it drops to the refill mark instead of waiting on the tick timer. */
+    if (!(sc->sc_flags & IWM_FLAG_SHUTDOWN) && sc->sc_awdl_active && sc->sc_awdl_sta_active &&
+        !sc->sc_awdl_held && !sc->sc_awdl_latched && sc->sc_awdl_tx_enabled &&
+        sc->txq[IwmAwdl::kQueue].queued <= (int)(IwmAwdl::kDataTxRefillMark + 1) &&
+        itlAWDLTransmitQueued(getController()) != 0) {
+        iwm_add_task(sc, sc->sc_nswq, &sc->awdl_tx_task);
     }
 }
 
@@ -1296,6 +1371,14 @@ iwm_awdl_publish(struct iwm_softc *sc)
              sc->sc_awdl_rx_rate[IwmAwdl::kRxRateHt40], sc->sc_awdl_rx_rate[IwmAwdl::kRxRateVht20],
              sc->sc_awdl_rx_rate[IwmAwdl::kRxRateVht40], sc->sc_awdl_rx_rate[IwmAwdl::kRxRateVht80]);
     root->setProperty("ITLIwmAwdlRxRate", buf);
+    {
+        const unsigned cap = IwmAwdl::maxTxRateStep(sc->sc_awdl_width, sc->sc_awdl_tx_two_ant != 0);
+        const unsigned eff = sc->sc_awdl_tx_rate_step <= cap ? sc->sc_awdl_tx_rate_step : cap;
+        snprintf(buf, sizeof(buf), "step %u/%u (%s) up %u down %u two-ant %u",
+                 eff, cap, IwmAwdl::txRateLabel(eff), sc->sc_awdl_tx_rate_ups,
+                 sc->sc_awdl_tx_rate_downs, sc->sc_awdl_tx_two_ant ? 1u : 0u);
+        root->setProperty("ITLIwmAwdlTxRate", buf);
+    }
     const unsigned liveShare = sc->sc_awdl_multi ?
         IwmAwdl::twoChannelQuota(sc->sc_awdl_quota_boost != 0).listener : 0;
     snprintf(buf, sizeof(buf), "sends %u err %u phy-err %u share %u/%u boost %s (%u)", sc->sc_awdl_quota_sends,
@@ -1336,16 +1419,17 @@ iwm_awdl_publish(struct iwm_softc *sc)
     {
         const uint64_t now = iwm_awdl_uptime_us();
         auto ago = [now](uint64_t t) -> unsigned long long { return t ? (now - t) / 1000ULL : 0ULL; };
-        char d[256];
+        char d[320];
         snprintf(d, sizeof(d),
                  "sync ok %u fail %u | tx-ucast ack %u noack %u otherfail %u last-fail 0x%02x to ..:%02x:%02x "
                  "last-tx %llums last-ack %llums ago | tx-group ok %u fail %u | other ok %u fail %u | "
-                 "rx-ucast-to-us %u rx-ucast-other %u rx-group %u last-rx %llums ago",
+                 "rx-ucast-to-us %u rx-retry %u rx-ucast-other %u rx-group %u addba-req %u last-rx %llums ago",
                  sc->sc_awdl_d_sync_ok, sc->sc_awdl_d_sync_fail, sc->sc_awdl_d_uc_ok, sc->sc_awdl_d_uc_noack,
                  sc->sc_awdl_d_uc_otherfail, sc->sc_awdl_d_last_uc_fail_status, sc->sc_awdl_d_last_uc_dst[0],
                  sc->sc_awdl_d_last_uc_dst[1], ago(sc->sc_awdl_d_last_uc_tx_us), ago(sc->sc_awdl_d_last_uc_ack_us),
                  sc->sc_awdl_d_gr_ok, sc->sc_awdl_d_gr_fail, sc->sc_awdl_d_other_ok, sc->sc_awdl_d_other_fail,
-                 sc->sc_awdl_d_rx_uc_us, sc->sc_awdl_d_rx_uc_other, sc->sc_awdl_d_rx_group, ago(sc->sc_awdl_d_last_rx_us));
+                 sc->sc_awdl_d_rx_uc_us, sc->sc_awdl_d_rx_retry, sc->sc_awdl_d_rx_uc_other, sc->sc_awdl_d_rx_group,
+                 sc->sc_awdl_d_rx_addba, ago(sc->sc_awdl_d_last_rx_us));
         root->setProperty("ITLIwmAwdlDiag", d);
     }
     root->setProperty("ITLIwmAwdlRxLastChannel", (unsigned long long)sc->sc_awdl_rx_last_channel, 32);

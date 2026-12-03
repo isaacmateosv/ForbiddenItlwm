@@ -659,6 +659,10 @@ struct iwm_softc {
     uint32_t sc_awdl_tx_ok, sc_awdl_tx_fail, sc_awdl_tx_noroom, sc_awdl_addr_changes;
     uint32_t sc_awdl_rx_forwarded, sc_awdl_rx_refused;
     uint8_t sc_awdl_tx_ant;
+    uint8_t sc_awdl_tx_two_ant;         /* both TX antennas valid and BT-free for 2x2 MIMO */
+    uint8_t sc_awdl_tx_rate_step;       /* IwmAwdl::unicastRateNFlags() adaptive step */
+    uint32_t sc_awdl_tx_rate_win_ok, sc_awdl_tx_rate_win_fail;
+    uint32_t sc_awdl_tx_rate_ups, sc_awdl_tx_rate_downs;
     /* Data path and two-channel mode (-iwmawdlmulti): PHY 1 + own binding + TIME_QUOTA split. */
     int sc_awdl_multi_enabled;
     int sc_awdl_multi;                  /* listener on PHY 1 with its own binding (quota includes it) */
@@ -667,7 +671,7 @@ struct iwm_softc {
     uint64_t sc_awdl_last_sync_us;
     uint32_t sc_awdl_data_rx, sc_awdl_data_rx_bad, sc_awdl_data_tx, sc_awdl_data_tx_err;
     uint32_t sc_awdl_quota_sends, sc_awdl_quota_err, sc_awdl_phy_err;
-    int sc_awdl_quota_boost;            /* two-channel active AirDrop boost (104/128 vs 64/128) */
+    int sc_awdl_quota_boost;            /* two-channel active AirDrop boost (112/128 vs 64/128) */
     uint32_t sc_awdl_quota_boosts;
     uint64_t sc_awdl_last_publish_us;
     unsigned sc_awdl_width;             /* active listener PHY width in MHz (20/40/80) */
@@ -681,6 +685,7 @@ struct iwm_softc {
     uint8_t sc_awdl_d_last_uc_dst[2];
     uint64_t sc_awdl_d_last_uc_tx_us, sc_awdl_d_last_uc_ack_us;
     uint32_t sc_awdl_d_rx_uc_us, sc_awdl_d_rx_uc_other, sc_awdl_d_rx_group;
+    uint32_t sc_awdl_d_rx_retry, sc_awdl_d_rx_addba;
     uint64_t sc_awdl_d_last_rx_us;
     uint32_t sc_awdl_cmd_retries;
     /* -itlawdlsvcmerge on iwm: the peer's service records merged into frames for awdl0, as iwx. */

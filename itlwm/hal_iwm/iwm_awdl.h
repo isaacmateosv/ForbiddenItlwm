@@ -139,7 +139,7 @@ inline Placement choosePlacement(unsigned station, uint32_t ref6, uint32_t ref44
 /* Two bindings share the firmware's session (IWM_MAX_QUOTA fragments), as iwlmvm quota.c does. */
 constexpr unsigned kMaxQuota = 128;
 constexpr unsigned kQuotaIdleAwdl = 64;     /* 50% AWDL / 50% station while idle */
-constexpr unsigned kQuotaBoostAwdl = 104;   /* 81.25% AWDL / 18.75% station while AirDrop data flows */
+constexpr unsigned kQuotaBoostAwdl = 112;   /* 87.5% AWDL / 12.5% station (iwlmvm min 16) while AirDrop is active */
 constexpr uint64_t kQuotaBoostHoldUS = 12000000ULL;  /* hold boosted 12 s after last data frame */
 constexpr unsigned quotaFor(unsigned bindingsActive) { return bindingsActive ? kMaxQuota / bindingsActive : 0; }
 
@@ -186,7 +186,7 @@ constexpr RxRateBucket classifyRxRate(bool isHt, bool isVht, unsigned bwCode)
     return kRxRateLegacy;
 }
 
-/* Data frames: OFDM 24 Mbit/s (PLCP 9) unicast, 6 Mbit/s (PLCP 13) group; management always 6. */
+/* Data frames: OFDM 24 Mbit/s (PLCP 9) unicast floor, 6 Mbit/s (PLCP 13) group; management always 6. */
 constexpr uint8_t listenerPlcp(bool isData, bool isGroup) { return (isData && !isGroup) ? 9 : 13; }
 
 constexpr uint32_t ofdmRateNFlags(uint8_t plcp, uint8_t ant, unsigned antPos)
@@ -194,13 +194,102 @@ constexpr uint32_t ofdmRateNFlags(uint8_t plcp, uint8_t ant, unsigned antPos)
     return uint32_t(plcp) | (uint32_t(ant) << antPos);
 }
 
-/* Pump pacing: 2 ms while data is active, up to 20 ms idle (or sooner for a peer's next AW). */
+/*
+ * Adaptive unicast AWDL data TX rate ladder for Intel 8265 (hal_iwm/rs.h bit layout):
+ *   0: OFDM 24 Mbit/s (1SS)        5: HT20 2SS MCS 12 (78 Mbps, 2 ants)
+ *   1: HT20 1SS MCS 4 (39 Mbps)    6: HT20 2SS MCS 15 SGI (144.4 Mbps, 2 ants)
+ *   2: HT20 1SS MCS 5 (52 Mbps)    7: VHT80 2SS MCS 4 (351 Mbps, 80 MHz + 2 ants)
+ *   3: HT20 1SS MCS 7 (65 Mbps)    8: VHT80 2SS MCS 7 (585 Mbps, 80 MHz + 2 ants)
+ *   4: HT20 1SS MCS 7 SGI (72.2)
+ * Steps up when < 5% fail in a 32-frame window; steps down when > 20% fail.
+ */
+constexpr uint32_t kRateHtMsk      = 1u << 8;
+constexpr uint32_t kRateVhtMsk     = 1u << 26;
+constexpr uint32_t kRateBw80       = 2u << 11;
+constexpr uint32_t kRateSgiMsk     = 1u << 13;
+constexpr unsigned kRateAntPos     = 14;
+constexpr uint32_t kRateAntAbMsk   = 3u << 14;
+constexpr unsigned kRateHtNssPos   = 3;
+constexpr unsigned kRateVhtNssPos  = 4;
+constexpr unsigned kTxRateWindow   = 32;
+constexpr unsigned kTxRateSteps    = 9;
+
+constexpr unsigned maxTxRateStep(unsigned widthMhz, bool twoAnts)
+{
+    if (widthMhz == 80 && twoAnts)
+        return 8;
+    if (twoAnts)
+        return 6;
+    return 4;
+}
+
+constexpr uint32_t unicastRateNFlags(unsigned step, uint8_t singleAnt, unsigned widthMhz, bool twoAnts)
+{
+    const unsigned cap = maxTxRateStep(widthMhz, twoAnts);
+    const unsigned eff = step <= cap ? step : cap;
+    const uint32_t ant1 = uint32_t(singleAnt) << kRateAntPos;
+    switch (eff) {
+        case 0:  return uint32_t(9) | ant1;
+        case 1:  return kRateHtMsk | 4u | ant1;
+        case 2:  return kRateHtMsk | 5u | ant1;
+        case 3:  return kRateHtMsk | 7u | ant1;
+        case 4:  return kRateHtMsk | kRateSgiMsk | 7u | ant1;
+        case 5:  return kRateHtMsk | (1u << kRateHtNssPos) | 4u | kRateAntAbMsk;
+        case 6:  return kRateHtMsk | kRateSgiMsk | (1u << kRateHtNssPos) | 7u | kRateAntAbMsk;
+        case 7:  return kRateVhtMsk | kRateBw80 | (1u << kRateVhtNssPos) | 4u | kRateAntAbMsk;
+        default: return kRateVhtMsk | kRateBw80 | (1u << kRateVhtNssPos) | 7u | kRateAntAbMsk;
+    }
+}
+
+constexpr const char *txRateLabel(unsigned step)
+{
+    switch (step) {
+        case 0:  return "ofdm24";
+        case 1:  return "ht20-mcs4";
+        case 2:  return "ht20-mcs5";
+        case 3:  return "ht20-mcs7";
+        case 4:  return "ht20-mcs7-sgi";
+        case 5:  return "ht20-2ss-mcs12";
+        case 6:  return "ht20-2ss-mcs15-sgi";
+        case 7:  return "vht80-2ss-mcs4";
+        default: return "vht80-2ss-mcs7";
+    }
+}
+
+inline void stepTxRate(uint8_t &step, uint32_t &winOk, uint32_t &winFail,
+                       uint32_t &ups, uint32_t &downs, bool ok, unsigned maxStep)
+{
+    if (step > maxStep)
+        step = uint8_t(maxStep);
+    if (ok)
+        winOk++;
+    else
+        winFail++;
+    const uint32_t total = winOk + winFail;
+    if (total < kTxRateWindow)
+        return;
+    if (winFail * 5 > total && step > 0) {
+        step--;
+        downs++;
+    } else if (winFail * 20 < total && step < maxStep) {
+        step++;
+        ups++;
+    }
+    winOk = 0;
+    winFail = 0;
+}
+
+/* Pump pacing: 1 ms while pumping/held, 2 ms while data is warm, up to 20 ms idle (or sooner for peer AW). */
+constexpr unsigned kActivePumpTickMs = 1;
 constexpr unsigned kDataTickMs = 2;
 constexpr unsigned kIdleTickMs = 20;
-constexpr unsigned kDataTxQueued = 48;   /* strictly below kTxMaxQueued (56) and IWM_FRAME_LIMIT (64) */
+constexpr unsigned kDataTxQueued = 48;      /* strictly below kTxMaxQueued (56) and IWM_FRAME_LIMIT (64) */
+constexpr unsigned kDataTxRefillMark = 24;  /* kick awdl_tx_task on completion once ring drops here */
 
-constexpr unsigned nextTickMs(bool dataActive, bool awSyncOn, uint64_t untilAwUS)
+constexpr unsigned nextTickMs(bool dataActive, bool awSyncOn, uint64_t untilAwUS, bool immediateWork = false)
 {
+    if (immediateWork)
+        return kActivePumpTickMs;
     unsigned ms = dataActive ? kDataTickMs : kIdleTickMs;
     if (!dataActive && awSyncOn && untilAwUS) {
         const unsigned awMs = untilAwUS >= 1000ULL ? unsigned(untilAwUS / 1000ULL) : 1u;
@@ -301,6 +390,10 @@ struct PeerCaches {
  */
 constexpr uint64_t kGateAwWindowUS = 4000;
 constexpr uint64_t kGateAwakeUS = 100000;
+/* Peer actively sent us data this recently -> proven present on our channel right now. */
+constexpr uint64_t kGateLiveDataRxUS = 80000;
+/* Two-channel hold ceiling below TCP's 200 ms min RTO so missed MIFs never stall transfers. */
+constexpr uint64_t kGateTwoChanCeilingUS = 150000;
 
 struct GateCounters {
     uint32_t holds, awayTicks, dozeTicks, forced;
@@ -313,6 +406,7 @@ struct PeerSchedules {
         uint8_t peer[6];
         uint32_t lastUse;
         uint64_t lastRxUS;
+        uint64_t lastDataRxUS;
         uint64_t gateSinceUS;
         uint64_t gateLimitUS;
         uint8_t gateKind;
@@ -327,6 +421,7 @@ struct PeerSchedules {
             entries[i].used = false;
             entries[i].lastUse = 0;
             entries[i].lastRxUS = 0;
+            entries[i].lastDataRxUS = 0;
             entries[i].gateSinceUS = 0;
             entries[i].gateLimitUS = 0;
             entries[i].gateKind = 0;
@@ -366,6 +461,7 @@ struct PeerSchedules {
         memcpy(entries[victim].peer, peer, 6);
         entries[victim].lastUse = clock;
         entries[victim].lastRxUS = 0;
+        entries[victim].lastDataRxUS = 0;
         entries[victim].gateSinceUS = 0;
         entries[victim].gateLimitUS = 0;
         entries[victim].gateKind = 0;
@@ -401,6 +497,7 @@ struct PeerSchedules {
         const int idx = find(peer);
         if (idx >= 0) {
             entries[idx].lastRxUS = nowUS;
+            entries[idx].lastDataRxUS = nowUS;
             entries[idx].sched.notePeerFrame(nowUS);
         }
     }
@@ -431,6 +528,12 @@ struct PeerSchedules {
             e.gateKind = 0;
             return false;
         }
+        /* Peer is actively streaming data to us on our channel right now: never stall replies. */
+        if (e.lastDataRxUS && nowUS >= e.lastDataRxUS && nowUS - e.lastDataRxUS < kGateLiveDataRxUS) {
+            e.gateSinceUS = 0;
+            e.gateKind = 0;
+            return false;
+        }
         const bool dozing = allowDoze && e.sched.presentEntries() <= ItlAWDL::kPeerDozeMaxEntries &&
             (!e.lastRxUS || nowUS - e.lastRxUS > kGateAwakeUS);
         const auto gate = e.sched.sendGate(nowUS, dozing, kGateAwWindowUS);
@@ -445,8 +548,11 @@ struct PeerSchedules {
                 c->holds++;
             e.gateSinceUS = nowUS;
             e.gateKind = kind;
-            e.gateLimitUS = gate == ItlAWDL::PeerSchedule::SendGate::Away ?
+            uint64_t lim = gate == ItlAWDL::PeerSchedule::SendGate::Away ?
                 e.sched.pauseLimitUS(nowUS) : e.sched.awUS() + 2000;
+            if (!allowDoze && lim > kGateTwoChanCeilingUS)
+                lim = kGateTwoChanCeilingUS;
+            e.gateLimitUS = lim;
         }
         if (nowUS - e.gateSinceUS < e.gateLimitUS) {
             if (c)

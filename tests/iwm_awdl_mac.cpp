@@ -168,11 +168,42 @@ int main()
     assert(!syncDue(99999, true, false));
     assert(syncDue(100000, true, false));
     assert(nextTickMs(true, true, 5000) == kDataTickMs);
+    assert(nextTickMs(true, true, 5000, true) == kActivePumpTickMs);
+    assert(nextTickMs(false, false, 5000, true) == kActivePumpTickMs);
     assert(nextTickMs(false, false, 5000) == kIdleTickMs);
     assert(nextTickMs(false, true, 0) == kIdleTickMs);
     assert(nextTickMs(false, true, 50000) == kIdleTickMs);
     assert(nextTickMs(false, true, 5000) == 5);
     assert(nextTickMs(false, true, 400) == 1);
+    assert(kDataTxRefillMark > 0 && kDataTxRefillMark < kDataTxQueued);
+
+    // Adaptive unicast TX rate ladder (OFDM 24 -> HT20 1SS/2SS -> VHT80 2SS).
+    {
+        assert(maxTxRateStep(20, false) == 4);
+        assert(maxTxRateStep(20, true) == 6);
+        assert(maxTxRateStep(80, false) == 4);
+        assert(maxTxRateStep(80, true) == 8);
+        assert(unicastRateNFlags(0, 1, 20, false) == (9u | (1u << 14)));
+        assert(unicastRateNFlags(1, 2, 20, false) == (kRateHtMsk | 4u | (2u << 14)));
+        assert(unicastRateNFlags(4, 1, 20, false) == (kRateHtMsk | kRateSgiMsk | 7u | (1u << 14)));
+        assert(unicastRateNFlags(6, 1, 20, true) == (kRateHtMsk | kRateSgiMsk | (1u << 3) | 7u | kRateAntAbMsk));
+        // Clamps to 1SS MCS 7 SGI when second antenna is busy with BT coex.
+        assert(unicastRateNFlags(6, 1, 20, false) == unicastRateNFlags(4, 1, 20, false));
+        // VHT80 2SS MCS 7 only at 80 MHz with 2 antennas.
+        assert(unicastRateNFlags(8, 1, 80, true) == (kRateVhtMsk | kRateBw80 | (1u << 4) | 7u | kRateAntAbMsk));
+        assert(unicastRateNFlags(8, 1, 20, true) == unicastRateNFlags(6, 1, 20, true));
+
+        uint8_t step = 0;
+        uint32_t wOk = 0, wFail = 0, ups = 0, downs = 0;
+        // 32 clean ACKs -> steps up from 0 to 1.
+        for (unsigned i = 0; i < kTxRateWindow; i++)
+            stepTxRate(step, wOk, wFail, ups, downs, true, 6);
+        assert(step == 1 && ups == 1 && downs == 0);
+        // 25% failures (8/32) -> steps back down to 0.
+        for (unsigned i = 0; i < kTxRateWindow; i++)
+            stepTxRate(step, wOk, wFail, ups, downs, i >= 8, 6);
+        assert(step == 0 && downs == 1);
+    }
 
     // Per-peer AW schedules: two peers on channel 149 both wake the listener without starving each other.
     {
@@ -254,17 +285,23 @@ int main()
             // At t0 + 70000 us (entry 1, peer is on ch 161 -> Away): BOTH modes close the gate!
             assert(ps.gateClosedFor(p4, t0 + 70000ULL, &gcMulti, false));
             assert(gcMulti.awayTicks == 1);
+            // Two-channel hold ceiling is capped at 150 ms (below TCP 200 ms min RTO).
+            assert(!ps.gateClosedFor(p4, t0 + 70000ULL + kGateTwoChanCeilingUS, &gcMulti, false));
+            assert(gcMulti.forced == 1);
+            // Live data RX from peer overrides a stale Away entry so TCP ACKs never stall.
+            ps.noteDataFrame(p4, t0 + 250000ULL);
+            assert(!ps.gateClosedFor(p4, t0 + 250000ULL + 10000ULL, &gcMulti, false));
         }
         ps.clear();
         assert(ps.freshCount(t0) == 0 && ps.minUsUntilPresentAw(t0) == 0);
     }
 
-    // Two-channel demand-driven quota split (idle 64/64, active AirDrop boost 24/104, 12 s hold).
+    // Two-channel demand-driven quota split (idle 64/64, active AirDrop boost 16/112, 12 s hold).
     {
         const QuotaSplit idle = twoChannelQuota(false);
         const QuotaSplit active = twoChannelQuota(true);
         assert(idle.station == 64 && idle.listener == 64 && idle.station + idle.listener == kMaxQuota);
-        assert(active.station == 24 && active.listener == 104 && active.station + active.listener == kMaxQuota);
+        assert(active.station == 16 && active.listener == 112 && active.station + active.listener == kMaxQuota);
         assert(active.station > 0 && active.listener > idle.listener);
         assert(!quotaBoostWanted(1000000ULL, 0, false));
         assert(quotaBoostWanted(1000000ULL, 0, true));
