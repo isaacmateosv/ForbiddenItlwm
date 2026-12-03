@@ -47,11 +47,12 @@ static IwmAwdl::PeerSchedules<4> iwm_awdl_peer_schedules;
 static uint8_t iwm_awdl_data_buf[2304 + 4];
 
 /*
- * The listener's channel for the Airport layer's frame builders
- * (itlAWDLFixedChannel()/itlAWDLChannelClass() in ItlIwx.cpp read it).
+ * The listener's channel and active PHY width for the Airport layer's frame builders
+ * (itlAWDLFixedChannel()/itlAWDLChannelClass()/itlAWDLForce20MHz() in ItlIwx.cpp read them).
  * 0 while iwm's listener isn't active.
  */
 unsigned itlIwmAwdlChannel;
+unsigned itlIwmAwdlWidth;
 
 extern IOReturn itlAWDLBuildSyncProbe(IOEthernetController *, mbuf_t *, uint64_t);
 extern IOReturn itlAWDLReceiveAction(IOEthernetController *, mbuf_t, size_t, uint32_t, int32_t);
@@ -107,6 +108,23 @@ iwm_awdl_station_channel(struct ieee80211com *ic)
     if (ic->ic_state != IEEE80211_S_RUN || !ni || !ni->ni_chan || ni->ni_chan == IEEE80211_CHAN_ANYC)
         return 0;
     return ieee80211_chan2ieee(ic, ni->ni_chan);
+}
+
+static unsigned
+iwm_awdl_station_width_mhz(struct ieee80211com *ic)
+{
+    struct ieee80211_node *ni = ic->ic_bss;
+    if (ic->ic_state != IEEE80211_S_RUN || !ni)
+        return 20;
+    switch (ni->ni_chw) {
+        case IEEE80211_CHAN_WIDTH_80:
+        case IEEE80211_CHAN_WIDTH_160:
+            return 80;
+        case IEEE80211_CHAN_WIDTH_40:
+            return 40;
+        default:
+            return 20;
+    }
 }
 
 void ItlIwm::
@@ -441,6 +459,7 @@ iwm_awdl_mac_add(struct iwm_softc *sc)
     const int gen = sc->sc_generation;
     const unsigned ch = sc->sc_awdl_want_ch;
     const bool multi = sc->sc_awdl_want_multi != 0;
+    const unsigned width = IwmAwdl::listenerWidthMhz(multi, iwm_awdl_station_width_mhz(ic));
     int err;
     int stage = 0;  /* 1 MAC added, 2 bound, 3 quota includes it */
     const char *what = NULL;
@@ -515,9 +534,11 @@ iwm_awdl_mac_add(struct iwm_softc *sc)
     sc->sc_awdl_active = 1;
     sc->sc_awdl_generation = gen;
     sc->sc_awdl_channel = ch;
+    sc->sc_awdl_width = width;
     sc->sc_awdl_adds++;
     itlIwmAwdlChannel = ch;
-    IOLog("itlwm: AWDL: listener added on channel %u (%s, station %d)\n", ch,
+    itlIwmAwdlWidth = width;
+    IOLog("itlwm: AWDL: listener added on channel %u/%u MHz (%s, station %d)\n", ch, width,
           multi ? "own PHY and binding, quota split" : "station's binding", sc->sc_awdl_sta_active);
     if (sc->sc_awdl_tx_enabled && sc->sc_awdl_sta_active)
         timeout_add_msec(&sc->sc_awdl_tx_to, IwmAwdl::kIdleTickMs);
@@ -571,7 +592,9 @@ iwm_awdl_mac_remove(struct iwm_softc *sc, const char *why)
     if (sc->sc_awdl_generation != sc->sc_generation) {
         /* The firmware restarted: nothing of the listener is left in it. */
         timeout_del(&sc->sc_awdl_tx_to);
+        sc->sc_awdl_width = 0;
         itlIwmAwdlChannel = 0;
+        itlIwmAwdlWidth = 0;
         if (getMainWorkLoop() && getMainWorkLoop()->inGate()) {
             sc->sc_awdl_sta_active = 0;
             iwm_awdl_peer_schedules.clear();
@@ -594,7 +617,9 @@ iwm_awdl_mac_remove(struct iwm_softc *sc, const char *why)
     }
     const int gen = sc->sc_generation;
     timeout_del(&sc->sc_awdl_tx_to);
+    sc->sc_awdl_width = 0;
     itlIwmAwdlChannel = 0;
+    itlIwmAwdlWidth = 0;
     /* Queue 2 and station 2 go first: nothing may still reference the listener when it's unbound. */
     iwm_awdl_sta_remove(sc);
     if (sc->sc_awdl_multi) {
@@ -725,7 +750,7 @@ iwm_awdl_task(void *arg)
 
 /* Read-only: counts Apple AWDL action frames delivered to the host, listener or not. */
 void ItlIwm::
-iwm_awdl_note_rx(struct iwm_softc *sc, mbuf_t m, int chanidx, int rssi)
+iwm_awdl_note_rx(struct iwm_softc *sc, mbuf_t m, int chanidx, int rssi, uint32_t rate_n_flags)
 {
     const uint8_t *frame = mtod(m, const uint8_t *);
     const size_t flen = mbuf_len(m);
@@ -745,6 +770,11 @@ iwm_awdl_note_rx(struct iwm_softc *sc, mbuf_t m, int chanidx, int rssi)
                     sc->sc_awdl_d_rx_uc_us++;
                 else
                     sc->sc_awdl_d_rx_uc_other++;
+                const auto rbucket = IwmAwdl::classifyRxRate(
+                    (rate_n_flags & RATE_MCS_HT_MSK) != 0,
+                    (rate_n_flags & RATE_MCS_VHT_MSK) != 0,
+                    (rate_n_flags & RATE_MCS_CHAN_WIDTH_MSK) >> RATE_MCS_CHAN_WIDTH_POS);
+                sc->sc_awdl_rx_rate[rbucket]++;
                 sc->sc_awdl_d_last_rx_us = iwm_awdl_uptime_us();
                 sc->sc_awdl_last_data_us = sc->sc_awdl_d_last_rx_us;
                 if (sc->sc_awdl_awsync && !(frame[10] & 1) &&
@@ -774,7 +804,12 @@ iwm_awdl_note_rx(struct iwm_softc *sc, mbuf_t m, int chanidx, int rssi)
             ai.subtype == 0 ? sc->sc_awdl_p_psf++ : ai.subtype == 3 ? sc->sc_awdl_p_mif++ : sc->sc_awdl_p_other++;
             sc->sc_awdl_p_version = ai.version;
             if (ai.tlv6) sc->sc_awdl_p_tlv6++;
-            if (ai.tlv2) sc->sc_awdl_p_tlv2++;
+            if (ai.tlv2) {
+                sc->sc_awdl_p_tlv2++;
+                /* Active peer AirDrop/Bonjour service advertisement: boost two-channel quota before TCP SYN. */
+                if (sc->sc_awdl_multi && sc->sc_awdl_active && (unsigned)chanidx == sc->sc_awdl_channel)
+                    sc->sc_awdl_last_peer_svc_us = iwm_awdl_uptime_us();
+            }
             const uint16_t tag = uint16_t(frame[14] << 8 | frame[15]);
             unsigned i;
             for (i = 0; i < sc->sc_awdl_p_npeers && sc->sc_awdl_p_peers[i] != tag; i++)
@@ -918,7 +953,8 @@ iwm_awdl_tx_one(struct iwm_softc *sc)
     if (moved == 2)
         sc->sc_awdl_last_data_us = now;
     if (sc->sc_awdl_multi) {
-        const bool wantBoost = IwmAwdl::quotaBoostWanted(now, sc->sc_awdl_last_data_us, moved != 0);
+        const bool wantBoost = IwmAwdl::quotaBoostWanted(now, sc->sc_awdl_last_data_us, moved != 0,
+                                                         sc->sc_awdl_last_peer_svc_us);
         if (wantBoost != (sc->sc_awdl_quota_boost != 0))
             iwm_awdl_set_quota_boost(sc, wantBoost);
     }
@@ -1251,9 +1287,15 @@ iwm_awdl_publish(struct iwm_softc *sc)
     root->setProperty("ITLIwmAwdlAddrChanges", (unsigned long long)sc->sc_awdl_addr_changes, 32);
     root->setProperty("ITLIwmAwdlMultiEnabled", sc->sc_awdl_multi_enabled != 0);
     root->setProperty("ITLIwmAwdlMode", !sc->sc_awdl_active ? "off" : sc->sc_awdl_multi ? "two-channel" : "same-channel");
+    root->setProperty("ITLIwmAwdlWidth", (unsigned long long)(sc->sc_awdl_active ? sc->sc_awdl_width : 0), 32);
     snprintf(buf, sizeof(buf), "rx %u rx-bad %u tx %u tx-err %u", sc->sc_awdl_data_rx, sc->sc_awdl_data_rx_bad,
              sc->sc_awdl_data_tx, sc->sc_awdl_data_tx_err);
     root->setProperty("ITLIwmAwdlData", buf);
+    snprintf(buf, sizeof(buf), "leg %u ht20 %u ht40 %u vht20 %u vht40 %u vht80 %u",
+             sc->sc_awdl_rx_rate[IwmAwdl::kRxRateLegacy], sc->sc_awdl_rx_rate[IwmAwdl::kRxRateHt20],
+             sc->sc_awdl_rx_rate[IwmAwdl::kRxRateHt40], sc->sc_awdl_rx_rate[IwmAwdl::kRxRateVht20],
+             sc->sc_awdl_rx_rate[IwmAwdl::kRxRateVht40], sc->sc_awdl_rx_rate[IwmAwdl::kRxRateVht80]);
+    root->setProperty("ITLIwmAwdlRxRate", buf);
     const unsigned liveShare = sc->sc_awdl_multi ?
         IwmAwdl::twoChannelQuota(sc->sc_awdl_quota_boost != 0).listener : 0;
     snprintf(buf, sizeof(buf), "sends %u err %u phy-err %u share %u/%u boost %s (%u)", sc->sc_awdl_quota_sends,

@@ -5842,9 +5842,11 @@ static bool awdlWant149;
 static unsigned awdlFixedChannel = 6;
 static char awdlCountry[3] = "ZZ";
 static int awdlBtCoexRequest = -1;
-// hal_iwm's listener channel while it is active (awdl.cpp); 0 leaves iwx's own value.
+// hal_iwm's listener channel and active PHY width while it is active (awdl.cpp); 0 leaves iwx's own value.
 extern unsigned itlIwmAwdlChannel;
+extern unsigned itlIwmAwdlWidth;
 unsigned itlAWDLFixedChannel() { return itlIwmAwdlChannel ? itlIwmAwdlChannel : awdlFixedChannel; }
+bool itlAWDLForce20MHz() { return itlIwmAwdlChannel != 0 && itlIwmAwdlWidth == 20; }
 static bool awdlSyncProbe;
 static bool awdlSyncTrain;
 static bool awdlFastProbe;

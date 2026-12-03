@@ -956,7 +956,7 @@ iwm_rx_frame(struct iwm_softc *sc, mbuf_t m, int chanidx,
     
     wh = mtod(m, struct ieee80211_frame *);
     iwm_lar_note_beacon(sc, m);
-    iwm_awdl_note_rx(sc, m, chanidx, rxi->rxi_rssi);
+    iwm_awdl_note_rx(sc, m, chanidx, rxi->rxi_rssi, (uint32_t)rate_n_flags);
     ni = ieee80211_find_rxnode(ic, wh);
     if ((rxi->rxi_flags & IEEE80211_RXI_HWDEC) &&
         iwm_ccmp_decap(sc, m, ni, rxi) != 0) {
@@ -1021,6 +1021,7 @@ iwm_rx_frame(struct iwm_softc *sc, mbuf_t m, int chanidx,
 }
 
 extern unsigned itlIwmAwdlChannel;   /* awdl.cpp */
+extern unsigned itlIwmAwdlWidth;     /* awdl.cpp */
 
 #define IWM_AGG_TX_STATE_(x) case IWM_AGG_TX_STATE_ ## x: return #x
 static const char *iwm_get_agg_tx_status(u16 status)
@@ -3814,7 +3815,9 @@ iwm_stop(struct _ifnet *ifp)
     sc->sc_awdl_quota_boost = 0;
     sc->sc_awdl_held = 0;
     sc->sc_awdl_last_op = NULL;
+    sc->sc_awdl_width = 0;
     itlIwmAwdlChannel = 0;
+    itlIwmAwdlWidth = 0;
 
     iwm_stop_device(sc);
     

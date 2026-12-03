@@ -151,9 +151,39 @@ constexpr QuotaSplit twoChannelQuota(bool boost)
     return {kMaxQuota - l, l};
 }
 
-constexpr bool quotaBoostWanted(uint64_t nowUS, uint64_t lastDataUS, bool hasQueuedTx)
+constexpr bool quotaBoostWanted(uint64_t nowUS, uint64_t lastDataUS, bool hasQueuedTx,
+                                uint64_t lastPeerSvcUS = 0)
 {
-    return hasQueuedTx || (lastDataUS && nowUS >= lastDataUS && nowUS - lastDataUS < kQuotaBoostHoldUS);
+    const uint64_t lastActive = lastPeerSvcUS > lastDataUS ? lastPeerSvcUS : lastDataUS;
+    return hasQueuedTx || (lastActive && nowUS >= lastActive && nowUS - lastActive < kQuotaBoostHoldUS);
+}
+
+/* Effective listener PHY width in MHz: PHY 1 is always 20 MHz; PHY 0 matches the station's BSS width. */
+constexpr unsigned listenerWidthMhz(bool multi, unsigned stationWidthMhz)
+{
+    if (multi)
+        return 20;
+    return (stationWidthMhz == 80 || stationWidthMhz == 40) ? stationWidthMhz : 20;
+}
+
+/* AWDL RX data rate/width histogram bucket for live verification of peer modulation. */
+enum RxRateBucket : uint8_t {
+    kRxRateLegacy = 0,
+    kRxRateHt20 = 1,
+    kRxRateHt40 = 2,
+    kRxRateVht20 = 3,
+    kRxRateVht40 = 4,
+    kRxRateVht80 = 5,
+    kRxRateCount = 6,
+};
+
+constexpr RxRateBucket classifyRxRate(bool isHt, bool isVht, unsigned bwCode)
+{
+    if (isVht)
+        return bwCode >= 2 ? kRxRateVht80 : bwCode == 1 ? kRxRateVht40 : kRxRateVht20;
+    if (isHt)
+        return bwCode >= 1 ? kRxRateHt40 : kRxRateHt20;
+    return kRxRateLegacy;
 }
 
 /* Data frames: OFDM 24 Mbit/s (PLCP 9) unicast, 6 Mbit/s (PLCP 13) group; management always 6. */

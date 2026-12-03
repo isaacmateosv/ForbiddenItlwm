@@ -15,33 +15,54 @@ constexpr size_t peerTLVSuffixBytes = 12;       // Data rate capabilities (7).
 // `channelClass` 0 picks the 20 MHz class for `channel`. 128 is the 80 MHz class, as a phone sends.
 // `twoStreams` advertises MCS 8 to 15 as well, matching the HT capabilities the driver reports to macOS with
 // -itlawdlcaps (dedicated mode's VHT runs had both).
+// `force20MHz` keeps advertised capabilities strictly 20 MHz when the active AWDL PHY
+// listens at 20 MHz (two-channel PHY 1 on hal_iwm, or a 20 MHz same-channel BSS): it
+// strips TLV 17 (VHT 80 MHz) and any native 20/40 MHz TLV 7, emitting TLV 7 with 0x2d
+// (LDPC, SMPS off, SGI 20, no 40 MHz bits) while keeping two streams when `twoStreams`.
 inline bool extendWithPeerTLVs(uint8_t *tlvs, size_t *length, size_t capacity, const uint8_t *address, uint8_t channel = 6,
-                               uint8_t channelClass = 0, bool twoStreams = false) {
+                               uint8_t channelClass = 0, bool twoStreams = false, bool force20MHz = false) {
     if (!tlvs || !length || !address) return false;
     // A channel outside the fixed-schedule list can't be described, so nothing is added. An explicit
     // class must be the channel's 20 MHz class, or 128 (80 MHz) for a 5 GHz channel.
     if (!fixedScheduleChannel(channel)) return false;
     if (channelClass && channelClass != globalOperatingClass20(channel) && !(channelClass == 128 && channel > 14))
         return false;
-    const size_t old = *length;
+    size_t old = *length;
     if (old > capacity) return false;
     const uint8_t *election = nullptr;
     // A template that already carries macOS's own data rate TLV (7), as it does once the driver reports its
-    // HT and VHT capabilities, keeps it: ours isn't added on top.
+    // HT and VHT capabilities, keeps it: ours isn't added on top — unless force20MHz needs 20 MHz-only caps.
     bool nativeRates = false;
+    size_t keptLen = 0;
     for (size_t offset = 0; offset < old;) {
         if (old - offset < 3) return false;
         const size_t count = read16(tlvs + offset + 1);
         if (count > old - offset - 3) return false;
         const uint8_t type = tlvs[offset];
         if (type == 5 || type == 18) return false;
-        if (type == 7) nativeRates = true;
+        if (type == 7 && !force20MHz) nativeRates = true;
         if (type == 24 && count >= 28) election = tlvs + offset + 3;
+        if (!force20MHz || (type != 7 && type != 17)) keptLen += 3 + count;
         offset += 3 + count;
     }
     const size_t suffix = nativeRates ? 0 : peerTLVSuffixBytes;
-    if (!election || capacity - old < peerTLVPrefixBytes + suffix) return false;
+    if (!election || capacity - keptLen < peerTLVPrefixBytes + suffix) return false;
     const uint32_t metric = read32(election + 24);
+    if (force20MHz && keptLen != old) {
+        size_t kept = 0;
+        for (size_t offset = 0; offset < old;) {
+            const size_t count = read16(tlvs + offset + 1);
+            const size_t tlvLen = 3 + count;
+            const uint8_t type = tlvs[offset];
+            if (type != 7 && type != 17) {
+                if (kept != offset)
+                    for (size_t i = 0; i < tlvLen; ++i) tlvs[kept + i] = tlvs[offset + i];
+                kept += tlvLen;
+            }
+            offset += tlvLen;
+        }
+        old = kept;
+    }
     for (size_t i = old; i > 0; --i) tlvs[i - 1 + peerTLVPrefixBytes] = tlvs[i - 1];
     uint8_t *p = tlvs;
     for (size_t i = 0; i < peerTLVPrefixBytes; ++i) p[i] = 0;
@@ -64,9 +85,9 @@ inline bool extendWithPeerTLVs(uint8_t *tlvs, size_t *length, size_t capacity, c
     }
     uint8_t *q = tlvs + peerTLVPrefixBytes + old;
     for (size_t i = 0; i < peerTLVSuffixBytes; ++i) q[i] = 0;
-    // Conservative HT: one stream, no A-MSDU bit, so replies stay decodable.
+    // Conservative HT: 0x6f (20/40 MHz) normally, or 0x2d (20 MHz only, no 40 MHz/SGI40) with force20MHz.
     q[0] = 7; write16(q + 1, 9);
-    q[3 + 2] = 0x6f; q[3 + 4] = 0x1b; q[3 + 5] = 0xff;
+    q[3 + 2] = force20MHz ? 0x2d : 0x6f; q[3 + 4] = 0x1b; q[3 + 5] = 0xff;
     if (twoStreams) q[3 + 6] = 0xff;
     *length = old + peerTLVPrefixBytes + peerTLVSuffixBytes;
     return true;
@@ -94,7 +115,7 @@ inline bool masterIndicationWellFormed(const uint8_t *source, size_t length) {
 }
 inline bool buildMasterIndicationTLVs(const uint8_t *source, size_t length, const uint8_t *address,
                                       uint8_t *output, size_t capacity, size_t *written, uint8_t channel = 6,
-                                      uint8_t channelClass = 0, bool twoStreams = false) {
+                                      uint8_t channelClass = 0, bool twoStreams = false, bool force20MHz = false) {
     if (!source || !address || !output || !written || !length) return false;
     size_t used = 0;
     for (size_t offset = 0; offset < length;) {
@@ -102,14 +123,14 @@ inline bool buildMasterIndicationTLVs(const uint8_t *source, size_t length, cons
         const size_t count = read16(source + offset + 1);
         if (count > length - offset - 3) return false;
         const uint8_t type = source[offset];
-        if (type != 4 && type != 18 && type != 5 && type != 7) {
+        if (type != 4 && type != 18 && type != 5 && type != 7 && !(force20MHz && type == 17)) {
             if (capacity - used < 3 + count) return false;
             for (size_t i = 0; i < 3 + count; ++i) output[used + i] = source[offset + i];
             used += 3 + count;
         }
         offset += 3 + count;
     }
-    if (!extendWithPeerTLVs(output, &used, capacity, address, channel, channelClass, twoStreams)) return false;
+    if (!extendWithPeerTLVs(output, &used, capacity, address, channel, channelClass, twoStreams, force20MHz)) return false;
     *written = used;
     return true;
 }

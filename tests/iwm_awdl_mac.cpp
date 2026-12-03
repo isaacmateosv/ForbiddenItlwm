@@ -270,6 +270,21 @@ int main()
         assert(quotaBoostWanted(1000000ULL, 0, true));
         assert(quotaBoostWanted(5000000ULL, 1000000ULL, false));
         assert(!quotaBoostWanted(1000000ULL + kQuotaBoostHoldUS, 1000000ULL, false));
+        // Peer TLV 2 service advertisement boosts quota even before any data flows.
+        assert(quotaBoostWanted(5000000ULL, 0, false, 4000000ULL));
+        assert(!quotaBoostWanted(4000000ULL + kQuotaBoostHoldUS, 0, false, 4000000ULL));
+        // Listener width and RX rate classification helpers.
+        assert(listenerWidthMhz(true, 80) == 20);
+        assert(listenerWidthMhz(true, 40) == 20);
+        assert(listenerWidthMhz(false, 80) == 80);
+        assert(listenerWidthMhz(false, 40) == 40);
+        assert(listenerWidthMhz(false, 20) == 20);
+        assert(classifyRxRate(false, false, 0) == kRxRateLegacy);
+        assert(classifyRxRate(true, false, 0) == kRxRateHt20);
+        assert(classifyRxRate(true, false, 1) == kRxRateHt40);
+        assert(classifyRxRate(false, true, 0) == kRxRateVht20);
+        assert(classifyRxRate(false, true, 1) == kRxRateVht40);
+        assert(classifyRxRate(false, true, 2) == kRxRateVht80);
     }
 
     // Per-peer service caches: two peers alternating keep their own records.

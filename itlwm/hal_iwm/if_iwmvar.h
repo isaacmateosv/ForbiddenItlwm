@@ -670,6 +670,8 @@ struct iwm_softc {
     int sc_awdl_quota_boost;            /* two-channel active AirDrop boost (104/128 vs 64/128) */
     uint32_t sc_awdl_quota_boosts;
     uint64_t sc_awdl_last_publish_us;
+    unsigned sc_awdl_width;             /* active listener PHY width in MHz (20/40/80) */
+    uint32_t sc_awdl_rx_rate[6];        /* IwmAwdl::RxRateBucket counts for AWDL data RX */
     /* Diagnostics: queue-2 frame kind per ring slot (IwmAwdl::FrameKind), completions per kind. */
     uint8_t sc_awdl_slot_kind[IWM_TX_RING_COUNT];
     uint32_t sc_awdl_d_sync_ok, sc_awdl_d_sync_fail;
@@ -696,6 +698,7 @@ struct iwm_softc {
     uint32_t sc_awdl_rej_notawdl, sc_awdl_rej_unsupported, sc_awdl_rej_malformed;
     uint8_t sc_awdl_rej_version, sc_awdl_rej_subtype, sc_awdl_rej_flags;
     uint64_t sc_awdl_last_data_us;      /* last AWDL data sent or received (sync pacing) */
+    uint64_t sc_awdl_last_peer_svc_us;  /* last peer TLV 2 action frame (two-channel quota boost) */
     /* -itlawdlawsync: wake for peers' Availability Windows on our channel, as iwx. */
     int sc_awdl_awsync;
     uint32_t sc_awdl_awsync_heard, sc_awdl_awsync_sent;

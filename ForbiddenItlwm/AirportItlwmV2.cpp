@@ -216,6 +216,7 @@ void ItlAWDLInterface::storeMasterIndication(const apple80211_awdl_oob_request *
 
 extern unsigned itlAWDLFixedChannel();
 extern unsigned itlAWDLChannelClass();
+extern bool itlAWDLForce20MHz();
 extern bool itlAWDLBuildAllowed();
 extern const char *itlAWDLBuildStatus();
 // The card's own spatial streams, from the HAL's MCS set: MCS 8-15 exists only with MIMO enabled and
@@ -264,7 +265,8 @@ bool ItlAWDLInterface::copyMasterIndication(uint8_t *output, size_t capacity, si
     size_t length = 0;
     const bool built = miLength && ItlAWDL::buildMasterIndicationTLVs(mi, miLength, localFrameAddress,
                                                           scratch, capacity, &length, uint8_t(itlAWDLFixedChannel()),
-                                                          uint8_t(itlAWDLChannelClass()), itlAWDLTwoStreams());
+                                                          uint8_t(itlAWDLChannelClass()), itlAWDLTwoStreams(),
+                                                          itlAWDLForce20MHz());
     if (built && length <= capacity) {
         memcpy(output, scratch, length);
         *written = length;
@@ -1207,7 +1209,7 @@ IOReturn AirportItlwm::buildAWDLSyncProbe(mbuf_t *packet, uint64_t nowUS)
     if (valid && !isMI && awdlExtendFrames &&
         !ItlAWDL::extendWithPeerTLVs(snapshot->staticTLVs, &snapshot->templateLength,
                                      sizeof(snapshot->staticTLVs), snapshot->address, uint8_t(itlAWDLFixedChannel()),
-                                     uint8_t(itlAWDLChannelClass()), itlAWDLTwoStreams()))
+                                     uint8_t(itlAWDLChannelClass()), itlAWDLTwoStreams(), itlAWDLForce20MHz()))
     {
         setProperty("ItlwmAWDLPeerTLVs", "not-added");
         ++awdlSyncPeerTLVsRefused;

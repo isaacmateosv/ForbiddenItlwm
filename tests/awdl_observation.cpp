@@ -519,6 +519,32 @@ int main() {
         uint8_t bad[400]={};memcpy(bad,tlvsBefore,oldLen);bad[oldLen]=7;bad[oldLen+1]=20;size_t badLen=oldLen+5;
         uint8_t badBefore[400];memcpy(badBefore,bad,400);
         assert(!extendWithPeerTLVs(bad,&badLen,sizeof(bad),own) && badLen==oldLen+5 && !memcmp(bad,badBefore,400));
+        // force20MHz: strips TLV 17 (VHT 80 MHz) and native 20/40 MHz TLV 7, emitting 20 MHz-only TLV 7 (0x2d),
+        // keeping two streams when requested, in both PSF (extendWithPeerTLVs) and MI (buildMasterIndicationTLVs).
+        const uint8_t vht[17]={17,14,0,0,0,191,12,0x30,0,0,0x03,0xfa,0xff,0,0,0xfa,0xff};
+        uint8_t f20[400]={};memcpy(f20,tlvsBefore,oldLen);memcpy(f20+oldLen,rates,12);memcpy(f20+oldLen+12,vht,17);
+        size_t f20Len=oldLen+12+17;
+        uint8_t f20Before[400];memcpy(f20Before,f20,400);
+        size_t f20TooSmall=f20Len;
+        assert(!extendWithPeerTLVs(f20,&f20TooSmall,oldLen+68+11,own,149,0,true,true));
+        assert(f20TooSmall==f20Len && !memcmp(f20,f20Before,400)); // untouched on refusal
+        assert(extendWithPeerTLVs(f20,&f20Len,sizeof(f20),own,149,0,true,true));
+        assert(f20Len==oldLen+68+12);
+        const uint8_t *ht20=f20+68+oldLen;
+        assert(ht20[0]==7 && ht20[1]==9 && ht20[5]==0x2d && ht20[7]==0x1b && ht20[8]==0xff && ht20[9]==0xff);
+        for(size_t o=0;o<f20Len;) {
+            assert(f20[o]!=17);
+            o+=3+size_t(f20[o+1])+(size_t(f20[o+2])<<8);
+        }
+        uint8_t miOut[400]={};size_t miOutLen=0;
+        assert(buildMasterIndicationTLVs(f20Before,oldLen+12+17,own,miOut,sizeof(miOut),&miOutLen,149,0,true,true));
+        assert(miOutLen==oldLen+68+12);
+        const uint8_t *miHt20=miOut+68+oldLen;
+        assert(miHt20[0]==7 && miHt20[1]==9 && miHt20[5]==0x2d && miHt20[8]==0xff && miHt20[9]==0xff);
+        for(size_t o=0;o<miOutLen;) {
+            assert(miOut[o]!=17);
+            o+=3+size_t(miOut[o+1])+(size_t(miOut[o+2])<<8);
+        }
     }
     // Refused: already extended, no election TLV, truncated TLV, too little room.
     size_t again=tlen;assert(!extendWithPeerTLVs(tl,&again,sizeof(tl),own) && again==tlen);
