@@ -213,6 +213,26 @@ int main()
         assert(ps.anyInPresentAwStart(t0 + 8192ULL + 500ULL, kAwSyncWindowUS));
         assert(ps.anyInPresentAwStart(t0 + 16384ULL + 500ULL, kAwSyncWindowUS));
         assert(!ps.anyInPresentAwStart(t0 + 4000ULL, kAwSyncWindowUS));
+        // Send gate: peer present only in entry 0 (ch 6) and away on ch 149 for entries 1..15.
+        {
+            uint8_t sf6[128];
+            size_t n6 = makeSyncFrame(0, 16, 149, sf6);
+            sf6[77 + 6] = 6; sf6[77 + 7] = 81;   // only entry 0 is on ch 6
+            const uint8_t p3[6] = {0x02, 0, 0, 0, 0, 0x03};
+            assert(ps.noteAction(p3, sf6, n6, t0 + 100ULL, 6));
+            assert(ps.mostRecentPeer(t0 + 100ULL) != nullptr &&
+                   memcmp(ps.mostRecentPeer(t0 + 100ULL), p3, 6) == 0);
+            // At t0 + 100 + 25000 us, peer is in entry 1 (ch 149 -> Away from ch 6).
+            GateCounters gc{};
+            assert(ps.gateClosedFor(p3, t0 + 100ULL + 25000ULL, &gc));
+            assert(gc.holds == 1 && gc.awayTicks == 1);
+            // Bounded hold: past the 450 ms ceiling, gate force-opens instead of starving.
+            assert(!ps.gateClosedFor(p3, t0 + 100ULL + 25000ULL + 500000ULL, &gc));
+            assert(gc.forced == 1);
+            // Once a data frame arrives from p3, p3 is awake (not dozing) during its present entry.
+            ps.noteDataFrame(p3, t0 + 100ULL + 16384ULL + 1000ULL);
+            assert(!ps.gateClosedFor(p3, t0 + 100ULL + 16384ULL + 6000ULL, &gc));
+        }
         ps.clear();
         assert(ps.freshCount(t0) == 0 && ps.minUsUntilPresentAw(t0) == 0);
     }

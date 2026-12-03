@@ -58,6 +58,7 @@ extern IOReturn itlAWDLReceiveAction(IOEthernetController *, mbuf_t, size_t, uin
 extern void itlAWDLObserveData(IOEthernetController *, const uint8_t *, size_t);
 extern bool itlAWDLServiceTransmit(IOEthernetController *);
 extern IOReturn itlAWDLBuildTransmit(IOEthernetController *, mbuf_t *);
+extern IOReturn itlAWDLBuildTransmit(IOEthernetController *, mbuf_t *, const uint8_t *, bool);
 extern unsigned itlAWDLTransmitQueued(IOEthernetController *);
 
 /*
@@ -122,6 +123,7 @@ iwm_awdl_attach(struct iwm_softc *sc)
     sc->sc_awdl_svcmerge = sc->sc_awdl_enabled && PE_parse_boot_argn("-itlawdlsvcmerge", &dummy, sizeof(dummy));
     /* -itlawdlawsync: wake for peers' Availability Windows on our channel, as iwx. */
     sc->sc_awdl_awsync = sc->sc_awdl_tx_enabled && PE_parse_boot_argn("-itlawdlawsync", &dummy, sizeof(dummy));
+    sc->sc_awdl_gate_enabled = sc->sc_awdl_awsync && !PE_parse_boot_argn("-itlawdlcoexnogate", &dummy, sizeof(dummy));
     iwm_awdl_peer_schedules.clear();
     /* Two-channel mode: the listener on PHY 1 when the station isn't on an allowed AWDL channel. */
     sc->sc_awdl_multi_enabled = sc->sc_awdl_sta_enabled &&
@@ -379,6 +381,7 @@ iwm_awdl_sta_remove(struct iwm_softc *sc)
     auto closeTx = [](struct iwm_softc *s) {
         s->sc_awdl_sta_active = 0;
         s->sc_tx_timer[IwmAwdl::kQueue] = 0;
+        s->sc_awdl_tx_peer_valid = 0;
         memset(s->sc_awdl_slot_kind, 0, sizeof(s->sc_awdl_slot_kind));
         iwm_awdl_peer_schedules.clear();
     };
@@ -390,6 +393,7 @@ iwm_awdl_sta_remove(struct iwm_softc *sc)
                 auto *s = static_cast<struct iwm_softc *>(a0);
                 s->sc_awdl_sta_active = 0;
                 s->sc_tx_timer[IwmAwdl::kQueue] = 0;
+                s->sc_awdl_tx_peer_valid = 0;
                 memset(s->sc_awdl_slot_kind, 0, sizeof(s->sc_awdl_slot_kind));
                 iwm_awdl_peer_schedules.clear();
                 return kIOReturnSuccess;
@@ -1046,10 +1050,27 @@ iwm_awdl_data_pump(struct iwm_softc *sc)
             struct ieee80211com *ic = &sc->sc_ic;
             unsigned sent = 0;
             (void)itlAWDLServiceTransmit(that->getController());
+            const uint8_t *holdPeer = NULL;
+            bool gateClosed = false;
+            if (sc->sc_awdl_gate_enabled) {
+                const uint64_t gateNow = iwm_awdl_uptime_us();
+                const uint8_t *target = (sc->sc_awdl_tx_peer_valid &&
+                    iwm_awdl_peer_schedules.find(sc->sc_awdl_tx_peer) >= 0) ?
+                    sc->sc_awdl_tx_peer : iwm_awdl_peer_schedules.mostRecentPeer(gateNow);
+                IwmAwdl::GateCounters gc{};
+                if (target && iwm_awdl_peer_schedules.gateClosedFor(target, gateNow, &gc)) {
+                    holdPeer = target;
+                    gateClosed = true;
+                }
+                sc->sc_awdl_gate_holds += gc.holds;
+                sc->sc_awdl_gate_away += gc.awayTicks;
+                sc->sc_awdl_gate_doze += gc.dozeTicks;
+                sc->sc_awdl_gate_forced += gc.forced;
+            }
             while (sc->sc_awdl_active && sc->sc_awdl_sta_active && !sc->sc_awdl_held && ic->ic_bss &&
                    sc->txq[IwmAwdl::kQueue].queued < IwmAwdl::kDataTxQueued) {
                 mbuf_t m = NULL;
-                if (itlAWDLBuildTransmit(that->getController(), &m) != kIOReturnSuccess || !m)
+                if (itlAWDLBuildTransmit(that->getController(), &m, holdPeer, gateClosed) != kIOReturnSuccess || !m)
                     break;
                 if (mbuf_len(m) < 24 || mbuf_next(m)) {
                     mbuf_freem(m);
@@ -1060,6 +1081,8 @@ iwm_awdl_data_pump(struct iwm_softc *sc)
                 const IwmAwdl::FrameKind kind = IwmAwdl::classify(hdr, mbuf_len(m), false);
                 sc->sc_awdl_slot_kind[sc->txq[IwmAwdl::kQueue].cur] = kind;
                 if (kind == IwmAwdl::kKindDataUcast) {
+                    memcpy(sc->sc_awdl_tx_peer, hdr + 4, IEEE80211_ADDR_LEN);
+                    sc->sc_awdl_tx_peer_valid = 1;
                     sc->sc_awdl_d_last_uc_dst[0] = hdr[8];
                     sc->sc_awdl_d_last_uc_dst[1] = hdr[9];
                     sc->sc_awdl_d_last_uc_tx_us = iwm_awdl_uptime_us();
@@ -1184,6 +1207,9 @@ iwm_awdl_publish(struct iwm_softc *sc)
     snprintf(buf, sizeof(buf), "%s heard %u sent %u", sc->sc_awdl_awsync ? "on" : "off",
              sc->sc_awdl_awsync_heard, sc->sc_awdl_awsync_sent);
     root->setProperty("ITLIwmAwdlAwSync", buf);
+    snprintf(buf, sizeof(buf), "%s holds %u away %u doze %u forced %u", sc->sc_awdl_gate_enabled ? "on" : "off",
+             sc->sc_awdl_gate_holds, sc->sc_awdl_gate_away, sc->sc_awdl_gate_doze, sc->sc_awdl_gate_forced);
+    root->setProperty("ITLIwmAwdlGateHold", buf);
     snprintf(buf, sizeof(buf), "notawdl %u unsupported %u malformed %u | last v 0x%02x sub %u fc1 0x%02x",
              sc->sc_awdl_rej_notawdl, sc->sc_awdl_rej_unsupported, sc->sc_awdl_rej_malformed,
              sc->sc_awdl_rej_version, sc->sc_awdl_rej_subtype, sc->sc_awdl_rej_flags);

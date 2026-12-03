@@ -248,16 +248,28 @@ struct PeerCaches {
 };
 
 /*
- * Per-peer AWDL schedule table (up to N nearby Apple devices) for -itlawdlawsync.
+ * Per-peer AWDL schedule table (up to N nearby Apple devices) for -itlawdlawsync
+ * and the iface161 send gate (holding data TX while a peer is away/dozing).
  * Unlike a single slot, an idle nearby device cannot starve another peer that just
  * opened AirDrop. All accesses happen under the workloop command gate.
  */
+constexpr uint64_t kGateAwWindowUS = 4000;
+constexpr uint64_t kGateAwakeUS = 100000;
+
+struct GateCounters {
+    uint32_t holds, awayTicks, dozeTicks, forced;
+};
+
 template <unsigned N>
 struct PeerSchedules {
     struct Entry {
         bool used;
         uint8_t peer[6];
         uint32_t lastUse;
+        uint64_t lastRxUS;
+        uint64_t gateSinceUS;
+        uint64_t gateLimitUS;
+        uint8_t gateKind;
         ItlAWDL::PeerSchedule sched;
     };
     Entry entries[N];
@@ -268,6 +280,10 @@ struct PeerSchedules {
         for (unsigned i = 0; i < N; i++) {
             entries[i].used = false;
             entries[i].lastUse = 0;
+            entries[i].lastRxUS = 0;
+            entries[i].gateSinceUS = 0;
+            entries[i].gateLimitUS = 0;
+            entries[i].gateKind = 0;
             entries[i].sched.assumeZero = true;
             entries[i].sched.reset();
         }
@@ -303,6 +319,10 @@ struct PeerSchedules {
         entries[victim].used = true;
         memcpy(entries[victim].peer, peer, 6);
         entries[victim].lastUse = clock;
+        entries[victim].lastRxUS = 0;
+        entries[victim].gateSinceUS = 0;
+        entries[victim].gateLimitUS = 0;
+        entries[victim].gateKind = 0;
         entries[victim].sched.assumeZero = true;
         entries[victim].sched.reset();
         return entries[victim];
@@ -314,12 +334,14 @@ struct PeerSchedules {
         bool badSeq = false;
         if (ItlAWDL::peerSyncFromAction(frame, len, &sync, &badSeq)) {
             Entry &e = forPeer(peer, nowUS);
+            e.lastRxUS = nowUS;
             e.sched.notePeerFrame(nowUS);
             e.sched.note(sync, nowUS, channel);
             return true;
         }
         const int idx = find(peer);
         if (idx >= 0) {
+            entries[idx].lastRxUS = nowUS;
             if (badSeq)
                 entries[idx].sched.invalidate();
             else
@@ -331,8 +353,66 @@ struct PeerSchedules {
     void noteDataFrame(const uint8_t peer[6], uint64_t nowUS)
     {
         const int idx = find(peer);
-        if (idx >= 0)
+        if (idx >= 0) {
+            entries[idx].lastRxUS = nowUS;
             entries[idx].sched.notePeerFrame(nowUS);
+        }
+    }
+
+    const uint8_t *mostRecentPeer(uint64_t nowUS) const
+    {
+        const Entry *best = nullptr;
+        for (unsigned i = 0; i < N; i++) {
+            const Entry &e = entries[i];
+            if (!e.used || !e.sched.known() || !e.sched.fresh(nowUS))
+                continue;
+            if (!best || e.lastRxUS > best->lastRxUS)
+                best = &e;
+        }
+        return best ? best->peer : nullptr;
+    }
+
+    bool gateClosedFor(const uint8_t peer[6], uint64_t nowUS, GateCounters *c = nullptr)
+    {
+        if (!peer)
+            return false;
+        const int idx = find(peer);
+        if (idx < 0)
+            return false;
+        Entry &e = entries[idx];
+        if (!e.sched.known() || !e.sched.fresh(nowUS)) {
+            e.gateSinceUS = 0;
+            e.gateKind = 0;
+            return false;
+        }
+        const bool dozing = e.sched.presentEntries() <= ItlAWDL::kPeerDozeMaxEntries &&
+            (!e.lastRxUS || nowUS - e.lastRxUS > kGateAwakeUS);
+        const auto gate = e.sched.sendGate(nowUS, dozing, kGateAwWindowUS);
+        if (gate == ItlAWDL::PeerSchedule::SendGate::Open) {
+            e.gateSinceUS = 0;
+            e.gateKind = 0;
+            return false;
+        }
+        const uint8_t kind = uint8_t(gate);
+        if (!e.gateSinceUS || kind != e.gateKind) {
+            if (!e.gateSinceUS && c)
+                c->holds++;
+            e.gateSinceUS = nowUS;
+            e.gateKind = kind;
+            e.gateLimitUS = gate == ItlAWDL::PeerSchedule::SendGate::Away ?
+                e.sched.pauseLimitUS(nowUS) : e.sched.awUS() + 2000;
+        }
+        if (nowUS - e.gateSinceUS < e.gateLimitUS) {
+            if (c)
+                (gate == ItlAWDL::PeerSchedule::SendGate::Away ? c->awayTicks : c->dozeTicks)++;
+            return true;
+        }
+        if (e.gateLimitUS) {
+            if (c)
+                c->forced++;
+            e.gateLimitUS = 0;
+        }
+        return false;
     }
 
     bool anyInPresentAwStart(uint64_t nowUS, uint64_t windowUS) const

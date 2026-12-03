@@ -696,6 +696,11 @@ struct iwm_softc {
     /* -itlawdlawsync: wake for peers' Availability Windows on our channel, as iwx. */
     int sc_awdl_awsync;
     uint32_t sc_awdl_awsync_heard, sc_awdl_awsync_sent;
+    /* iface161 send gate: hold data TX while the active peer is off-channel or dozing. */
+    int sc_awdl_gate_enabled;
+    uint8_t sc_awdl_tx_peer[IEEE80211_ADDR_LEN];
+    int sc_awdl_tx_peer_valid;
+    uint32_t sc_awdl_gate_holds, sc_awdl_gate_away, sc_awdl_gate_doze, sc_awdl_gate_forced;
 
 	int sc_intmask;
 	int sc_flags;
