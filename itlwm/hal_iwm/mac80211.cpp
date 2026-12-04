@@ -5203,11 +5203,16 @@ iwm_init_task(void *arg1)
     if (!fatal && (ifp->if_flags & (IFF_UP | IFF_RUNNING)) == IFF_UP) {
 #ifdef AIRPORT_WCL
         int error = that->iwm_init(ifp);
-        // One bounded retry for the observed cold-boot firmware DMA timeout.
+        // Bounded retries for the observed cold-boot firmware DMA timeout.
         // Respect a concurrent power-off/RF kill instead of bringing it back up.
-        if ((error == ETIMEDOUT || error == EWOULDBLOCK) && (ifp->if_flags & IFF_UP) &&
-            !(sc->sc_flags & (IWM_FLAG_SHUTDOWN | IWM_FLAG_RFKILL | IWM_FLAG_HW_ERR))) {
-            XYLog("WCL: retrying firmware initialization after timeout\n");
+        for (int attempt = 0; attempt < 3 && (error == ETIMEDOUT || error == EWOULDBLOCK) &&
+             (ifp->if_flags & IFF_UP) &&
+             !(sc->sc_flags & (IWM_FLAG_SHUTDOWN | IWM_FLAG_RFKILL | IWM_FLAG_HW_ERR)); attempt++) {
+            XYLog("WCL: retrying firmware initialization after timeout (%d/3)\n", attempt + 1);
+            IOSleep(100);
+            if (!(ifp->if_flags & IFF_UP) ||
+                (sc->sc_flags & (IWM_FLAG_SHUTDOWN | IWM_FLAG_RFKILL | IWM_FLAG_HW_ERR)))
+                break;
             error = that->iwm_init(ifp);
         }
         if (error && !(ifp->if_flags & IFF_RUNNING)) {

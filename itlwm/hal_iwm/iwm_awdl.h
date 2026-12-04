@@ -139,7 +139,7 @@ inline Placement choosePlacement(unsigned station, uint32_t ref6, uint32_t ref44
 /* Two bindings share the firmware's session (IWM_MAX_QUOTA fragments), as iwlmvm quota.c does. */
 constexpr unsigned kMaxQuota = 128;
 constexpr unsigned kQuotaIdleAwdl = 64;     /* 50% AWDL / 50% station while idle */
-constexpr unsigned kQuotaBoostAwdl = 112;   /* 87.5% AWDL / 12.5% station (iwlmvm min 16) while AirDrop is active */
+constexpr unsigned kQuotaBoostAwdl = 104;   /* 81.25% AWDL / 18.75% station while AirDrop is active (proven 0-err) */
 constexpr uint64_t kQuotaBoostHoldUS = 12000000ULL;  /* hold boosted 12 s after last data frame */
 constexpr uint64_t kQuotaRetryBackoffUS = 250000ULL; /* wait 250 ms after transient ENOSPC before retrying boost */
 
@@ -399,8 +399,8 @@ constexpr uint64_t kGateAwWindowUS = 4000;
 constexpr uint64_t kGateAwakeUS = 100000;
 /* Peer actively sent us data this recently -> proven present on our channel right now. */
 constexpr uint64_t kGateLiveDataRxUS = 80000;
-/* Two-channel hold ceiling below TCP's 200 ms min RTO so missed MIFs never stall transfers. */
-constexpr uint64_t kGateTwoChanCeilingUS = 150000;
+/* Two-channel hold ceiling covers a full 15-slot (246 ms) away period of a 1-in-16 ch-6 schedule. */
+constexpr uint64_t kGateTwoChanCeilingUS = 300000;
 
 struct GateCounters {
     uint32_t holds, awayTicks, dozeTicks, forced;

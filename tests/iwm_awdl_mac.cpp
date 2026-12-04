@@ -285,7 +285,8 @@ int main()
             // At t0 + 70000 us (entry 1, peer is on ch 161 -> Away): BOTH modes close the gate!
             assert(ps.gateClosedFor(p4, t0 + 70000ULL, &gcMulti, false));
             assert(gcMulti.awayTicks == 1);
-            // Two-channel hold ceiling is capped at 150 ms (below TCP 200 ms min RTO).
+            // Two-channel hold ceiling is 300 ms (covers a 1-in-16 ch-6 peer's 246 ms away gap).
+            assert(ps.gateClosedFor(p4, t0 + 70000ULL + 150000ULL, &gcMulti, false));
             assert(!ps.gateClosedFor(p4, t0 + 70000ULL + kGateTwoChanCeilingUS, &gcMulti, false));
             assert(gcMulti.forced == 1);
             // Live data RX from peer overrides a stale Away entry so TCP ACKs never stall.
@@ -296,12 +297,12 @@ int main()
         assert(ps.freshCount(t0) == 0 && ps.minUsUntilPresentAw(t0) == 0);
     }
 
-    // Two-channel demand-driven quota split (idle 64/64, active AirDrop boost 16/112, 12 s hold).
+    // Two-channel demand-driven quota split (idle 64/64, active AirDrop boost 24/104, 12 s hold).
     {
         const QuotaSplit idle = twoChannelQuota(false);
         const QuotaSplit active = twoChannelQuota(true);
         assert(idle.station == 64 && idle.listener == 64 && idle.station + idle.listener == kMaxQuota);
-        assert(active.station == 16 && active.listener == 112 && active.station + active.listener == kMaxQuota);
+        assert(active.station == 24 && active.listener == 104 && active.station + active.listener == kMaxQuota);
         assert(active.station > 0 && active.listener > idle.listener);
         assert(!quotaBoostWanted(1000000ULL, 0, false));
         assert(quotaBoostWanted(1000000ULL, 0, true));

@@ -369,7 +369,10 @@ iwm_awdl_sta_add(struct iwm_softc *sc)
     IEEE80211_ADDR_COPY(&cmd.addr, etheranyaddr);
     cmd.tfd_queue_msk = htole32(1 << IwmAwdl::kQueue);
     cmd.tid_disable_tx = htole16(0xffff);
-    /* Match Linux iwl_mvm_add_snif_sta (station_flags=0); AWDL TX sets explicit rate_n_flags directly. */
+    uint32_t sta_flags = sc->sc_awdl_width == 80 ? IWM_STA_FLG_FAT_EN_80MHZ :
+        sc->sc_awdl_width == 40 ? IWM_STA_FLG_FAT_EN_40MHZ : IWM_STA_FLG_FAT_EN_20MHZ;
+    sta_flags |= iwm_mimo_enabled(sc) ? IWM_STA_FLG_MIMO_EN_MIMO2 : IWM_STA_FLG_MIMO_EN_SISO;
+    cmd.station_flags = htole32(sta_flags);
     cmd.station_flags_msk = htole32(IWM_STA_FLG_FAT_EN_MSK | IWM_STA_FLG_MIMO_EN_MSK);
     cmdsize = isset(sc->sc_ucode_api, IWM_UCODE_TLV_API_STA_TYPE) ? sizeof(cmd) :
         sizeof(struct iwm_add_sta_cmd_v7);
@@ -1002,7 +1005,7 @@ iwm_awdl_tx_one(struct iwm_softc *sc)
     moved = iwm_awdl_data_pump(sc);
     if (moved == 2)
         sc->sc_awdl_last_data_us = now;
-    if (sc->sc_awdl_multi) {
+    if (sc->sc_awdl_multi && !(sc->sc_flags & (IWM_FLAG_SCANNING | IWM_FLAG_BGSCAN))) {
         const bool wantBoost = IwmAwdl::quotaBoostWanted(now, sc->sc_awdl_last_data_us, moved != 0,
                                                          sc->sc_awdl_last_peer_svc_us);
         if (wantBoost != (sc->sc_awdl_quota_boost != 0) && now >= sc->sc_awdl_quota_retry_us)
@@ -1215,8 +1218,9 @@ iwm_awdl_data_pump(struct iwm_softc *sc)
             /*
              * Gate queued unicast data TX against the peer's channel schedule:
              * same-channel keeps Away+Doze gating; two-channel gates only on Away
-             * (capped at 150 ms) and bypasses immediately while live data RX arrived
-             * within 80 ms so mid-transfer TCP ACKs never stall. Passing holdEverySize
+             * (capped at 300 ms so a 1-in-16 ch-6 schedule's 246 ms away gap is
+             * covered) and bypasses immediately while live data RX arrived within
+             * 80 ms so mid-transfer TCP ACKs never stall. Passing holdEverySize
              * = gateClosed ensures cold-start TCP SYNs wait for the peer's channel-6
              * window instead of spraying retries while the peer is off-channel.
              */
@@ -1406,8 +1410,8 @@ iwm_awdl_publish(struct iwm_softc *sc)
             if (cring->data[ci].commandPending)
                 pending++;
 #endif
-        snprintf(buf, sizeof(buf), "queued %d cur %d pending %u unhandled-done %u",
-                 cring->queued, cring->cur, pending, sc->sc_cmd_unhandled_done);
+        snprintf(buf, sizeof(buf), "queued %d cur %d pending %u",
+                 cring->queued, cring->cur, pending);
         root->setProperty("ITLIwmCmdRing", buf);
     }
     snprintf(buf, sizeof(buf), "%s merged %u records %u refused %u last-err 0x%x cache %u resets %u",

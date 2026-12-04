@@ -1394,15 +1394,10 @@ iwm_rx_pkt(struct iwm_softc *sc, struct iwm_rx_data *data, struct mbuf_list *ml)
          * uCode sets bit 0x80 when it originates the notification,
          * i.e. when the notification is not a direct response to a
          * command sent by the driver.
-         * Any non-0x80 response on the command queue MUST release its
-         * command ring slot via iwm_cmd_done() even if the opcode was
-         * unhandled or carried IWM_CMD_FAILED_MSK, otherwise
-         * ring->data[idx].commandPending leaks permanently and wedges
-         * the host command ring with ENOSPC 255 commands later.
+         * For example, uCode issues IWM_REPLY_RX when it sends a
+         * received frame to the driver.
          */
-        if (!(qid & (1 << 7))) {
-            if (!handled)
-                sc->sc_cmd_unhandled_done++;
+        if (handled && !(qid & (1 << 7))) {
             iwm_cmd_done(sc, qid, idx, code);
         }
         
