@@ -1025,7 +1025,7 @@ iwm_rx_pkt(struct iwm_softc *sc, struct iwm_rx_data *data, struct mbuf_list *ml)
     uint32_t offset = 0, nextoff = 0, nmpdu = 0, len;
     mbuf_t m0, m = NULL;
     const size_t minsz = sizeof(pkt->len_n_flags) + sizeof(pkt->hdr);
-    int qid, idx, code, handled = 1;
+    int qid, idx, code;
     
     //    bus_dmamap_sync(sc->sc_dmat, data->map, 0, IWM_RBUF_SIZE,
     //        BUS_DMASYNC_POSTREAD);
@@ -1035,11 +1035,16 @@ iwm_rx_pkt(struct iwm_softc *sc, struct iwm_rx_data *data, struct mbuf_list *ml)
     }
     m0 = data->m;
     while (m0 && offset + minsz < IWM_RBUF_SIZE) {
+        int handled = 1;
         pkt = (struct iwm_rx_packet *)((uint8_t*)mbuf_data(m0) + offset);
         qid = pkt->hdr.qid;
         idx = pkt->hdr.idx;
         
-        code = IWM_WIDE_ID(pkt->hdr.flags, pkt->hdr.code);
+        /* Mask off IWM_CMD_FAILED_MSK (bit 6; group IDs are 0x0..0x0b) so failed
+         * host-command responses still match their handler and release their slot.
+         * Use a local uint8_t because IWM_WIDE_ID does not parenthesize grp. */
+        uint8_t grp = pkt->hdr.flags & ~IWM_CMD_FAILED_MSK;
+        code = IWM_WIDE_ID(grp, pkt->hdr.code);
         
         if (!iwm_rx_pkt_valid(pkt))
             break;
@@ -1389,10 +1394,15 @@ iwm_rx_pkt(struct iwm_softc *sc, struct iwm_rx_data *data, struct mbuf_list *ml)
          * uCode sets bit 0x80 when it originates the notification,
          * i.e. when the notification is not a direct response to a
          * command sent by the driver.
-         * For example, uCode issues IWM_REPLY_RX when it sends a
-         * received frame to the driver.
+         * Any non-0x80 response on the command queue MUST release its
+         * command ring slot via iwm_cmd_done() even if the opcode was
+         * unhandled or carried IWM_CMD_FAILED_MSK, otherwise
+         * ring->data[idx].commandPending leaks permanently and wedges
+         * the host command ring with ENOSPC 255 commands later.
          */
-        if (handled && !(qid & (1 << 7))) {
+        if (!(qid & (1 << 7))) {
+            if (!handled)
+                sc->sc_cmd_unhandled_done++;
             iwm_cmd_done(sc, qid, idx, code);
         }
         

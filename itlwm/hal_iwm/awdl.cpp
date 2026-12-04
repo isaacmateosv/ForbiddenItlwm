@@ -73,20 +73,20 @@ extern unsigned itlAWDLTransmitQueued(IOEthernetController *);
 
 /*
  * iwm_send_cmd() returns ENOSPC when the command ring's current slot is still
- * busy with an earlier command: nothing was sent. That happens during a scan,
- * sleep/wake, or reassociation storm and is transient, so every listener
- * command retries it (up to 25 tries, 4 ms apart = 100 ms) before returning.
- * Task context only, never inside the gate (the gate's lambdas send no cmds).
+ * busy with an earlier command: nothing was sent. That happens during a scan
+ * or reassociation burst and is transient, so every listener command retries
+ * it briefly (10 tries, 2 ms apart = 20 ms) before returning. Task context
+ * only, never inside the gate (the gate's lambdas below send no commands).
  */
 #define IWM_AWDL_RETRY(expr) ({                                         \
         int _awdl_err;                                                  \
         for (int _awdl_try = 0;; _awdl_try++) {                         \
             _awdl_err = (expr);                                         \
-            if (_awdl_err != ENOSPC || _awdl_try >= 24 ||               \
+            if (_awdl_err != ENOSPC || _awdl_try >= 9 ||                \
                 (sc->sc_flags & IWM_FLAG_SHUTDOWN))                     \
                 break;                                                  \
             sc->sc_awdl_cmd_retries++;                                  \
-            IOSleep(4);                                                 \
+            IOSleep(2);                                                 \
         }                                                               \
         _awdl_err; })
 #define iwm_send_cmd_pdu(...)           IWM_AWDL_RETRY(this->iwm_send_cmd_pdu(__VA_ARGS__))
@@ -369,10 +369,7 @@ iwm_awdl_sta_add(struct iwm_softc *sc)
     IEEE80211_ADDR_COPY(&cmd.addr, etheranyaddr);
     cmd.tfd_queue_msk = htole32(1 << IwmAwdl::kQueue);
     cmd.tid_disable_tx = htole16(0xffff);
-    uint32_t sta_flags = sc->sc_awdl_width == 80 ? IWM_STA_FLG_FAT_EN_80MHZ :
-        sc->sc_awdl_width == 40 ? IWM_STA_FLG_FAT_EN_40MHZ : IWM_STA_FLG_FAT_EN_20MHZ;
-    sta_flags |= iwm_mimo_enabled(sc) ? IWM_STA_FLG_MIMO_EN_MIMO2 : IWM_STA_FLG_MIMO_EN_SISO;
-    cmd.station_flags = htole32(sta_flags);
+    /* Match Linux iwl_mvm_add_snif_sta (station_flags=0); AWDL TX sets explicit rate_n_flags directly. */
     cmd.station_flags_msk = htole32(IWM_STA_FLG_FAT_EN_MSK | IWM_STA_FLG_MIMO_EN_MSK);
     cmdsize = isset(sc->sc_ucode_api, IWM_UCODE_TLV_API_STA_TYPE) ? sizeof(cmd) :
         sizeof(struct iwm_add_sta_cmd_v7);
@@ -1216,11 +1213,12 @@ iwm_awdl_data_pump(struct iwm_softc *sc)
             const uint8_t *holdPeer = NULL;
             bool gateClosed = false;
             /*
-             * Gate queued bulk unicast data TX against the peer's channel schedule:
+             * Gate queued unicast data TX against the peer's channel schedule:
              * same-channel keeps Away+Doze gating; two-channel gates only on Away
-             * (and never while live data is arriving from the peer). Because hal_iwm
-             * uses a single FIFO queue, holdEverySize is false so short frames (TCP
-             * ACKs, TLS/HTTP/QUIC control) are never stalled behind a schedule hold.
+             * (capped at 150 ms) and bypasses immediately while live data RX arrived
+             * within 80 ms so mid-transfer TCP ACKs never stall. Passing holdEverySize
+             * = gateClosed ensures cold-start TCP SYNs wait for the peer's channel-6
+             * window instead of spraying retries while the peer is off-channel.
              */
             if (sc->sc_awdl_gate_enabled &&
                 itlAWDLTransmitQueued(that->getController()) != 0) {
@@ -1241,7 +1239,7 @@ iwm_awdl_data_pump(struct iwm_softc *sc)
             while (sc->sc_awdl_active && sc->sc_awdl_sta_active && !sc->sc_awdl_held && ic->ic_bss &&
                    sc->txq[IwmAwdl::kQueue].queued < IwmAwdl::kDataTxQueued) {
                 mbuf_t m = NULL;
-                if (itlAWDLBuildTransmit(that->getController(), &m, holdPeer, false) != kIOReturnSuccess || !m)
+                if (itlAWDLBuildTransmit(that->getController(), &m, holdPeer, gateClosed) != kIOReturnSuccess || !m)
                     break;
                 if (mbuf_len(m) < 24 || mbuf_next(m)) {
                     mbuf_freem(m);
@@ -1400,6 +1398,18 @@ iwm_awdl_publish(struct iwm_softc *sc)
              sc->sc_awdl_quota_boost ? "on" : "off", sc->sc_awdl_quota_boosts);
     root->setProperty("ITLIwmAwdlQuota", buf);
     root->setProperty("ITLIwmAwdlCmdRetries", (unsigned long long)sc->sc_awdl_cmd_retries, 32);
+    {
+        const struct iwm_tx_ring *cring = &sc->txq[sc->cmdqid];
+        unsigned pending = 0;
+#ifdef AIRPORT_VTD
+        for (int ci = 0; ci < IWM_TX_RING_COUNT; ci++)
+            if (cring->data[ci].commandPending)
+                pending++;
+#endif
+        snprintf(buf, sizeof(buf), "queued %d cur %d pending %u unhandled-done %u",
+                 cring->queued, cring->cur, pending, sc->sc_cmd_unhandled_done);
+        root->setProperty("ITLIwmCmdRing", buf);
+    }
     snprintf(buf, sizeof(buf), "%s merged %u records %u refused %u last-err 0x%x cache %u resets %u",
              sc->sc_awdl_svcmerge ? "on" : "off", sc->sc_awdl_svc_merged, sc->sc_awdl_svc_records,
              sc->sc_awdl_svc_refused, sc->sc_awdl_svc_last_err, iwm_awdl_service_caches.records(),

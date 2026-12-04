@@ -689,6 +689,7 @@ struct iwm_softc {
     uint32_t sc_awdl_d_rx_retry, sc_awdl_d_rx_addba;
     uint64_t sc_awdl_d_last_rx_us;
     uint32_t sc_awdl_cmd_retries;
+    uint32_t sc_cmd_unhandled_done;     /* host cmd completions whose opcode hit default: in iwm_rx_pkt */
     /* -itlawdlsvcmerge on iwm: the peer's service records merged into frames for awdl0, as iwx. */
     int sc_awdl_svcmerge;
     uint32_t sc_awdl_svc_merged, sc_awdl_svc_records, sc_awdl_svc_refused, sc_awdl_svc_last_err;
