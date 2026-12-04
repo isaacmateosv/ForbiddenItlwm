@@ -141,6 +141,13 @@ constexpr unsigned kMaxQuota = 128;
 constexpr unsigned kQuotaIdleAwdl = 64;     /* 50% AWDL / 50% station while idle */
 constexpr unsigned kQuotaBoostAwdl = 112;   /* 87.5% AWDL / 12.5% station (iwlmvm min 16) while AirDrop is active */
 constexpr uint64_t kQuotaBoostHoldUS = 12000000ULL;  /* hold boosted 12 s after last data frame */
+constexpr uint64_t kQuotaRetryBackoffUS = 250000ULL; /* wait 250 ms after transient ENOSPC before retrying boost */
+
+/* Transient host-side command errors where nothing was sent to firmware: never permanently latch AWDL off. */
+constexpr bool isTransientCmdErr(int err, int enospc, int ebusy, int ecanceled, int enxio)
+{
+    return err == enospc || err == ebusy || err == ecanceled || err == enxio;
+}
 constexpr unsigned quotaFor(unsigned bindingsActive) { return bindingsActive ? kMaxQuota / bindingsActive : 0; }
 
 struct QuotaSplit { unsigned station, listener; };

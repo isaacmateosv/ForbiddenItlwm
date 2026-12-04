@@ -73,19 +73,20 @@ extern unsigned itlAWDLTransmitQueued(IOEthernetController *);
 
 /*
  * iwm_send_cmd() returns ENOSPC when the command ring's current slot is still
- * busy with an earlier command: nothing was sent. That happens during a
- * reassociation storm and is transient, so every listener command retries it
- * (10 tries, 2 ms apart) before it counts as a failure. Task context only,
- * never inside the gate (the gate's lambdas below send no commands).
+ * busy with an earlier command: nothing was sent. That happens during a scan,
+ * sleep/wake, or reassociation storm and is transient, so every listener
+ * command retries it (up to 25 tries, 4 ms apart = 100 ms) before returning.
+ * Task context only, never inside the gate (the gate's lambdas send no cmds).
  */
 #define IWM_AWDL_RETRY(expr) ({                                         \
         int _awdl_err;                                                  \
         for (int _awdl_try = 0;; _awdl_try++) {                         \
             _awdl_err = (expr);                                         \
-            if (_awdl_err != ENOSPC || _awdl_try >= 9)                  \
+            if (_awdl_err != ENOSPC || _awdl_try >= 24 ||               \
+                (sc->sc_flags & IWM_FLAG_SHUTDOWN))                     \
                 break;                                                  \
             sc->sc_awdl_cmd_retries++;                                  \
-            IOSleep(2);                                                 \
+            IOSleep(4);                                                 \
         }                                                               \
         _awdl_err; })
 #define iwm_send_cmd_pdu(...)           IWM_AWDL_RETRY(this->iwm_send_cmd_pdu(__VA_ARGS__))
@@ -591,6 +592,9 @@ fail:
     sc->sc_awdl_quota_boost = 0;
     sc->sc_awdl_width = 0;
     sc->sc_awdl_last_op = NULL;
+    /* If nothing was committed to firmware yet and the host ring was merely busy, retry instead of latching off. */
+    if (stage == 0 && IwmAwdl::isTransientCmdErr(err, ENOSPC, EBUSY, ECANCELED, ENXIO))
+        return err;
     iwm_awdl_latch(sc, what);
     return err;
 cancelled:
@@ -1004,7 +1008,7 @@ iwm_awdl_tx_one(struct iwm_softc *sc)
     if (sc->sc_awdl_multi) {
         const bool wantBoost = IwmAwdl::quotaBoostWanted(now, sc->sc_awdl_last_data_us, moved != 0,
                                                          sc->sc_awdl_last_peer_svc_us);
-        if (wantBoost != (sc->sc_awdl_quota_boost != 0))
+        if (wantBoost != (sc->sc_awdl_quota_boost != 0) && now >= sc->sc_awdl_quota_retry_us)
             iwm_awdl_set_quota_boost(sc, wantBoost);
     }
     const bool dataActive = moved == 2 ||
@@ -1070,8 +1074,12 @@ iwm_awdl_tx_one(struct iwm_softc *sc)
             IOLockUnlock(sc->sc_awdl_lock);
             if (err || gen != sc->sc_generation) {
                 mbuf_freem(p);
-                if (err && err != ECANCELED && gen == sc->sc_generation) {
+                if (err && gen == sc->sc_generation) {
                     sc->sc_awdl_last_err = err;
+                    if (IwmAwdl::isTransientCmdErr(err, ENOSPC, EBUSY, ECANCELED, ENXIO)) {
+                        sc->sc_awdl_addr_known = 0;
+                        goto rearm;
+                    }
                     iwm_awdl_latch(sc, "MAC_CONTEXT MODIFY (address) failed");
                 }
                 return;
@@ -1167,11 +1175,17 @@ iwm_awdl_set_quota_boost(struct iwm_softc *sc, bool boost)
             sc->sc_awdl_quota_err++;
             sc->sc_awdl_last_err = err;
             IOLog("itlwm: AWDL: TIME_QUOTA boost=%d failed: %d\n", boost ? 1 : 0, err);
-            if (err != ECANCELED)
+            if (IwmAwdl::isTransientCmdErr(err, ENOSPC, EBUSY, ECANCELED, ENXIO)) {
+                /* Host command ring was temporarily busy (nothing sent to firmware): back off and retry later. */
+                sc->sc_awdl_quota_retry_us = iwm_awdl_uptime_us() + IwmAwdl::kQuotaRetryBackoffUS;
+            } else {
                 iwm_awdl_latch(sc, "TIME_QUOTA (boost) failed");
+            }
         }
-    } else if (boost) {
-        sc->sc_awdl_quota_boosts++;
+    } else {
+        sc->sc_awdl_quota_retry_us = 0;
+        if (boost)
+            sc->sc_awdl_quota_boosts++;
     }
     IOLockUnlock(sc->sc_awdl_lock);
     iwm_awdl_publish(sc);

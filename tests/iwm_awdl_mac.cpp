@@ -322,6 +322,12 @@ int main()
         assert(classifyRxRate(false, true, 0) == kRxRateVht20);
         assert(classifyRxRate(false, true, 1) == kRxRateVht40);
         assert(classifyRxRate(false, true, 2) == kRxRateVht80);
+        // Transient host command ring errors must not permanently latch AWDL off; EIO still does.
+        assert(isTransientCmdErr(28, 28, 16, 89, 6));
+        assert(isTransientCmdErr(16, 28, 16, 89, 6));
+        assert(isTransientCmdErr(89, 28, 16, 89, 6));
+        assert(isTransientCmdErr(6, 28, 16, 89, 6));
+        assert(!isTransientCmdErr(5, 28, 16, 89, 6));
     }
 
     // Per-peer service caches: two peers alternating keep their own records.

@@ -673,6 +673,7 @@ struct iwm_softc {
     uint32_t sc_awdl_quota_sends, sc_awdl_quota_err, sc_awdl_phy_err;
     int sc_awdl_quota_boost;            /* two-channel active AirDrop boost (112/128 vs 64/128) */
     uint32_t sc_awdl_quota_boosts;
+    uint64_t sc_awdl_quota_retry_us;    /* earliest uptime to retry TIME_QUOTA boost after ENOSPC */
     uint64_t sc_awdl_last_publish_us;
     unsigned sc_awdl_width;             /* active listener PHY width in MHz (20/40/80) */
     uint32_t sc_awdl_rx_rate[6];        /* IwmAwdl::RxRateBucket counts for AWDL data RX */
