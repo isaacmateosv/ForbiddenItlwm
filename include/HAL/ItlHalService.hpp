@@ -49,6 +49,7 @@ public:
 #ifdef AIRPORT_WCL
     virtual IOReturn setScanHomeAwayTime(uint32_t) { return kIOReturnUnsupported; }
 #endif
+    virtual void kickAWDLTransmit() {}
     
     virtual ItlDriverInfo *getDriverInfo() = 0;
     

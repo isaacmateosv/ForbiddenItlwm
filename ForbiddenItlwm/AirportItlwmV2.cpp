@@ -632,7 +632,7 @@ bool ItlAWDLInterface::popTransmit(uint8_t *output, size_t available, size_t *wr
 
 bool ItlAWDLInterface::serviceTransmit()
 {
-    if (transmitDoneCount) {
+    for (unsigned batch = 0; batch < 4 && transmitDoneCount; ++batch) {
         const unsigned count = min(transmitDoneCount, 32U);
         const IOReturn result = itlTxComplete(packetQueues[1], reinterpret_cast<void *const *>(transmitDone), count, 0);
         if (result == kIOReturnSuccess) {
@@ -641,6 +641,7 @@ bool ItlAWDLInterface::serviceTransmit()
             transmitCompleted += count;
         } else {
             setProperty("ItlwmAWDLTxCompleteLastError", result, 32);
+            break;
         }
     }
     if (transmitCompleted != transmitLastPublished) {
@@ -664,8 +665,16 @@ UInt32 ItlAWDLInterface::rejectTransmit(OSObject *owner, IOSkywalkTxSubmissionQu
     // transport is implemented; only record that macOS tried to send.
     if (auto *interface = OSDynamicCast(ItlAWDLInterface, owner)) {
         interface->noteTransmit(packets, count);
-        if (interface->dataTransmitEnabled)
-            return interface->acceptTransmit(packets, count);
+        if (interface->dataTransmitEnabled) {
+            const UInt32 accepted = interface->acceptTransmit(packets, count);
+            if (accepted) {
+                if (auto *controller = OSDynamicCast(AirportItlwm, interface->getProvider())) {
+                    if (controller->fHalService)
+                        controller->fHalService->kickAWDLTransmit();
+                }
+            }
+            return accepted;
+        }
     }
     return 0;
 }

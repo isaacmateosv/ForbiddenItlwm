@@ -329,6 +329,30 @@ int main()
         assert(isTransientCmdErr(89, 28, 16, 89, 6));
         assert(isTransientCmdErr(6, 28, 16, 89, 6));
         assert(!isTransientCmdErr(5, 28, 16, 89, 6));
+        // Command-ring unhandled-response fallback requires opcode match + pending host response.
+        assert(cmdUnhandledRespMatches(false, true, true, 0x0d, 0x10d));
+        assert(!cmdUnhandledRespMatches(true, true, true, 0x0d, 0x10d));
+        assert(!cmdUnhandledRespMatches(false, false, true, 0x0d, 0x10d));
+        assert(!cmdUnhandledRespMatches(false, true, false, 0x0d, 0x10d));
+        assert(!cmdUnhandledRespMatches(false, true, true, 0x0e, 0x10d));
+        // Command-ring orphaned slot reclamation requires abandoned non-waiting slot >= 5 s old on non-full ring.
+        assert(cmdSlotOrphaned(true, false, 1, 256, 10000000ULL, 1000000ULL));
+        assert(!cmdSlotOrphaned(true, true, 1, 256, 10000000ULL, 1000000ULL));
+        assert(!cmdSlotOrphaned(false, false, 1, 256, 10000000ULL, 1000000ULL));
+        assert(!cmdSlotOrphaned(true, false, 255, 256, 10000000ULL, 1000000ULL));
+        assert(!cmdSlotOrphaned(true, false, 1, 256, 5999999ULL, 1000000ULL));
+        assert(!cmdSlotOrphaned(true, false, 1, 256, 10000000ULL, 0));
+        // Retry-aware adaptive TX rate ladder: heavy retries (>= 3) step down even when finally ACKed.
+        static_assert(kDataTxRefillMark < kDataTxQueued && kDataTxQueued < kTxMaxQueued && kTxMaxQueued < 64,
+                      "queue 2 watermarks must stay strictly below IWM_FRAME_LIMIT");
+        uint8_t rStep = 6;
+        uint32_t rOk = 0, rFail = 0, rUps = 0, rDowns = 0;
+        for (unsigned i = 0; i < kTxRateWindow; ++i)
+            stepTxRate(rStep, rOk, rFail, rUps, rDowns, true, 6, i < 8 ? 3 : 0); // 25% heavy retries
+        assert(rStep == 5 && rDowns == 1);
+        for (unsigned i = 0; i < kTxRateWindow; ++i)
+            stepTxRate(rStep, rOk, rFail, rUps, rDowns, true, 6, 2); // <= 2 retries stays healthy & steps up
+        assert(rStep == 6 && rUps == 1);
     }
 
     // Per-peer service caches: two peers alternating keep their own records.

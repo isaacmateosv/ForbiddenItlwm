@@ -171,6 +171,8 @@ iwm_reset_tx_ring(struct iwm_softc *sc, struct iwm_tx_ring *ring)
 #ifdef AIRPORT_VTD
         data->commandPending = false;
         data->commandWaiting = false;
+        data->commandCode = 0;
+        data->commandSubmitUS = 0;
         if (ring->qid == sc->cmdqid) {
             ::free(sc->sc_cmd_resp_pkt[i]);
             sc->sc_cmd_resp_pkt[i] = nullptr;

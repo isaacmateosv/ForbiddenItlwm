@@ -285,6 +285,8 @@ struct iwm_tx_data {
 #ifdef AIRPORT_VTD
     bool commandPending;
     bool commandWaiting;
+    uint32_t commandCode;
+    uint64_t commandSubmitUS;
 #endif
     bus_dmamap_t    map;
     bus_addr_t    cmd_paddr;
@@ -679,8 +681,12 @@ struct iwm_softc {
     uint32_t sc_awdl_rx_rate[6];        /* IwmAwdl::RxRateBucket counts for AWDL data RX */
     /* Diagnostics: queue-2 frame kind per ring slot (IwmAwdl::FrameKind), completions per kind. */
     uint8_t sc_awdl_slot_kind[IWM_TX_RING_COUNT];
+    uint64_t sc_awdl_slot_tx_us[IWM_TX_RING_COUNT];
     uint32_t sc_awdl_d_sync_ok, sc_awdl_d_sync_fail;
     uint32_t sc_awdl_d_uc_ok, sc_awdl_d_uc_noack, sc_awdl_d_uc_otherfail;
+    uint32_t sc_awdl_d_uc_retried, sc_awdl_d_uc_retry_sum;
+    uint64_t sc_awdl_d_uc_air_us, sc_awdl_d_uc_flight_us;
+    uint32_t sc_awdl_d_uc_air_max_us, sc_awdl_d_uc_flight_max_us;
     uint32_t sc_awdl_d_gr_ok, sc_awdl_d_gr_fail, sc_awdl_d_other_ok, sc_awdl_d_other_fail;
     uint32_t sc_awdl_d_last_uc_fail_status;
     uint8_t sc_awdl_d_last_uc_dst[2];
@@ -689,6 +695,12 @@ struct iwm_softc {
     uint32_t sc_awdl_d_rx_retry, sc_awdl_d_rx_addba;
     uint64_t sc_awdl_d_last_rx_us;
     uint32_t sc_awdl_cmd_retries;
+    /* Command-ring leak/recovery telemetry (ITLIwmCmdRing). */
+    uint32_t sc_cmd_unhandled_resp, sc_cmd_unhandled_code;
+    uint8_t sc_cmd_unhandled_flags;
+    uint32_t sc_cmd_reclaimed, sc_cmd_reclaimed_code;
+    int sc_cmd_reclaimed_idx;
+    uint32_t sc_cmd_timeouts, sc_cmd_timeout_code;
     /* -itlawdlsvcmerge on iwm: the peer's service records merged into frames for awdl0, as iwx. */
     int sc_awdl_svcmerge;
     uint32_t sc_awdl_svc_merged, sc_awdl_svc_records, sc_awdl_svc_refused, sc_awdl_svc_last_err;

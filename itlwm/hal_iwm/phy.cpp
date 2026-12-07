@@ -120,6 +120,16 @@
  */
 
 #include "ItlIwm.hpp"
+#include "iwm_awdl.h"
+#include <kern/clock.h>
+
+static uint64_t
+iwm_cmd_uptime_us()
+{
+    uint64_t ns;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+    return ns / 1000;
+}
 
 struct iwm_phy_db_entry * ItlIwm::
 iwm_phy_db_get_section(struct iwm_softc *sc, uint16_t type, uint16_t chg_id)
@@ -515,9 +525,36 @@ iwm_send_cmd(struct iwm_softc *sc, struct iwm_host_cmd *hcmd)
     async = hcmd->flags & IWM_CMD_ASYNC;
     idx = ring->cur;
 #ifdef AIRPORT_VTD
+    const uint64_t nowUS = iwm_cmd_uptime_us();
     hcmd->resp_pkt = nullptr;
     if (dmaDetaching || !ring->desc || (sc->sc_flags & (IWM_FLAG_SHUTDOWN | IWM_FLAG_HW_ERR)))
         return ENXIO;
+    /*
+     * If ring->cur wrapped all the way around (255 later commands completed on this FIFO
+     * ring) onto an orphaned slot with no waiter and age >= 5 s, reclaim it cleanly and
+     * record its opcode in ITLIwmCmdRing so a single missed response can never wedge Wi-Fi.
+     */
+    if (IwmAwdl::cmdSlotOrphaned(ring->data[idx].commandPending, ring->data[idx].commandWaiting,
+                                 ring->queued, IWM_TX_RING_COUNT, nowUS, ring->data[idx].commandSubmitUS)) {
+        struct iwm_tx_data *orphan = &ring->data[idx];
+        sc->sc_cmd_reclaimed++;
+        sc->sc_cmd_reclaimed_code = orphan->commandCode;
+        sc->sc_cmd_reclaimed_idx = idx;
+        orphan->commandPending = false;
+        orphan->commandCode = 0;
+        orphan->commandSubmitUS = 0;
+        if (orphan->m != NULL) {
+            mbuf_t om = orphan->m;
+            orphan->m = NULL;
+            mbuf_freem(om);
+        }
+        ::free(sc->sc_cmd_resp_pkt[idx]);
+        sc->sc_cmd_resp_pkt[idx] = nullptr;
+        sc->sc_cmd_resp_len[idx] = 0;
+        if (ring->queued > 0 && --ring->queued == 0 &&
+            sc->sc_device_family == IWM_DEVICE_FAMILY_7000)
+            iwm_nic_unlock(sc);
+    }
     if (ring->queued >= IWM_TX_RING_COUNT - 1 || ring->data[idx].commandPending || ring->data[idx].commandWaiting)
         return ENOSPC;
     if (async && (hcmd->flags & IWM_CMD_WANT_RESP))
@@ -672,6 +709,8 @@ iwm_send_cmd(struct iwm_softc *sc, struct iwm_host_cmd *hcmd)
 #ifdef AIRPORT_VTD
     txdata->commandPending = true;
     txdata->commandWaiting = !async;
+    txdata->commandCode = code;
+    txdata->commandSubmitUS = nowUS;
     submitted = true;
 #endif
     ring->queued++;
@@ -685,8 +724,13 @@ iwm_send_cmd(struct iwm_softc *sc, struct iwm_host_cmd *hcmd)
         while (epoch == dmaEpoch && txdata->commandPending) {
             int result = getMainCommandGate()->commandSleep(desc, deadline, THREAD_UNINT);
             if (result != THREAD_AWAKENED) {
-                if (txdata->commandPending)
+                if (txdata->commandPending) {
                     err = result == THREAD_TIMED_OUT ? EWOULDBLOCK : EINTR;
+                    if (err == EWOULDBLOCK) {
+                        sc->sc_cmd_timeouts++;
+                        sc->sc_cmd_timeout_code = code;
+                    }
+                }
                 break;
             }
         }
@@ -816,6 +860,8 @@ iwm_cmd_done(struct iwm_softc *sc, int qid, int idx, int code)
     if (!data->commandPending)
         return;
     data->commandPending = false;
+    data->commandCode = 0;
+    data->commandSubmitUS = 0;
 #endif
 
     

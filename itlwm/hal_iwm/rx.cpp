@@ -120,6 +120,7 @@
  */
 
 #include "ItlIwm.hpp"
+#include "iwm_awdl.h"
 #include <net80211/ieee80211_priv.h>
 
 void ItlIwm::
@@ -1397,7 +1398,21 @@ iwm_rx_pkt(struct iwm_softc *sc, struct iwm_rx_data *data, struct mbuf_list *ml)
          * For example, uCode issues IWM_REPLY_RX when it sends a
          * received frame to the driver.
          */
-        if (handled && !(qid & (1 << 7))) {
+        bool completeCmd = handled && !(qid & (1 << 7));
+#ifdef AIRPORT_VTD
+        if (!handled && !(qid & (1 << 7)) && qid == sc->cmdqid &&
+            idx >= 0 && idx < IWM_TX_RING_COUNT) {
+            const struct iwm_tx_data *cd = &sc->txq[sc->cmdqid].data[idx];
+            if (IwmAwdl::cmdUnhandledRespMatches(false, true, cd->commandPending,
+                                                 pkt->hdr.code, cd->commandCode)) {
+                sc->sc_cmd_unhandled_resp++;
+                sc->sc_cmd_unhandled_code = (uint32_t)code;
+                sc->sc_cmd_unhandled_flags = pkt->hdr.flags;
+                completeCmd = true;
+            }
+        }
+#endif
+        if (completeCmd) {
             iwm_cmd_done(sc, qid, idx, code);
         }
         

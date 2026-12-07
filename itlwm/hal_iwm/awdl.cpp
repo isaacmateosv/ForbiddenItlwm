@@ -418,6 +418,7 @@ iwm_awdl_sta_remove(struct iwm_softc *sc)
         s->sc_awdl_tx_rate_win_ok = 0;
         s->sc_awdl_tx_rate_win_fail = 0;
         memset(s->sc_awdl_slot_kind, 0, sizeof(s->sc_awdl_slot_kind));
+        memset(s->sc_awdl_slot_tx_us, 0, sizeof(s->sc_awdl_slot_tx_us));
         iwm_awdl_peer_schedules.clear();
     };
     if (getMainWorkLoop() && getMainWorkLoop()->inGate()) {
@@ -433,6 +434,7 @@ iwm_awdl_sta_remove(struct iwm_softc *sc)
                 s->sc_awdl_tx_rate_win_ok = 0;
                 s->sc_awdl_tx_rate_win_fail = 0;
                 memset(s->sc_awdl_slot_kind, 0, sizeof(s->sc_awdl_slot_kind));
+                memset(s->sc_awdl_slot_tx_us, 0, sizeof(s->sc_awdl_slot_tx_us));
                 iwm_awdl_peer_schedules.clear();
                 return kIOReturnSuccess;
             }, sc);
@@ -1192,91 +1194,131 @@ iwm_awdl_set_quota_boost(struct iwm_softc *sc, bool boost)
 }
 
 /*
- * macOS's queued AWDL frames (data and the rest of awdl0's TX) out on queue 2,
- * all inside the gate as the Airport layer requires. At most until queue 2
- * holds kDataTxQueued. Returns 2 if frames were sent, 1 if frames remain queued, 0 otherwise.
+ * macOS's queued AWDL frames (data and the rest of awdl0's TX) out on queue 2.
+ * Must be called with the main command gate held. Never touches sc_awdl_lock or
+ * sends firmware host commands. Returns 2 if frames were sent, 1 if frames
+ * remain queued, 0 otherwise.
  */
 int ItlIwm::
-iwm_awdl_data_pump(struct iwm_softc *sc)
+iwm_awdl_data_pump_in_gate(struct iwm_softc *sc, bool serviceSkywalk)
 {
+    struct ieee80211com *ic = &sc->sc_ic;
+    if ((sc->sc_flags & IWM_FLAG_SHUTDOWN) || !sc->sc_awdl_active || !sc->sc_awdl_sta_active ||
+        sc->sc_awdl_held || sc->sc_awdl_latched || !sc->sc_awdl_tx_enabled || !sc->sc_awdl_addr_known ||
+        !ic->ic_bss)
+        return 0;
     const uint8_t validAnt = iwm_fw_valid_tx_ant(sc);
     const bool availA = iwm_coex_is_ant_avail(sc, 1);
     const bool availB = iwm_coex_is_ant_avail(sc, 2);
     sc->sc_awdl_tx_ant = IwmAwdl::pickTxAnt(validAnt, availA, availB);
     sc->sc_awdl_tx_two_ant = ((validAnt & 3) == 3 && availA && availB) ? 1 : 0;
-    if (!sc->sc_awdl_tx_ant || !sc->sc_awdl_addr_known)
+    if (!sc->sc_awdl_tx_ant)
+        return 0;
+    unsigned sent = 0;
+    if (serviceSkywalk)
+        (void)itlAWDLServiceTransmit(getController());
+    const uint8_t *holdPeer = NULL;
+    bool gateClosed = false;
+    /*
+     * Gate queued unicast data TX against the peer's channel schedule:
+     * same-channel keeps Away+Doze gating; two-channel gates only on Away
+     * (capped at 300 ms so a 1-in-16 ch-6 schedule's 246 ms away gap is
+     * covered) and bypasses immediately while live data RX arrived within
+     * 80 ms so mid-transfer TCP ACKs never stall. Passing holdEverySize
+     * = gateClosed ensures cold-start TCP SYNs wait for the peer's channel-6
+     * window instead of spraying retries while the peer is off-channel.
+     */
+    if (sc->sc_awdl_gate_enabled &&
+        itlAWDLTransmitQueued(getController()) != 0) {
+        const uint64_t gateNow = iwm_awdl_uptime_us();
+        const uint8_t *target = (sc->sc_awdl_tx_peer_valid &&
+            iwm_awdl_peer_schedules.find(sc->sc_awdl_tx_peer) >= 0) ?
+            sc->sc_awdl_tx_peer : iwm_awdl_peer_schedules.mostRecentPeer(gateNow);
+        IwmAwdl::GateCounters gc{};
+        if (target && iwm_awdl_peer_schedules.gateClosedFor(target, gateNow, &gc, !sc->sc_awdl_multi)) {
+            holdPeer = target;
+            gateClosed = true;
+        }
+        sc->sc_awdl_gate_holds += gc.holds;
+        sc->sc_awdl_gate_away += gc.awayTicks;
+        sc->sc_awdl_gate_doze += gc.dozeTicks;
+        sc->sc_awdl_gate_forced += gc.forced;
+    }
+    while (sc->sc_awdl_active && sc->sc_awdl_sta_active && !sc->sc_awdl_held && ic->ic_bss &&
+           sc->txq[IwmAwdl::kQueue].queued < (int)IwmAwdl::kDataTxQueued) {
+        mbuf_t m = NULL;
+        if (itlAWDLBuildTransmit(getController(), &m, holdPeer, gateClosed) != kIOReturnSuccess || !m)
+            break;
+        if (mbuf_len(m) < 24 || mbuf_next(m)) {
+            mbuf_freem(m);
+            sc->sc_awdl_data_tx_err++;
+            continue;
+        }
+        const uint8_t *hdr = static_cast<const uint8_t *>(mbuf_data(m));
+        const IwmAwdl::FrameKind kind = IwmAwdl::classify(hdr, mbuf_len(m), false);
+        const int slot = sc->txq[IwmAwdl::kQueue].cur;
+        const uint64_t txNow = iwm_awdl_uptime_us();
+        sc->sc_awdl_slot_kind[slot] = kind;
+        sc->sc_awdl_slot_tx_us[slot] = txNow;
+        if (kind == IwmAwdl::kKindDataUcast) {
+            memcpy(sc->sc_awdl_tx_peer, hdr + 4, IEEE80211_ADDR_LEN);
+            sc->sc_awdl_tx_peer_valid = 1;
+            sc->sc_awdl_d_last_uc_dst[0] = hdr[8];
+            sc->sc_awdl_d_last_uc_dst[1] = hdr[9];
+            sc->sc_awdl_d_last_uc_tx_us = txNow;
+        }
+        struct ieee80211_node *ni = ieee80211_ref_node(ic->ic_bss);
+        sc->sc_awdl_tx_override = 1;
+        int e = iwm_tx(sc, m, ni, EDCA_AC_BE);
+        sc->sc_awdl_tx_override = 0;
+        if (e) {
+            sc->sc_awdl_slot_kind[slot] = IwmAwdl::kKindNone;
+            sc->sc_awdl_slot_tx_us[slot] = 0;
+            ieee80211_release_node(ic, ni);
+            sc->sc_awdl_data_tx_err++;
+            break;
+        }
+        sc->sc_awdl_data_tx++;
+        sent++;
+    }
+    /* Hand finished Skywalk packets back to awdl0 immediately so its ring keeps moving. */
+    if (serviceSkywalk)
+        (void)itlAWDLServiceTransmit(getController());
+    if (sent)
+        sc->sc_awdl_last_data_us = iwm_awdl_uptime_us();
+    const bool more = itlAWDLTransmitQueued(getController()) != 0;
+    return sent ? 2 : more ? 1 : 0;
+}
+
+int ItlIwm::
+iwm_awdl_data_pump(struct iwm_softc *sc)
+{
+    if (!sc->sc_awdl_addr_known)
         return 0;
     return (int)getMainCommandGate()->runAction(
         [](OSObject *, void *a0, void *a1, void *, void *) -> IOReturn {
-            auto *that = static_cast<ItlIwm *>(a0);
-            auto *sc = static_cast<struct iwm_softc *>(a1);
-            struct ieee80211com *ic = &sc->sc_ic;
-            unsigned sent = 0;
-            (void)itlAWDLServiceTransmit(that->getController());
-            const uint8_t *holdPeer = NULL;
-            bool gateClosed = false;
-            /*
-             * Gate queued unicast data TX against the peer's channel schedule:
-             * same-channel keeps Away+Doze gating; two-channel gates only on Away
-             * (capped at 300 ms so a 1-in-16 ch-6 schedule's 246 ms away gap is
-             * covered) and bypasses immediately while live data RX arrived within
-             * 80 ms so mid-transfer TCP ACKs never stall. Passing holdEverySize
-             * = gateClosed ensures cold-start TCP SYNs wait for the peer's channel-6
-             * window instead of spraying retries while the peer is off-channel.
-             */
-            if (sc->sc_awdl_gate_enabled &&
-                itlAWDLTransmitQueued(that->getController()) != 0) {
-                const uint64_t gateNow = iwm_awdl_uptime_us();
-                const uint8_t *target = (sc->sc_awdl_tx_peer_valid &&
-                    iwm_awdl_peer_schedules.find(sc->sc_awdl_tx_peer) >= 0) ?
-                    sc->sc_awdl_tx_peer : iwm_awdl_peer_schedules.mostRecentPeer(gateNow);
-                IwmAwdl::GateCounters gc{};
-                if (target && iwm_awdl_peer_schedules.gateClosedFor(target, gateNow, &gc, !sc->sc_awdl_multi)) {
-                    holdPeer = target;
-                    gateClosed = true;
-                }
-                sc->sc_awdl_gate_holds += gc.holds;
-                sc->sc_awdl_gate_away += gc.awayTicks;
-                sc->sc_awdl_gate_doze += gc.dozeTicks;
-                sc->sc_awdl_gate_forced += gc.forced;
-            }
-            while (sc->sc_awdl_active && sc->sc_awdl_sta_active && !sc->sc_awdl_held && ic->ic_bss &&
-                   sc->txq[IwmAwdl::kQueue].queued < IwmAwdl::kDataTxQueued) {
-                mbuf_t m = NULL;
-                if (itlAWDLBuildTransmit(that->getController(), &m, holdPeer, gateClosed) != kIOReturnSuccess || !m)
-                    break;
-                if (mbuf_len(m) < 24 || mbuf_next(m)) {
-                    mbuf_freem(m);
-                    sc->sc_awdl_data_tx_err++;
-                    continue;
-                }
-                const uint8_t *hdr = static_cast<const uint8_t *>(mbuf_data(m));
-                const IwmAwdl::FrameKind kind = IwmAwdl::classify(hdr, mbuf_len(m), false);
-                sc->sc_awdl_slot_kind[sc->txq[IwmAwdl::kQueue].cur] = kind;
-                if (kind == IwmAwdl::kKindDataUcast) {
-                    memcpy(sc->sc_awdl_tx_peer, hdr + 4, IEEE80211_ADDR_LEN);
-                    sc->sc_awdl_tx_peer_valid = 1;
-                    sc->sc_awdl_d_last_uc_dst[0] = hdr[8];
-                    sc->sc_awdl_d_last_uc_dst[1] = hdr[9];
-                    sc->sc_awdl_d_last_uc_tx_us = iwm_awdl_uptime_us();
-                }
-                struct ieee80211_node *ni = ieee80211_ref_node(ic->ic_bss);
-                sc->sc_awdl_tx_override = 1;
-                int e = that->iwm_tx(sc, m, ni, EDCA_AC_BE);
-                sc->sc_awdl_tx_override = 0;
-                if (e) {
-                    ieee80211_release_node(ic, ni);
-                    sc->sc_awdl_data_tx_err++;
-                    break;
-                }
-                sc->sc_awdl_data_tx++;
-                sent++;
-            }
-            /* Hand finished Skywalk packets back to awdl0 immediately so its ring keeps moving. */
-            (void)itlAWDLServiceTransmit(that->getController());
-            const bool more = itlAWDLTransmitQueued(that->getController()) != 0;
-            return (IOReturn)(sent ? 2 : more ? 1 : 0);
+            return (IOReturn)static_cast<ItlIwm *>(a0)->iwm_awdl_data_pump_in_gate(
+                static_cast<struct iwm_softc *>(a1), true);
         }, this, sc);
+}
+
+/*
+ * Immediate TX kick from ItlAWDLInterface::rejectTransmit() (already inside the
+ * main workloop gate): submits newly accepted TCP SYNs / requests straight to
+ * queue 2 without waiting for the 20 ms idle timer, without touching Skywalk's
+ * completion queue while rejectTransmit() is still on the stack.
+ */
+void ItlIwm::
+kickAWDLTransmit()
+{
+    struct iwm_softc *sc = &com;
+    if ((sc->sc_flags & IWM_FLAG_SHUTDOWN) || !sc->sc_awdl_active || !sc->sc_awdl_sta_active ||
+        sc->sc_awdl_held || sc->sc_awdl_latched || !sc->sc_awdl_tx_enabled || !sc->sc_awdl_addr_known)
+        return;
+    if (getMainWorkLoop() && getMainWorkLoop()->inGate())
+        (void)iwm_awdl_data_pump_in_gate(sc, false);
+    /* Wake awdl_tx_task to drain Skywalk TX completions and boost two-channel quota. */
+    iwm_add_task(sc, sc->sc_nswq, &sc->awdl_tx_task);
 }
 
 /*
@@ -1303,12 +1345,15 @@ iwm_awdl_tx_fill(struct iwm_softc *sc, struct iwm_tx_cmd *tx, const struct ieee8
 
 /* TX completion on queue 2, counted per frame kind (the slot was tagged before iwm_tx()). */
 void ItlIwm::
-iwm_awdl_tx_done(struct iwm_softc *sc, uint32_t status, int slot)
+iwm_awdl_tx_done(struct iwm_softc *sc, uint32_t status, int slot, uint8_t retries, uint16_t media_time_us)
 {
     const bool ok = IwmAwdl::txAcked(status);
     const uint8_t kind = (slot >= 0 && slot < IWM_TX_RING_COUNT) ? sc->sc_awdl_slot_kind[slot] : 0;
-    if (slot >= 0 && slot < IWM_TX_RING_COUNT)
+    const uint64_t txUS = (slot >= 0 && slot < IWM_TX_RING_COUNT) ? sc->sc_awdl_slot_tx_us[slot] : 0;
+    if (slot >= 0 && slot < IWM_TX_RING_COUNT) {
         sc->sc_awdl_slot_kind[slot] = IwmAwdl::kKindNone;
+        sc->sc_awdl_slot_tx_us[slot] = 0;
+    }
     if (ok)
         sc->sc_awdl_tx_ok++;
     else
@@ -1317,18 +1362,34 @@ iwm_awdl_tx_done(struct iwm_softc *sc, uint32_t status, int slot)
         case IwmAwdl::kKindSync:
             ok ? sc->sc_awdl_d_sync_ok++ : sc->sc_awdl_d_sync_fail++;
             break;
-        case IwmAwdl::kKindDataUcast:
+        case IwmAwdl::kKindDataUcast: {
+            const uint64_t now = iwm_awdl_uptime_us();
             if (ok) {
                 sc->sc_awdl_d_uc_ok++;
-                sc->sc_awdl_d_last_uc_ack_us = iwm_awdl_uptime_us();
+                sc->sc_awdl_d_last_uc_ack_us = now;
             } else {
                 IwmAwdl::txNoAck(status) ? sc->sc_awdl_d_uc_noack++ : sc->sc_awdl_d_uc_otherfail++;
                 sc->sc_awdl_d_last_uc_fail_status = status & 0xff;
             }
+            if (retries) {
+                sc->sc_awdl_d_uc_retried++;
+                sc->sc_awdl_d_uc_retry_sum += retries;
+            }
+            sc->sc_awdl_d_uc_air_us += media_time_us;
+            if (media_time_us > sc->sc_awdl_d_uc_air_max_us)
+                sc->sc_awdl_d_uc_air_max_us = media_time_us;
+            if (txUS && now >= txUS) {
+                const uint64_t flight = now - txUS;
+                sc->sc_awdl_d_uc_flight_us += flight;
+                if (flight > sc->sc_awdl_d_uc_flight_max_us)
+                    sc->sc_awdl_d_uc_flight_max_us = flight > 0xffffffffULL ? 0xffffffffu : (uint32_t)flight;
+            }
             IwmAwdl::stepTxRate(sc->sc_awdl_tx_rate_step, sc->sc_awdl_tx_rate_win_ok, sc->sc_awdl_tx_rate_win_fail,
                                 sc->sc_awdl_tx_rate_ups, sc->sc_awdl_tx_rate_downs, ok,
-                                IwmAwdl::maxTxRateStep(sc->sc_awdl_width, sc->sc_awdl_tx_two_ant != 0));
+                                IwmAwdl::maxTxRateStep(sc->sc_awdl_width, sc->sc_awdl_tx_two_ant != 0),
+                                retries);
             break;
+        }
         case IwmAwdl::kKindDataGroup:
             ok ? sc->sc_awdl_d_gr_ok++ : sc->sc_awdl_d_gr_fail++;
             break;
@@ -1336,12 +1397,24 @@ iwm_awdl_tx_done(struct iwm_softc *sc, uint32_t status, int slot)
             ok ? sc->sc_awdl_d_other_ok++ : sc->sc_awdl_d_other_fail++;
             break;
     }
-    /* Refill queue 2 immediately once it drops to the refill mark instead of waiting on the tick timer. */
-    if (!(sc->sc_flags & IWM_FLAG_SHUTDOWN) && sc->sc_awdl_active && sc->sc_awdl_sta_active &&
-        !sc->sc_awdl_held && !sc->sc_awdl_latched && sc->sc_awdl_tx_enabled &&
-        sc->txq[IwmAwdl::kQueue].queued <= (int)(IwmAwdl::kDataTxRefillMark + 1) &&
+}
+
+/*
+ * Direct in-gate queue-2 refill called right after iwm_rx_tx_cmd_single()
+ * finishes decrementing ring->queued, avoiding a thread bounce to sc_nswq.
+ */
+void ItlIwm::
+iwm_awdl_tx_refill_in_gate(struct iwm_softc *sc)
+{
+    if ((sc->sc_flags & IWM_FLAG_SHUTDOWN) || !sc->sc_awdl_active || !sc->sc_awdl_sta_active ||
+        sc->sc_awdl_held || sc->sc_awdl_latched || !sc->sc_awdl_tx_enabled)
+        return;
+    if (sc->txq[IwmAwdl::kQueue].queued <= (int)IwmAwdl::kDataTxRefillMark &&
+        getMainWorkLoop() && getMainWorkLoop()->inGate() &&
         itlAWDLTransmitQueued(getController()) != 0) {
-        iwm_add_task(sc, sc->sc_nswq, &sc->awdl_tx_task);
+        const int moved = iwm_awdl_data_pump_in_gate(sc, true);
+        if (moved && sc->sc_awdl_multi && !sc->sc_awdl_quota_boost)
+            iwm_add_task(sc, sc->sc_nswq, &sc->awdl_tx_task);
     }
 }
 
@@ -1405,14 +1478,38 @@ iwm_awdl_publish(struct iwm_softc *sc)
     {
         const struct iwm_tx_ring *cring = &sc->txq[sc->cmdqid];
         unsigned pending = 0;
+        uint32_t firstCode = 0;
+        int firstIdx = -1;
 #ifdef AIRPORT_VTD
-        for (int ci = 0; ci < IWM_TX_RING_COUNT; ci++)
-            if (cring->data[ci].commandPending)
+        for (int ci = 0; ci < IWM_TX_RING_COUNT; ci++) {
+            if (cring->data[ci].commandPending) {
+                if (!pending) {
+                    firstCode = cring->data[ci].commandCode;
+                    firstIdx = ci;
+                }
                 pending++;
+            }
+        }
 #endif
-        snprintf(buf, sizeof(buf), "queued %d cur %d pending %u",
-                 cring->queued, cring->cur, pending);
-        root->setProperty("ITLIwmCmdRing", buf);
+        char cbuf[160];
+        snprintf(cbuf, sizeof(cbuf),
+                 "queued %d cur %d pending %u (p0=0x%x@%d) unhand %u(0x%x/0x%x) recl %u(0x%x@%d) tout %u(0x%x)",
+                 cring->queued, cring->cur, pending, firstCode, firstIdx,
+                 sc->sc_cmd_unhandled_resp, sc->sc_cmd_unhandled_code, sc->sc_cmd_unhandled_flags,
+                 sc->sc_cmd_reclaimed, sc->sc_cmd_reclaimed_code, sc->sc_cmd_reclaimed_idx,
+                 sc->sc_cmd_timeouts, sc->sc_cmd_timeout_code);
+        root->setProperty("ITLIwmCmdRing", cbuf);
+    }
+    {
+        const uint32_t ucTot = sc->sc_awdl_d_uc_ok + sc->sc_awdl_d_uc_noack + sc->sc_awdl_d_uc_otherfail;
+        const unsigned long long avgAir = ucTot ? (unsigned long long)(sc->sc_awdl_d_uc_air_us / ucTot) : 0ULL;
+        const unsigned long long avgFlight = ucTot ? (unsigned long long)(sc->sc_awdl_d_uc_flight_us / ucTot) : 0ULL;
+        char pbuf[160];
+        snprintf(pbuf, sizeof(pbuf),
+                 "ucast %u retried %u retries %u avg-air %lluus max-air %uus avg-flight %lluus max-flight %uus",
+                 ucTot, sc->sc_awdl_d_uc_retried, sc->sc_awdl_d_uc_retry_sum,
+                 avgAir, sc->sc_awdl_d_uc_air_max_us, avgFlight, sc->sc_awdl_d_uc_flight_max_us);
+        root->setProperty("ITLIwmAwdlTxPerf", pbuf);
     }
     snprintf(buf, sizeof(buf), "%s merged %u records %u refused %u last-err 0x%x cache %u resets %u",
              sc->sc_awdl_svcmerge ? "on" : "off", sc->sc_awdl_svc_merged, sc->sc_awdl_svc_records,

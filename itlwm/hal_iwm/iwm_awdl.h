@@ -148,6 +148,29 @@ constexpr bool isTransientCmdErr(int err, int enospc, int ebusy, int ecanceled, 
 {
     return err == enospc || err == ebusy || err == ecanceled || err == enxio;
 }
+
+/*
+ * Command-ring slot safety helpers:
+ * 1) cmdUnhandledRespMatches: only complete an unhandled RX packet via iwm_cmd_done()
+ *    when it is explicitly a host-command response for a pending slot whose opcode matches.
+ * 2) cmdSlotOrphaned: if ring->cur wraps all the way around (255 later commands completed
+ *    on this FIFO ring) to an abandoned slot with no waiter and age >= 5 s (> 2 s sync
+ *    timeout), reclaim the orphaned slot so one missed response can never wedge Wi-Fi/AWDL.
+ */
+constexpr uint64_t kCmdOrphanUS = 5000000ULL;
+
+constexpr bool cmdUnhandledRespMatches(bool handled, bool isHostResp, bool slotPending,
+                                       uint8_t pktOpcode, uint32_t slotCode)
+{
+    return !handled && isHostResp && slotPending && pktOpcode == uint8_t(slotCode & 0xffu);
+}
+
+constexpr bool cmdSlotOrphaned(bool pending, bool waiting, int queued, int ringCount,
+                               uint64_t nowUS, uint64_t submitUS)
+{
+    return pending && !waiting && queued > 0 && queued < ringCount - 1 &&
+        submitUS != 0 && nowUS >= submitUS && (nowUS - submitUS) >= kCmdOrphanUS;
+}
 constexpr unsigned quotaFor(unsigned bindingsActive) { return bindingsActive ? kMaxQuota / bindingsActive : 0; }
 
 struct QuotaSplit { unsigned station, listener; };
@@ -263,12 +286,16 @@ constexpr const char *txRateLabel(unsigned step)
     }
 }
 
+/* Frames needing >= this many HW retries at fixed non-fallback rate count as degraded. */
+constexpr uint8_t kTxRateHeavyRetries = 3;
+
 inline void stepTxRate(uint8_t &step, uint32_t &winOk, uint32_t &winFail,
-                       uint32_t &ups, uint32_t &downs, bool ok, unsigned maxStep)
+                       uint32_t &ups, uint32_t &downs, bool ok, unsigned maxStep,
+                       uint8_t retries = 0)
 {
     if (step > maxStep)
         step = uint8_t(maxStep);
-    if (ok)
+    if (ok && retries < kTxRateHeavyRetries)
         winOk++;
     else
         winFail++;
@@ -290,8 +317,8 @@ inline void stepTxRate(uint8_t &step, uint32_t &winOk, uint32_t &winFail,
 constexpr unsigned kActivePumpTickMs = 1;
 constexpr unsigned kDataTickMs = 2;
 constexpr unsigned kIdleTickMs = 20;
-constexpr unsigned kDataTxQueued = 48;      /* strictly below kTxMaxQueued (56) and IWM_FRAME_LIMIT (64) */
-constexpr unsigned kDataTxRefillMark = 24;  /* kick awdl_tx_task on completion once ring drops here */
+constexpr unsigned kDataTxQueued = 52;      /* strictly below kTxMaxQueued (56) and IWM_FRAME_LIMIT (64) */
+constexpr unsigned kDataTxRefillMark = 36;  /* refill queue 2 immediately in-gate once ring drops here */
 
 constexpr unsigned nextTickMs(bool dataActive, bool awSyncOn, uint64_t untilAwUS, bool immediateWork = false)
 {
