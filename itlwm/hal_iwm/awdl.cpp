@@ -824,7 +824,7 @@ iwm_awdl_note_rx(struct iwm_softc *sc, mbuf_t m, int chanidx, int rssi, uint32_t
                 /* Wake the TX pump immediately when transitioning out of idle or when quota boost / replies need action. */
                 if (!(sc->sc_flags & IWM_FLAG_SHUTDOWN) && sc->sc_awdl_tx_enabled && sc->sc_awdl_sta_active &&
                     !sc->sc_awdl_held && !sc->sc_awdl_latched &&
-                    (!prevDataUS || now - prevDataUS >= 50000ULL ||
+                    (!prevDataUS || (now >= prevDataUS && now - prevDataUS >= 50000ULL) ||
                      (sc->sc_awdl_multi && !sc->sc_awdl_quota_boost) ||
                      itlAWDLTransmitQueued(getController()) != 0)) {
                     iwm_add_task(sc, sc->sc_nswq, &sc->awdl_tx_task);
@@ -995,7 +995,6 @@ iwm_awdl_tx_one(struct iwm_softc *sc)
     unsigned want = 0;
     bool wantMulti = false;
     int moved = 0;
-    const uint64_t now = iwm_awdl_uptime_us();
 
     if ((sc->sc_flags & IWM_FLAG_SHUTDOWN) || !sc->sc_awdl_active || !sc->sc_awdl_sta_active ||
         sc->sc_awdl_held || sc->sc_awdl_latched || !sc->sc_awdl_tx_enabled)
@@ -1008,21 +1007,22 @@ iwm_awdl_tx_one(struct iwm_softc *sc)
     }
     /* macOS's data first, every tick; a sync frame at most every syncIntervalMs, or at a peer's AW start. */
     moved = iwm_awdl_data_pump(sc);
+    const uint64_t afterPump = iwm_awdl_uptime_us();
     if (moved == 2)
-        sc->sc_awdl_last_data_us = now;
+        sc->sc_awdl_last_data_us = afterPump;
     if (sc->sc_awdl_multi && !(sc->sc_flags & (IWM_FLAG_SCANNING | IWM_FLAG_BGSCAN))) {
-        const bool wantBoost = IwmAwdl::quotaBoostWanted(now, sc->sc_awdl_last_data_us, moved != 0,
+        const bool wantBoost = IwmAwdl::quotaBoostWanted(afterPump, sc->sc_awdl_last_data_us, moved != 0,
                                                          sc->sc_awdl_last_peer_svc_us);
-        if (wantBoost != (sc->sc_awdl_quota_boost != 0) && now >= sc->sc_awdl_quota_retry_us)
+        if (wantBoost != (sc->sc_awdl_quota_boost != 0) && afterPump >= sc->sc_awdl_quota_retry_us)
             iwm_awdl_set_quota_boost(sc, wantBoost);
     }
     const bool dataActive = moved == 2 ||
-        (sc->sc_awdl_last_data_us && now - sc->sc_awdl_last_data_us < IwmAwdl::kDataActiveMs * 1000ULL);
+        IwmAwdl::timeWithinUS(afterPump, sc->sc_awdl_last_data_us, IwmAwdl::kDataActiveMs * 1000ULL);
     const bool fastTick = dataActive || moved != 0;
     bool awTimed = false;
     uint64_t untilAwUS = 0;
     if (sc->sc_awdl_awsync && !dataActive) {
-        struct AwQuery { uint64_t now; bool inStart; uint64_t until; } q{now, false, 0};
+        struct AwQuery { uint64_t now; bool inStart; uint64_t until; } q{afterPump, false, 0};
         getMainCommandGate()->runAction(
             [](OSObject *, void *a0, void *, void *, void *) -> IOReturn {
                 auto *q = static_cast<AwQuery *>(a0);
@@ -1034,10 +1034,10 @@ iwm_awdl_tx_one(struct iwm_softc *sc)
         untilAwUS = q.until;
     }
     /* iwx's pacing: every 45 ms idle (or at a peer's AW start with -itlawdlawsync), every 100 ms while data flows. */
-    const uint64_t sinceSync = now - sc->sc_awdl_last_sync_us;
+    const uint64_t sinceSync = afterPump >= sc->sc_awdl_last_sync_us ? afterPump - sc->sc_awdl_last_sync_us : 0ULL;
     if (!IwmAwdl::syncDue(sinceSync, dataActive, awTimed))
         goto rearm;
-    sc->sc_awdl_last_sync_us = now;
+    sc->sc_awdl_last_sync_us = afterPump;
     if (!IwmAwdl::txRoom(sc->txq[IwmAwdl::kQueue].queued)) {
         sc->sc_awdl_tx_noroom++;
         goto rearm;
@@ -1132,8 +1132,8 @@ iwm_awdl_tx_one(struct iwm_softc *sc)
             sc->sc_awdl_awsync_sent++;
     }
 rearm:
-    if (now >= sc->sc_awdl_last_publish_us + 2000000ULL) {
-        sc->sc_awdl_last_publish_us = now;
+    if (afterPump >= sc->sc_awdl_last_publish_us + 2000000ULL) {
+        sc->sc_awdl_last_publish_us = afterPump;
         iwm_awdl_publish(sc);
     }
     if (!(sc->sc_flags & IWM_FLAG_SHUTDOWN) && sc->sc_awdl_active && sc->sc_awdl_sta_active &&
@@ -1244,6 +1244,7 @@ iwm_awdl_data_pump_in_gate(struct iwm_softc *sc, bool serviceSkywalk)
                 sc->sc_awdl_gate_away += gc.awayTicks;
                 sc->sc_awdl_gate_doze += gc.dozeTicks;
                 sc->sc_awdl_gate_forced += gc.forced;
+                sc->sc_awdl_gate_last_pres = gc.lastPresent;
                 if (closed)
                     break;
             }
@@ -1361,10 +1362,13 @@ kickAWDLTransmit()
     if ((sc->sc_flags & IWM_FLAG_SHUTDOWN) || !sc->sc_awdl_active || !sc->sc_awdl_sta_active ||
         sc->sc_awdl_held || sc->sc_awdl_latched || !sc->sc_awdl_tx_enabled || !sc->sc_awdl_addr_known)
         return;
+    int moved = 0;
     if (getMainWorkLoop() && getMainWorkLoop()->inGate())
-        (void)iwm_awdl_data_pump_in_gate(sc, false);
-    /* Wake awdl_tx_task to drain Skywalk TX completions and boost two-channel quota. */
-    iwm_add_task(sc, sc->sc_nswq, &sc->awdl_tx_task);
+        moved = iwm_awdl_data_pump_in_gate(sc, false);
+    /* Only wake sc_nswq when quota boost needs to turn on or frames remain queued/gated
+     * (Skywalk TX completions are drained directly in iwm_awdl_tx_refill_in_gate()). */
+    if ((sc->sc_awdl_multi && !sc->sc_awdl_quota_boost) || moved != 2)
+        iwm_add_task(sc, sc->sc_nswq, &sc->awdl_tx_task);
 }
 
 /*
@@ -1453,14 +1457,17 @@ void ItlIwm::
 iwm_awdl_tx_refill_in_gate(struct iwm_softc *sc)
 {
     if ((sc->sc_flags & IWM_FLAG_SHUTDOWN) || !sc->sc_awdl_active || !sc->sc_awdl_sta_active ||
-        sc->sc_awdl_held || sc->sc_awdl_latched || !sc->sc_awdl_tx_enabled)
+        sc->sc_awdl_held || sc->sc_awdl_latched || !sc->sc_awdl_tx_enabled ||
+        !getMainWorkLoop() || !getMainWorkLoop()->inGate())
         return;
     if (sc->txq[IwmAwdl::kQueue].queued <= (int)IwmAwdl::kDataTxRefillMark &&
-        getMainWorkLoop() && getMainWorkLoop()->inGate() &&
         itlAWDLTransmitQueued(getController()) != 0) {
         const int moved = iwm_awdl_data_pump_in_gate(sc, true);
         if (moved && sc->sc_awdl_multi && !sc->sc_awdl_quota_boost)
             iwm_add_task(sc, sc->sc_nswq, &sc->awdl_tx_task);
+    } else {
+        /* Hand finished Skywalk TX packets back immediately on TX-done without waiting for sc_nswq. */
+        (void)itlAWDLServiceTransmit(getController());
     }
 }
 
@@ -1568,9 +1575,9 @@ iwm_awdl_publish(struct iwm_softc *sc)
     snprintf(buf, sizeof(buf), "%s heard %u sent %u", sc->sc_awdl_awsync ? "on" : "off",
              sc->sc_awdl_awsync_heard, sc->sc_awdl_awsync_sent);
     root->setProperty("ITLIwmAwdlAwSync", buf);
-    snprintf(buf, sizeof(buf), "%s holds %u away %u doze %u forced %u ndp-uc %u", sc->sc_awdl_gate_enabled ? "on" : "off",
-             sc->sc_awdl_gate_holds, sc->sc_awdl_gate_away, sc->sc_awdl_gate_doze, sc->sc_awdl_gate_forced,
-             sc->sc_awdl_ndp_ucast);
+    snprintf(buf, sizeof(buf), "%s holds %u away %u doze %u forced %u ndp-uc %u pres %u",
+             sc->sc_awdl_gate_enabled ? "on" : "off", sc->sc_awdl_gate_holds, sc->sc_awdl_gate_away,
+             sc->sc_awdl_gate_doze, sc->sc_awdl_gate_forced, sc->sc_awdl_ndp_ucast, sc->sc_awdl_gate_last_pres);
     root->setProperty("ITLIwmAwdlGateHold", buf);
     snprintf(buf, sizeof(buf), "notawdl %u unsupported %u malformed %u | last v 0x%02x sub %u fc1 0x%02x",
              sc->sc_awdl_rej_notawdl, sc->sc_awdl_rej_unsupported, sc->sc_awdl_rej_malformed,

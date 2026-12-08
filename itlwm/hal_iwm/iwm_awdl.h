@@ -142,7 +142,7 @@ inline Placement choosePlacement(unsigned station, uint32_t ref6, uint32_t ref44
 /* Two bindings share the firmware's session (IWM_MAX_QUOTA fragments), as iwlmvm quota.c does. */
 constexpr unsigned kMaxQuota = 128;
 constexpr unsigned kQuotaIdleAwdl = 64;     /* 50% AWDL / 50% station while idle */
-constexpr unsigned kQuotaBoostAwdl = 104;   /* 81.25% AWDL / 18.75% station while AirDrop is active (proven 0-err) */
+constexpr unsigned kQuotaBoostAwdl = 114;   /* 89.1% AWDL / 10.9% station (14 TU) while AirDrop is active */
 constexpr uint64_t kQuotaBoostHoldUS = 12000000ULL;  /* hold boosted 12 s after last data frame */
 constexpr uint64_t kQuotaRetryBackoffUS = 250000ULL; /* wait 250 ms after transient ENOSPC before retrying boost */
 
@@ -184,11 +184,17 @@ constexpr QuotaSplit twoChannelQuota(bool boost)
     return {kMaxQuota - l, l};
 }
 
+/* True if eventUS is within windowUS of nowUS, treating eventUS > nowUS (concurrent RX/TX update) as active. */
+constexpr bool timeWithinUS(uint64_t nowUS, uint64_t eventUS, uint64_t windowUS)
+{
+    return eventUS != 0 && (nowUS < eventUS || (nowUS - eventUS) < windowUS);
+}
+
 constexpr bool quotaBoostWanted(uint64_t nowUS, uint64_t lastDataUS, bool hasQueuedTx,
                                 uint64_t lastPeerSvcUS = 0)
 {
     const uint64_t lastActive = lastPeerSvcUS > lastDataUS ? lastPeerSvcUS : lastDataUS;
-    return hasQueuedTx || (lastActive && nowUS >= lastActive && nowUS - lastActive < kQuotaBoostHoldUS);
+    return hasQueuedTx || timeWithinUS(nowUS, lastActive, kQuotaBoostHoldUS);
 }
 
 /* Effective listener PHY width in MHz: PHY 1 is always 20 MHz; PHY 0 matches the station's BSS width. */
@@ -428,7 +434,7 @@ struct PeerCaches {
 constexpr uint64_t kGateAwWindowUS = 4000;
 constexpr uint64_t kGateAwakeUS = 100000;
 /* Peer actively sent us data this recently -> proven present on our channel right now. */
-constexpr uint64_t kGateLiveDataRxUS = 80000;
+constexpr uint64_t kGateLiveDataRxUS = 500000;
 /* Two-channel hold ceiling for multi-slot schedules (e.g. ch 149: 1-2 EAW away gaps). */
 constexpr uint64_t kGateTwoChanCeilingUS = 300000;
 /* Sparse two-channel ceiling (1-in-16 or 2-in-16 ch-6 schedule: 15 EAWs = 983.04 ms away). */
@@ -497,6 +503,7 @@ inline bool extractFrameNdpTargetMac(const uint8_t *frame, size_t len, uint8_t o
 
 struct GateCounters {
     uint32_t holds, awayTicks, dozeTicks, forced;
+    uint8_t lastPresent;
 };
 
 template <unsigned N>
@@ -626,19 +633,24 @@ struct PeerSchedules {
         if (idx < 0)
             return false;
         Entry &e = entries[idx];
-        if (!e.sched.known() || !e.sched.fresh(nowUS)) {
+        const unsigned present = e.sched.presentEntries();
+        if (c)
+            c->lastPresent = uint8_t(present);
+        /* Never gate on an unknown, stale, or 0-entry schedule (a peer we heard on our channel
+         * whose TLV 18 lists 0 entries for our channel would otherwise stall every burst until forced). */
+        if (!e.sched.known() || !e.sched.fresh(nowUS) || present == 0) {
             e.gateSinceUS = 0;
             e.gateKind = 0;
             return false;
         }
         /* Peer is actively streaming data to us on our channel right now: never stall replies. */
-        if (e.lastDataRxUS && nowUS >= e.lastDataRxUS && nowUS - e.lastDataRxUS < kGateLiveDataRxUS) {
+        if (timeWithinUS(nowUS, e.lastDataRxUS, kGateLiveDataRxUS)) {
             e.gateSinceUS = 0;
             e.gateKind = 0;
             return false;
         }
-        const bool dozing = allowDoze && e.sched.presentEntries() <= ItlAWDL::kPeerDozeMaxEntries &&
-            (!e.lastRxUS || nowUS - e.lastRxUS > kGateAwakeUS);
+        const bool dozing = allowDoze && present <= ItlAWDL::kPeerDozeMaxEntries &&
+            (!e.lastRxUS || (nowUS >= e.lastRxUS && nowUS - e.lastRxUS > kGateAwakeUS));
         const auto gate = e.sched.sendGate(nowUS, dozing, kGateAwWindowUS);
         if (gate == ItlAWDL::PeerSchedule::SendGate::Open) {
             e.gateSinceUS = 0;
@@ -653,7 +665,7 @@ struct PeerSchedules {
             e.gateKind = kind;
             uint64_t lim;
             if (gate == ItlAWDL::PeerSchedule::SendGate::Away) {
-                if (!allowDoze && e.sched.presentEntries() >= 1 && e.sched.presentEntries() <= 2) {
+                if (!allowDoze && present <= 2) {
                     const uint64_t until = e.sched.usUntilPresentAw(nowUS, true);
                     lim = until ? (until + ItlAWDL::kPeerResumeLateUS + 2000) : kGateTwoChanCeilingUS;
                     if (lim > kGateSparseTwoChanCeilingUS)

@@ -312,9 +312,20 @@ int main()
                 assert(!ps.gateClosedFor(p5, awayT + kGateTwoChanCeilingUS, &gc3, false));
                 assert(gc3.forced == 1);
             }
-            // Live data RX from peer overrides a stale Away entry so TCP ACKs never stall.
+            // Live data RX from peer overrides a stale Away entry so TCP ACKs never stall (up to 500 ms).
             ps.noteDataFrame(p4, t0 + 250000ULL);
             assert(!ps.gateClosedFor(p4, t0 + 250000ULL + 10000ULL, &gcMulti, false));
+            assert(!ps.gateClosedFor(p4, t0 + 250000ULL + 300000ULL, &gcMulti, false));
+            // A peer heard on our channel whose TLV 18 has 0 entries on our channel must NEVER be gated.
+            {
+                uint8_t sfZero[128];
+                size_t nZero = makeSyncFrame(0, 64, 149, sfZero);
+                const uint8_t p6[6] = {0x02, 0, 0, 0, 0, 0x06};
+                assert(ps.noteAction(p6, sfZero, nZero, t0, 6));
+                GateCounters gc0{};
+                assert(!ps.gateClosedFor(p6, t0 + 10000ULL, &gc0, false));
+                assert(gc0.holds == 0 && gc0.forced == 0 && gc0.lastPresent == 0);
+            }
         }
         // IPv6 Neighbor Solicitation (ICMPv6 type 135) target MAC extraction for Ethernet and 802.11 frames.
         {
@@ -354,17 +365,21 @@ int main()
         assert(ps.freshCount(t0) == 0 && ps.minUsUntilPresentAw(t0) == 0);
     }
 
-    // Two-channel demand-driven quota split (idle 64/64, active AirDrop boost 24/104, 12 s hold).
+    // Two-channel demand-driven quota split (idle 64/64, active AirDrop boost 14/114, 12 s hold).
     {
         const QuotaSplit idle = twoChannelQuota(false);
         const QuotaSplit active = twoChannelQuota(true);
         assert(idle.station == 64 && idle.listener == 64 && idle.station + idle.listener == kMaxQuota);
-        assert(active.station == 24 && active.listener == 104 && active.station + active.listener == kMaxQuota);
+        assert(active.station == 14 && active.listener == 114 && active.station + active.listener == kMaxQuota);
         assert(active.station > 0 && active.listener > idle.listener);
         assert(!quotaBoostWanted(1000000ULL, 0, false));
         assert(quotaBoostWanted(1000000ULL, 0, true));
         assert(quotaBoostWanted(5000000ULL, 1000000ULL, false));
         assert(!quotaBoostWanted(1000000ULL + kQuotaBoostHoldUS, 1000000ULL, false));
+        // Concurrent RX/TX updating lastDataUS slightly AFTER nowUS must keep boost ON (never thrash OFF!).
+        assert(quotaBoostWanted(1000000ULL, 1000050ULL, false));
+        assert(timeWithinUS(1000000ULL, 1000050ULL, kDataActiveMs * 1000ULL));
+        assert(!timeWithinUS(1000000ULL, 0, kDataActiveMs * 1000ULL));
         // Peer TLV 2 service advertisement boosts quota even before any data flows.
         assert(quotaBoostWanted(5000000ULL, 0, false, 4000000ULL));
         assert(!quotaBoostWanted(4000000ULL + kQuotaBoostHoldUS, 0, false, 4000000ULL));

@@ -726,6 +726,7 @@ struct iwm_softc {
     int sc_awdl_tx_peer_valid;
     uint32_t sc_awdl_gate_holds, sc_awdl_gate_away, sc_awdl_gate_doze, sc_awdl_gate_forced;
     uint32_t sc_awdl_ndp_ucast;
+    uint8_t sc_awdl_gate_last_pres;
 
 	int sc_intmask;
 	int sc_flags;
