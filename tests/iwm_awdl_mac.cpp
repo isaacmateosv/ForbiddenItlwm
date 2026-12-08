@@ -436,6 +436,17 @@ int main()
         assert(coexTxPrio(149, false, true, true) == 0 && coexTxPrio(44, true, false, true) == 0);
         assert(coexTxPrio(6, false, false, true) == 3 && coexTxPrio(6, true, true, true) == 3);
         assert(coexTxPrio(6, true, false, true) == 2 && coexTxPrio(6, true, false, false) == 3);
+        // 2.4 GHz-only bubble RSSI guard: nearby ch-6 peers (-68..-43 dBm) lift to -42 dBm;
+        // distant bystanders (< -68 dBm), strong peers (>= -42 dBm), and 5 GHz stay untouched.
+        assert(reportedActionRssiDbm(6, -35) == -35);
+        assert(reportedActionRssiDbm(6, -42) == -42);
+        assert(reportedActionRssiDbm(6, -46) == -42);
+        assert(reportedActionRssiDbm(6, -54) == -42);
+        assert(reportedActionRssiDbm(6, -68) == -42);
+        assert(reportedActionRssiDbm(6, -69) == -69);
+        assert(reportedActionRssiDbm(6, -77) == -77);
+        assert(reportedActionRssiDbm(149, -54) == -54);
+        assert(reportedActionRssiDbm(44, -60) == -60);
         // ADDBA Response (Status = 37, Request Declined) builder.
         {
             uint8_t req[kAddbaFrameLen] = {};

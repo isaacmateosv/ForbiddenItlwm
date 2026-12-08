@@ -315,6 +315,24 @@ constexpr uint8_t coexTxPrio(unsigned channel, bool isData, bool isGroup, bool m
     return mplutEnabled ? 2 : 3;
 }
 
+/*
+ * macOS IO80211Family enforces a strict 2.4 GHz-only "bubble" threshold of [-45, -55] dBm
+ * (assuming 5 GHz discovery covers normal desk distance). On static-NVM cards limited to
+ * 2.4 GHz ch 6, genuine nearby peers (-46..-68 dBm) get marked Not Routable ("outside bubble"),
+ * tearing down their NDP llentry mid-transfer and blocking even incoming SYN-ACKs.
+ * Lift genuine nearby 2.4 GHz peers (-68..-43 dBm) to -42 dBm while leaving distant
+ * bystanders (< -68 dBm) and all 5 GHz frames untouched.
+ */
+constexpr int32_t k24GHzBubbleFloorDbm = -68;
+constexpr int32_t k24GHzBubbleReportDbm = -42;
+
+constexpr int32_t reportedActionRssiDbm(unsigned channel, int32_t actualDbm)
+{
+    return (channel > 0 && channel <= 14 && actualDbm >= k24GHzBubbleFloorDbm &&
+            actualDbm < k24GHzBubbleReportDbm)
+        ? k24GHzBubbleReportDbm : actualDbm;
+}
+
 constexpr const char *txRateLabel(unsigned step)
 {
     switch (step) {

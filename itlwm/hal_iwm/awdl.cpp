@@ -969,8 +969,9 @@ iwm_awdl_note_rx(struct iwm_softc *sc, mbuf_t m, int chanidx, int rssi, uint32_t
                     memset((uint8_t *)mbuf_data(merged) + n, 0, 4);
                     mbuf_setlen(merged, n + 4);
                     mbuf_pkthdr_setlen(merged, n + 4);
+                    const int32_t reportRssi = IwmAwdl::reportedActionRssiDbm((unsigned)chanidx, rssi + IWM_MIN_DBM);
                     const IOReturn sent = itlAWDLReceiveAction(getController(), merged, n, (uint32_t)chanidx,
-                                                               rssi + IWM_MIN_DBM);
+                                                               reportRssi);
                     if (sent == kIOReturnSuccess) {
                         handed = true;
                         sc->sc_awdl_rx_forwarded++;
@@ -991,7 +992,8 @@ iwm_awdl_note_rx(struct iwm_softc *sc, mbuf_t m, int chanidx, int rssi, uint32_t
             memset((uint8_t *)mbuf_data(copy) + len, 0, 4);
             mbuf_setlen(copy, len + 4);
             mbuf_pkthdr_setlen(copy, len + 4);
-            if (itlAWDLReceiveAction(getController(), copy, len, (uint32_t)chanidx, rssi + IWM_MIN_DBM) ==
+            const int32_t reportRssi = IwmAwdl::reportedActionRssiDbm((unsigned)chanidx, rssi + IWM_MIN_DBM);
+            if (itlAWDLReceiveAction(getController(), copy, len, (uint32_t)chanidx, reportRssi) ==
                 kIOReturnSuccess)
                 sc->sc_awdl_rx_forwarded++;
             else
