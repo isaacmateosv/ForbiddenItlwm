@@ -18,6 +18,7 @@
  */
 
 #include "ItlIwm.hpp"
+#include "iwm_awdl.h"
 
 #define LINK_QUAL_AGG_TIME_LIMIT_DEF    (4000)
 #define LINK_QUAL_AGG_TIME_LIMIT_BT_ACT    (1200)
@@ -35,6 +36,12 @@ iwm_coex_tx_prio(struct iwm_softc *sc, struct ieee80211_frame *wh, uint8_t ac)
     struct ieee80211com *ic = &sc->sc_ic;
     struct ieee80211_node *ni = ic->ic_bss;
     bool mplut_enabled = isset(sc->sc_enabled_capa, IWM_UCODE_TLV_CAPA_BT_MPLUT_SUPPORT);
+    
+    if (sc->sc_awdl_tx_override) {
+        type = wh->i_fc[0] & IEEE80211_FC0_TYPE_MASK;
+        return IwmAwdl::coexTxPrio(sc->sc_awdl_channel, type == IEEE80211_FC0_TYPE_DATA,
+                                   IEEE80211_IS_MULTICAST(wh->i_addr1), mplut_enabled);
+    }
     
     if (!ni || !ni->ni_chan)
         return 0;

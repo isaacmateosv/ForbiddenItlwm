@@ -1656,7 +1656,7 @@ iwm_rate2ridx(struct iwm_softc *sc, int rate)
  */
 const struct iwl_rs_rate_info *ItlIwm::
 iwm_tx_fill_cmd(struct iwm_softc *sc, struct iwm_node *in,
-                struct ieee80211_frame *wh, struct iwm_tx_cmd *tx)
+                struct ieee80211_frame *wh, struct iwm_tx_cmd *tx, size_t frameLen)
 {
     struct ieee80211com *ic = &sc->sc_ic;
     struct ieee80211_node *ni = &in->in_ni;
@@ -1665,9 +1665,9 @@ iwm_tx_fill_cmd(struct iwm_softc *sc, struct iwm_node *in,
     int ridx = -1, rate_flags;
     int min_ridx = iwm_rate2ridx(sc, ieee80211_min_basic_rate(ic));
     
-    /* AWDL listener frames (queue 2, station 2): explicit OFDM 6M, never the station's table. */
+    /* AWDL listener frames (queue 2, station 2): explicit rate_n_flags, never the station's table. */
     if (sc->sc_awdl_tx_override) {
-        iwm_awdl_tx_fill(sc, tx, wh);
+        iwm_awdl_tx_fill(sc, tx, wh, frameLen);
         return &iwl_rates[IWL_RATE_6M_INDEX];
     }
     
@@ -1822,7 +1822,7 @@ iwm_tx(struct iwm_softc *sc, mbuf_t m, struct ieee80211_node *ni, int ac)
     tx = (struct iwm_tx_cmd *)cmd->data;
     memset(tx, 0, sizeof(*tx));
     
-    rinfo = iwm_tx_fill_cmd(sc, in, wh, tx);
+    rinfo = iwm_tx_fill_cmd(sc, in, wh, tx, mbuf_pkthdr_len(m));
     
 #if NBPFILTER > 0
     if (sc->sc_drvbpf != NULL) {
@@ -2323,6 +2323,7 @@ iwm_update_quotas(struct iwm_softc *sc, struct iwm_node *in, int running)
         quota_rem = IWM_MAX_QUOTA % num_active_macs;
     }
     
+    uint32_t low_latency[IWM_MAX_BINDINGS] = {};
     for (idx = 0, i = 0; i < IWM_MAX_BINDINGS; i++) {
         if (colors[i] < 0)
             continue;
@@ -2334,9 +2335,12 @@ iwm_update_quotas(struct iwm_softc *sc, struct iwm_node *in, int running)
             cmd.quotas[idx].quota = htole32(0);
             cmd.quotas[idx].max_duration = htole32(0);
         } else if (awdlSplit) {
-            const unsigned share = (i == sc->sc_phyctxt[1].id) ? split.listener : split.station;
+            const bool isListener = (i == sc->sc_phyctxt[1].id);
+            const unsigned share = isListener ? split.listener : split.station;
             cmd.quotas[idx].quota = htole32(share);
             cmd.quotas[idx].max_duration = htole32(0);
+            if (isListener && sc->sc_awdl_quota_boost)
+                low_latency[idx] = htole32(IWM_QUOTA_LOW_LATENCY_TX | IWM_QUOTA_LOW_LATENCY_RX);
         } else {
             cmd.quotas[idx].quota = htole32(quota * n_ifs[i]);
             cmd.quotas[idx].max_duration = htole32(0);
@@ -2358,6 +2362,7 @@ iwm_update_quotas(struct iwm_softc *sc, struct iwm_node *in, int running)
             cmd_v2.quotas[i].quota = cmd.quotas[i].quota;
             cmd_v2.quotas[i].max_duration =
             cmd.quotas[i].max_duration;
+            cmd_v2.quotas[i].low_latency = low_latency[i];
         }
         return iwm_send_cmd_pdu(sc, IWM_TIME_QUOTA_CMD, 0,
                                 sizeof(cmd_v2), &cmd_v2);

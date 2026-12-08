@@ -692,7 +692,7 @@ struct iwm_softc {
     uint8_t sc_awdl_d_last_uc_dst[2];
     uint64_t sc_awdl_d_last_uc_tx_us, sc_awdl_d_last_uc_ack_us;
     uint32_t sc_awdl_d_rx_uc_us, sc_awdl_d_rx_uc_other, sc_awdl_d_rx_group;
-    uint32_t sc_awdl_d_rx_retry, sc_awdl_d_rx_addba;
+    uint32_t sc_awdl_d_rx_retry, sc_awdl_d_rx_addba, sc_awdl_d_tx_addba_decl;
     uint64_t sc_awdl_d_last_rx_us;
     uint32_t sc_awdl_cmd_retries;
     /* Command-ring leak/recovery telemetry (ITLIwmCmdRing). */

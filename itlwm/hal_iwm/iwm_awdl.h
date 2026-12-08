@@ -142,7 +142,7 @@ inline Placement choosePlacement(unsigned station, uint32_t ref6, uint32_t ref44
 /* Two bindings share the firmware's session (IWM_MAX_QUOTA fragments), as iwlmvm quota.c does. */
 constexpr unsigned kMaxQuota = 128;
 constexpr unsigned kQuotaIdleAwdl = 64;     /* 50% AWDL / 50% station while idle */
-constexpr unsigned kQuotaBoostAwdl = 114;   /* 89.1% AWDL / 10.9% station (14 TU) while AirDrop is active */
+constexpr unsigned kQuotaBoostAwdl = 104;   /* 81.3% AWDL / 18.8% station (24 TU) while AirDrop is active */
 constexpr uint64_t kQuotaBoostHoldUS = 12000000ULL;  /* hold boosted 12 s after last data frame */
 constexpr uint64_t kQuotaRetryBackoffUS = 250000ULL; /* wait 250 ms after transient ENOSPC before retrying boost */
 
@@ -240,8 +240,11 @@ constexpr uint32_t ofdmRateNFlags(uint8_t plcp, uint8_t ant, unsigned antPos)
  *   2: HT20 1SS MCS 5 (52 Mbps)    7: VHT80 2SS MCS 4 (351 Mbps, 80 MHz + 2 ants)
  *   3: HT20 1SS MCS 7 (65 Mbps)    8: VHT80 2SS MCS 7 (585 Mbps, 80 MHz + 2 ants)
  *   4: HT20 1SS MCS 7 SGI (72.2)
- * Steps up when < 5% fail in a 32-frame window; steps down when > 20% fail.
+ * Steps up when < 5% fail in a 32-frame window; steps down when > 10% fail.
+ * Short control frames (<= 256 B: TCP SYNs/ACKs/FINs, unicast NDP mirrors) always
+ * use 1SS OFDM 24 Mbit/s on the BT-free single antenna for maximum reliability.
  */
+constexpr size_t kShortControlTxMaxBytes = 256;
 constexpr uint32_t kRateHtMsk      = 1u << 8;
 constexpr uint32_t kRateVhtMsk     = 1u << 26;
 constexpr uint32_t kRateBw80       = 2u << 11;
@@ -280,6 +283,27 @@ constexpr uint32_t unicastRateNFlags(unsigned step, uint8_t singleAnt, unsigned 
     }
 }
 
+constexpr uint32_t unicastDataRateNFlags(size_t frameLen, unsigned step, uint8_t singleAnt,
+                                         unsigned widthMhz, bool twoAnts)
+{
+    return unicastRateNFlags(frameLen <= kShortControlTxMaxBytes ? 0u : step,
+                             singleAnt, widthMhz, twoAnts);
+}
+
+/*
+ * BT-coex TX priority for AWDL frames on queue 2: 5 GHz never collides with BT (0);
+ * 2.4 GHz (ch 6) management/group frames use 3 and unicast data uses MPLUT priority 2
+ * so background BLE scans cannot starve ch-6 AWDL traffic when en0 is on 5 GHz.
+ */
+constexpr uint8_t coexTxPrio(unsigned channel, bool isData, bool isGroup, bool mplutEnabled)
+{
+    if (channel == 0 || channel > 14)
+        return 0;
+    if (!isData || isGroup)
+        return 3;
+    return mplutEnabled ? 2 : 3;
+}
+
 constexpr const char *txRateLabel(unsigned step)
 {
     switch (step) {
@@ -311,7 +335,7 @@ inline void stepTxRate(uint8_t &step, uint32_t &winOk, uint32_t &winFail,
     const uint32_t total = winOk + winFail;
     if (total < kTxRateWindow)
         return;
-    if (winFail * 5 > total && step > 0) {
+    if (winFail * 10 > total && step > 0) {
         step--;
         downs++;
     } else if (winFail * 20 < total && step < maxStep) {
@@ -343,7 +367,43 @@ constexpr unsigned nextTickMs(bool dataActive, bool awSyncOn, uint64_t untilAwUS
 }
 
 /* Diagnostics: what each queue-2 frame was, so its completion can be counted per kind. */
-enum FrameKind : uint8_t { kKindNone = 0, kKindSync = 1, kKindDataUcast = 2, kKindDataGroup = 3, kKindOther = 4 };
+enum FrameKind : uint8_t {
+    kKindNone = 0, kKindSync = 1, kKindDataUcast = 2, kKindDataGroup = 3,
+    kKindOther = 4, kKindDataUcastShort = 5
+};
+
+/*
+ * Build a 33-byte IEEE 802.11 ADDBA Response declining Block Ack (Status = 37,
+ * WLAN_STATUS_REQUEST_DECLINED) in reply to an incoming ADDBA Request on AWDL.
+ * Without an explicit decline, Broadcom peers stall repeatedly waiting for ADDBA timeout.
+ */
+constexpr size_t kAddbaFrameLen = 33;
+constexpr uint16_t kStatusRequestDeclined = 37;
+
+inline bool buildAddbaDecline(const uint8_t *req, size_t reqLen, const uint8_t ownAddr[6],
+                              uint8_t out[kAddbaFrameLen])
+{
+    if (!req || !ownAddr || !out || reqLen < kAddbaFrameLen)
+        return false;
+    if (req[0] != 0xd0 || req[24] != 3 || req[25] != 0)
+        return false;
+    if (req[10] & 1)
+        return false;
+    memset(out, 0, kAddbaFrameLen);
+    out[0] = 0xd0;                                 /* Management / Action */
+    memcpy(out + 4, req + 10, 6);                  /* addr1 (DA) = peer SA */
+    memcpy(out + 10, ownAddr, 6);                  /* addr2 (SA) = our AWDL MAC */
+    memcpy(out + 16, kAwdlBssid, 6);               /* addr3 = AWDL BSSID */
+    out[24] = 3;                                   /* Category: Block Ack */
+    out[25] = 1;                                   /* Action: ADDBA Response */
+    out[26] = req[26];                             /* Dialog Token */
+    out[27] = uint8_t(kStatusRequestDeclined & 0xff);
+    out[28] = uint8_t(kStatusRequestDeclined >> 8);
+    const uint16_t baParam = uint16_t((uint16_t(req[27]) | (uint16_t(req[28]) << 8)) & 0x003eu);
+    out[29] = uint8_t(baParam & 0xff);             /* BA Policy + TID; A-MSDU=0, BufSize=0 */
+    out[30] = uint8_t(baParam >> 8);
+    return true;
+}
 
 inline FrameKind classify(const uint8_t *frame, size_t length, bool isSync)
 {
@@ -435,8 +495,8 @@ constexpr uint64_t kGateAwWindowUS = 4000;
 constexpr uint64_t kGateAwakeUS = 100000;
 /* Peer actively sent us data this recently -> proven present on our channel right now. */
 constexpr uint64_t kGateLiveDataRxUS = 500000;
-/* Two-channel hold ceiling for multi-slot schedules (e.g. ch 149: 1-2 EAW away gaps). */
-constexpr uint64_t kGateTwoChanCeilingUS = 300000;
+/* Two-channel hold ceiling for multi-slot schedules (covers up to 6-EAW away gaps on ch 6/149). */
+constexpr uint64_t kGateTwoChanCeilingUS = 450000;
 /* Sparse two-channel ceiling (1-in-16 or 2-in-16 ch-6 schedule: 15 EAWs = 983.04 ms away). */
 constexpr uint64_t kGateSparseTwoChanCeilingUS = 1100000;
 

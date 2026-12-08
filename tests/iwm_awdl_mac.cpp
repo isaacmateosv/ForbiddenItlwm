@@ -296,7 +296,7 @@ int main()
             assert(gcMulti.forced == 0);
             // Opens right when EAW 16 (entry 0, ch 149) starts at t0 + 16 * 65536 = t0 + 1048576 us (+ 1 ms margin).
             assert(!ps.gateClosedFor(p4, t0 + 16ULL * 65536ULL + 2000ULL, &gcMulti, false));
-            // Multi-slot two-channel schedule (presentEntries >= 3) stays capped at kGateTwoChanCeilingUS (300 ms).
+            // Multi-slot two-channel schedule (presentEntries >= 3) stays capped at kGateTwoChanCeilingUS (450 ms).
             {
                 uint8_t sfMulti[128];
                 size_t nMulti = makeSyncFrame(0, 64, 161, sfMulti);
@@ -309,6 +309,7 @@ int main()
                 GateCounters gc3{};
                 const uint64_t awayT = t0 + 4ULL * 65536ULL + 5000ULL;
                 assert(ps.gateClosedFor(p5, awayT, &gc3, false));
+                assert(ps.gateClosedFor(p5, awayT + 350000ULL, &gc3, false));
                 assert(!ps.gateClosedFor(p5, awayT + kGateTwoChanCeilingUS, &gc3, false));
                 assert(gc3.forced == 1);
             }
@@ -365,12 +366,12 @@ int main()
         assert(ps.freshCount(t0) == 0 && ps.minUsUntilPresentAw(t0) == 0);
     }
 
-    // Two-channel demand-driven quota split (idle 64/64, active AirDrop boost 14/114, 12 s hold).
+    // Two-channel demand-driven quota split (idle 64/64, active AirDrop boost 24/104, 12 s hold).
     {
         const QuotaSplit idle = twoChannelQuota(false);
         const QuotaSplit active = twoChannelQuota(true);
         assert(idle.station == 64 && idle.listener == 64 && idle.station + idle.listener == kMaxQuota);
-        assert(active.station == 14 && active.listener == 114 && active.station + active.listener == kMaxQuota);
+        assert(active.station == 24 && active.listener == 104 && active.station + active.listener == kMaxQuota);
         assert(active.station > 0 && active.listener > idle.listener);
         assert(!quotaBoostWanted(1000000ULL, 0, false));
         assert(quotaBoostWanted(1000000ULL, 0, true));
@@ -414,13 +415,46 @@ int main()
         assert(!cmdSlotOrphaned(true, false, 255, 256, 10000000ULL, 1000000ULL));
         assert(!cmdSlotOrphaned(true, false, 1, 256, 5999999ULL, 1000000ULL));
         assert(!cmdSlotOrphaned(true, false, 1, 256, 10000000ULL, 0));
-        // Retry-aware adaptive TX rate ladder: heavy retries (>= 3) step down even when finally ACKed.
+        // Retry-aware adaptive TX rate ladder: heavy retries (>= 3) or > 10% loss step down;
+        // short unicast control frames (<= 256 B) always stay on robust 1SS OFDM 24 Mbit/s.
         static_assert(kDataTxRefillMark < kDataTxQueued && kDataTxQueued < kTxMaxQueued && kTxMaxQueued < 64,
                       "queue 2 watermarks must stay strictly below IWM_FRAME_LIMIT");
+        assert(unicastDataRateNFlags(112, 6, 1, 20, true) == unicastRateNFlags(0, 1, 20, true));
+        assert(unicastDataRateNFlags(256, 8, 1, 80, true) == unicastRateNFlags(0, 1, 80, true));
+        assert(unicastDataRateNFlags(257, 6, 1, 20, true) == unicastRateNFlags(6, 1, 20, true));
+        assert(unicastDataRateNFlags(1480, 8, 1, 80, true) == unicastRateNFlags(8, 1, 80, true));
+        // BT-coex TX priority: 2.4 GHz AWDL gets priority 3 (mgmt/group) and 2/3 (data); 5 GHz gets 0.
+        assert(coexTxPrio(149, false, true, true) == 0 && coexTxPrio(44, true, false, true) == 0);
+        assert(coexTxPrio(6, false, false, true) == 3 && coexTxPrio(6, true, true, true) == 3);
+        assert(coexTxPrio(6, true, false, true) == 2 && coexTxPrio(6, true, false, false) == 3);
+        // ADDBA Response (Status = 37, Request Declined) builder.
+        {
+            uint8_t req[kAddbaFrameLen] = {};
+            const uint8_t peerMac[6] = {0x02, 0x11, 0x22, 0x33, 0x44, 0x55};
+            const uint8_t ownMac[6]  = {0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee};
+            req[0] = 0xd0;
+            memcpy(req + 4, ownMac, 6);
+            memcpy(req + 10, peerMac, 6);
+            memcpy(req + 16, kAwdlBssid, 6);
+            req[24] = 3; req[25] = 0; req[26] = 0x42; // Category BA, ADDBA Request, dialog 0x42
+            req[27] = 0x07; req[28] = 0x10;           // A-MSDU=1, Policy=1, TID=1 (0x04), BufSize=64
+            uint8_t resp[kAddbaFrameLen] = {};
+            assert(buildAddbaDecline(req, sizeof(req), ownMac, resp));
+            assert(resp[0] == 0xd0 && resp[1] == 0x00);
+            assert(memcmp(resp + 4, peerMac, 6) == 0 && memcmp(resp + 10, ownMac, 6) == 0);
+            assert(memcmp(resp + 16, kAwdlBssid, 6) == 0);
+            assert(resp[24] == 3 && resp[25] == 1 && resp[26] == 0x42);
+            assert(resp[27] == 37 && resp[28] == 0); // Status = 37 (Request Declined)
+            assert(resp[29] == 0x06 && resp[30] == 0x00); // Policy=1 + TID=1 preserved; A-MSDU=0, BufSize=0
+            assert(resp[31] == 0x00 && resp[32] == 0x00);
+            assert(!buildAddbaDecline(req, 32, ownMac, resp));
+            req[10] |= 1; // multicast SA rejected
+            assert(!buildAddbaDecline(req, sizeof(req), ownMac, resp));
+        }
         uint8_t rStep = 6;
         uint32_t rOk = 0, rFail = 0, rUps = 0, rDowns = 0;
         for (unsigned i = 0; i < kTxRateWindow; ++i)
-            stepTxRate(rStep, rOk, rFail, rUps, rDowns, true, 6, i < 8 ? 3 : 0); // 25% heavy retries
+            stepTxRate(rStep, rOk, rFail, rUps, rDowns, true, 6, i < 4 ? 3 : 0); // 4/32 = 12.5% (> 10%) steps down
         assert(rStep == 5 && rDowns == 1);
         for (unsigned i = 0; i < kTxRateWindow; ++i)
             stepTxRate(rStep, rOk, rFail, rUps, rDowns, true, 6, 2); // <= 2 retries stays healthy & steps up

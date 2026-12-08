@@ -312,7 +312,7 @@ public:
     void    iwm_update_sched(struct iwm_softc *, int, int, uint8_t, uint16_t);
     void    iwm_reset_sched(struct iwm_softc *, int, int, uint8_t);
     const struct iwl_rs_rate_info *iwm_tx_fill_cmd(struct iwm_softc *, struct iwm_node *,
-                                           struct ieee80211_frame *, struct iwm_tx_cmd *);
+                                           struct ieee80211_frame *, struct iwm_tx_cmd *, size_t);
     void iwm_txd_done(struct iwm_softc *, struct iwm_tx_data *);
     void iwm_ampdu_txq_advance(struct iwm_softc *, struct iwm_tx_ring *, int);
     void iwm_clear_oactive(struct iwm_softc *, struct iwm_tx_ring *);
@@ -416,7 +416,7 @@ public:
     static void    iwm_awdl_tx_timeout(void *);
     static void    iwm_awdl_tx_task(void *);
     void   iwm_awdl_tx_one(struct iwm_softc *);
-    void   iwm_awdl_tx_fill(struct iwm_softc *, struct iwm_tx_cmd *, const struct ieee80211_frame *);
+    void   iwm_awdl_tx_fill(struct iwm_softc *, struct iwm_tx_cmd *, const struct ieee80211_frame *, size_t);
     void   iwm_awdl_place(struct iwm_softc *, unsigned *, bool *);
     int    iwm_awdl_own_binding_cmd(struct iwm_softc *, uint32_t);
     int    iwm_awdl_data_pump_in_gate(struct iwm_softc *, bool);

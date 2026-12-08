@@ -835,11 +835,51 @@ iwm_awdl_note_rx(struct iwm_softc *sc, mbuf_t m, int chanidx, int rssi, uint32_t
         }
         return;
     }
-    /* Read-only count of incoming 802.11 Block Ack ADDBA Requests addressed to our AWDL MAC. */
-    if (flen >= 33 && frame[0] == 0xd0 && frame[24] == 3 && frame[25] == 0 &&
+    /*
+     * Incoming 802.11 Block Ack ADDBA Request addressed to our AWDL MAC: reply with
+     * an explicit ADDBA Response (Status = 37, Request Declined) so Broadcom peers do
+     * not stall repeatedly waiting for ADDBA timeout mid-transfer.
+     */
+    if (flen >= IwmAwdl::kAddbaFrameLen && frame[0] == 0xd0 && frame[24] == 3 && frame[25] == 0 &&
         sc->sc_awdl_active && (unsigned)chanidx == sc->sc_awdl_channel &&
         sc->sc_awdl_addr_known && !memcmp(frame + 4, sc->sc_awdl_addr, IEEE80211_ADDR_LEN)) {
         sc->sc_awdl_d_rx_addba++;
+        struct ieee80211com *ic = &sc->sc_ic;
+        uint8_t resp[IwmAwdl::kAddbaFrameLen];
+        if (!(sc->sc_flags & IWM_FLAG_SHUTDOWN) && sc->sc_awdl_sta_active && sc->sc_awdl_tx_enabled &&
+            !sc->sc_awdl_held && !sc->sc_awdl_latched && ic->ic_bss &&
+            getMainWorkLoop() && getMainWorkLoop()->inGate() &&
+            IwmAwdl::txRoom(sc->txq[IwmAwdl::kQueue].queued) &&
+            IwmAwdl::buildAddbaDecline(frame, flen, sc->sc_awdl_addr, resp)) {
+            if (!sc->sc_awdl_tx_ant) {
+                sc->sc_awdl_tx_ant = IwmAwdl::pickTxAnt(
+                    iwm_fw_valid_tx_ant(sc), iwm_coex_is_ant_avail(sc, 1), iwm_coex_is_ant_avail(sc, 2));
+            }
+            if (sc->sc_awdl_tx_ant) {
+                mbuf_t rm = NULL;
+                if (!mbuf_getpacket(MBUF_DONTWAIT, &rm) && rm && mbuf_maxlen(rm) >= sizeof(resp)) {
+                    memcpy(mbuf_data(rm), resp, sizeof(resp));
+                    mbuf_setlen(rm, sizeof(resp));
+                    mbuf_pkthdr_setlen(rm, sizeof(resp));
+                    const int slot = sc->txq[IwmAwdl::kQueue].cur;
+                    sc->sc_awdl_slot_kind[slot] = IwmAwdl::kKindOther;
+                    sc->sc_awdl_slot_tx_us[slot] = iwm_awdl_uptime_us();
+                    struct ieee80211_node *ni = ieee80211_ref_node(ic->ic_bss);
+                    sc->sc_awdl_tx_override = 1;
+                    int e = iwm_tx(sc, rm, ni, EDCA_AC_BE);
+                    sc->sc_awdl_tx_override = 0;
+                    if (e) {
+                        sc->sc_awdl_slot_kind[slot] = IwmAwdl::kKindNone;
+                        sc->sc_awdl_slot_tx_us[slot] = 0;
+                        ieee80211_release_node(ic, ni);
+                    } else {
+                        sc->sc_awdl_d_tx_addba_decl++;
+                    }
+                } else if (rm) {
+                    mbuf_freem(rm);
+                }
+            }
+        }
         return;
     }
     if (!IwmAwdl::isAppleAwdlAction(frame, flen))
@@ -1259,7 +1299,10 @@ iwm_awdl_data_pump_in_gate(struct iwm_softc *sc, bool serviceSkywalk)
             continue;
         }
         const uint8_t *hdr = static_cast<const uint8_t *>(mbuf_data(m));
-        const IwmAwdl::FrameKind kind = IwmAwdl::classify(hdr, flen, false);
+        IwmAwdl::FrameKind kind = IwmAwdl::classify(hdr, flen, false);
+        const bool isUcastData = (kind == IwmAwdl::kKindDataUcast);
+        if (isUcastData && flen <= IwmAwdl::kShortControlTxMaxBytes)
+            kind = IwmAwdl::kKindDataUcastShort;
         /* Build unicast mirror of ICMPv6 Neighbor Solicitation before iwm_tx() consumes m. */
         mbuf_t ndpUc = NULL;
         uint8_t ndpMac[6];
@@ -1281,7 +1324,7 @@ iwm_awdl_data_pump_in_gate(struct iwm_softc *sc, bool serviceSkywalk)
         const uint64_t txNow = iwm_awdl_uptime_us();
         sc->sc_awdl_slot_kind[slot] = kind;
         sc->sc_awdl_slot_tx_us[slot] = txNow;
-        if (kind == IwmAwdl::kKindDataUcast) {
+        if (isUcastData) {
             memcpy(sc->sc_awdl_tx_peer, hdr + 4, IEEE80211_ADDR_LEN);
             sc->sc_awdl_tx_peer_valid = 1;
             sc->sc_awdl_d_last_uc_dst[0] = hdr[8];
@@ -1305,7 +1348,7 @@ iwm_awdl_data_pump_in_gate(struct iwm_softc *sc, bool serviceSkywalk)
         sent++;
         if (ndpUc) {
             const int ucSlot = sc->txq[IwmAwdl::kQueue].cur;
-            sc->sc_awdl_slot_kind[ucSlot] = IwmAwdl::kKindDataUcast;
+            sc->sc_awdl_slot_kind[ucSlot] = IwmAwdl::kKindDataUcastShort;
             sc->sc_awdl_slot_tx_us[ucSlot] = txNow;
             memcpy(sc->sc_awdl_tx_peer, ndpMac, IEEE80211_ADDR_LEN);
             sc->sc_awdl_tx_peer_valid = 1;
@@ -1374,10 +1417,11 @@ kickAWDLTransmit()
 /*
  * From iwm_tx_fill_cmd() while sc_awdl_tx_override: explicit rate_n_flags, no
  * rate table, never CCK on either band. 6 Mbit/s OFDM for management and group
- * frames; adaptive OFDM 24 -> HT20 1SS/2SS -> VHT80 2SS ladder for unicast data.
+ * frames; 1SS OFDM 24 Mbit/s on the BT-free antenna for short unicast control/ACK
+ * frames (<= 256 B); adaptive MIMO ladder for bulk unicast data (> 256 B).
  */
 void ItlIwm::
-iwm_awdl_tx_fill(struct iwm_softc *sc, struct iwm_tx_cmd *tx, const struct ieee80211_frame *wh)
+iwm_awdl_tx_fill(struct iwm_softc *sc, struct iwm_tx_cmd *tx, const struct ieee80211_frame *wh, size_t frameLen)
 {
     const bool isData = (wh->i_fc[0] & IEEE80211_FC0_TYPE_MASK) == IEEE80211_FC0_TYPE_DATA;
     const bool isGroup = IEEE80211_IS_MULTICAST(wh->i_addr1);
@@ -1385,8 +1429,8 @@ iwm_awdl_tx_fill(struct iwm_softc *sc, struct iwm_tx_cmd *tx, const struct ieee8
     tx->data_retry_limit = isData && !isGroup ? IWM_DEFAULT_TX_RETRY : IWM_MGMT_DFAULT_RETRY_LIMIT;
     tx->tx_flags &= ~htole32(IWM_TX_CMD_FLG_STA_RATE);
     if (isData && !isGroup) {
-        tx->rate_n_flags = htole32(IwmAwdl::unicastRateNFlags(sc->sc_awdl_tx_rate_step, sc->sc_awdl_tx_ant,
-                                                              sc->sc_awdl_width, sc->sc_awdl_tx_two_ant != 0));
+        tx->rate_n_flags = htole32(IwmAwdl::unicastDataRateNFlags(frameLen, sc->sc_awdl_tx_rate_step, sc->sc_awdl_tx_ant,
+                                                                  sc->sc_awdl_width, sc->sc_awdl_tx_two_ant != 0));
     } else {
         tx->rate_n_flags = htole32(IwmAwdl::ofdmRateNFlags(IwmAwdl::listenerPlcp(isData, isGroup),
                                                            sc->sc_awdl_tx_ant, RATE_MCS_ANT_POS));
@@ -1412,7 +1456,8 @@ iwm_awdl_tx_done(struct iwm_softc *sc, uint32_t status, int slot, uint8_t retrie
         case IwmAwdl::kKindSync:
             ok ? sc->sc_awdl_d_sync_ok++ : sc->sc_awdl_d_sync_fail++;
             break;
-        case IwmAwdl::kKindDataUcast: {
+        case IwmAwdl::kKindDataUcast:
+        case IwmAwdl::kKindDataUcastShort: {
             const uint64_t now = iwm_awdl_uptime_us();
             if (ok) {
                 sc->sc_awdl_d_uc_ok++;
@@ -1434,10 +1479,12 @@ iwm_awdl_tx_done(struct iwm_softc *sc, uint32_t status, int slot, uint8_t retrie
                 if (flight > sc->sc_awdl_d_uc_flight_max_us)
                     sc->sc_awdl_d_uc_flight_max_us = flight > 0xffffffffULL ? 0xffffffffu : (uint32_t)flight;
             }
-            IwmAwdl::stepTxRate(sc->sc_awdl_tx_rate_step, sc->sc_awdl_tx_rate_win_ok, sc->sc_awdl_tx_rate_win_fail,
-                                sc->sc_awdl_tx_rate_ups, sc->sc_awdl_tx_rate_downs, ok,
-                                IwmAwdl::maxTxRateStep(sc->sc_awdl_width, sc->sc_awdl_tx_two_ant != 0),
-                                retries);
+            if (kind == IwmAwdl::kKindDataUcast) {
+                IwmAwdl::stepTxRate(sc->sc_awdl_tx_rate_step, sc->sc_awdl_tx_rate_win_ok, sc->sc_awdl_tx_rate_win_fail,
+                                    sc->sc_awdl_tx_rate_ups, sc->sc_awdl_tx_rate_downs, ok,
+                                    IwmAwdl::maxTxRateStep(sc->sc_awdl_width, sc->sc_awdl_tx_two_ant != 0),
+                                    retries);
+            }
             break;
         }
         case IwmAwdl::kKindDataGroup:
@@ -1602,13 +1649,13 @@ iwm_awdl_publish(struct iwm_softc *sc)
         snprintf(d, sizeof(d),
                  "sync ok %u fail %u | tx-ucast ack %u noack %u otherfail %u last-fail 0x%02x to ..:%02x:%02x "
                  "last-tx %llums last-ack %llums ago | tx-group ok %u fail %u | other ok %u fail %u | "
-                 "rx-ucast-to-us %u rx-retry %u rx-ucast-other %u rx-group %u addba-req %u last-rx %llums ago",
+                 "rx-ucast-to-us %u rx-retry %u rx-ucast-other %u rx-group %u addba-req %u/%u last-rx %llums ago",
                  sc->sc_awdl_d_sync_ok, sc->sc_awdl_d_sync_fail, sc->sc_awdl_d_uc_ok, sc->sc_awdl_d_uc_noack,
                  sc->sc_awdl_d_uc_otherfail, sc->sc_awdl_d_last_uc_fail_status, sc->sc_awdl_d_last_uc_dst[0],
                  sc->sc_awdl_d_last_uc_dst[1], ago(sc->sc_awdl_d_last_uc_tx_us), ago(sc->sc_awdl_d_last_uc_ack_us),
                  sc->sc_awdl_d_gr_ok, sc->sc_awdl_d_gr_fail, sc->sc_awdl_d_other_ok, sc->sc_awdl_d_other_fail,
                  sc->sc_awdl_d_rx_uc_us, sc->sc_awdl_d_rx_retry, sc->sc_awdl_d_rx_uc_other, sc->sc_awdl_d_rx_group,
-                 sc->sc_awdl_d_rx_addba, ago(sc->sc_awdl_d_last_rx_us));
+                 sc->sc_awdl_d_rx_addba, sc->sc_awdl_d_tx_addba_decl, ago(sc->sc_awdl_d_last_rx_us));
         root->setProperty("ITLIwmAwdlDiag", d);
     }
     root->setProperty("ITLIwmAwdlRxLastChannel", (unsigned long long)sc->sc_awdl_rx_last_channel, 32);
