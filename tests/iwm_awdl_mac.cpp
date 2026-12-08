@@ -160,9 +160,9 @@ int main()
     assert((scdByteCountEntry(100, 0x12) >> 12) == 2);
 
     // AW-timed sync and tick pacing.
-    assert(!syncDue(7999, false, true));
-    assert(syncDue(8000, false, true));
-    assert(!syncDue(8000, true, true));     // data active ignores AW-timed sync
+    assert(!syncDue(kAwSyncMinGapUS - 1, false, true));
+    assert(syncDue(kAwSyncMinGapUS, false, true));
+    assert(!syncDue(kAwSyncMinGapUS, true, true));     // data active ignores AW-timed sync
     assert(!syncDue(44999, false, false));
     assert(syncDue(45000, false, false));
     assert(!syncDue(99999, true, false));
@@ -243,7 +243,12 @@ int main()
         assert(ps.minUsUntilPresentAw(t0) == 8192ULL);
         assert(ps.anyInPresentAwStart(t0 + 8192ULL + 500ULL, kAwSyncWindowUS));
         assert(ps.anyInPresentAwStart(t0 + 16384ULL + 500ULL, kAwSyncWindowUS));
-        assert(!ps.anyInPresentAwStart(t0 + 4000ULL, kAwSyncWindowUS));
+        assert(!ps.anyInPresentAwStart(t0 + 6000ULL, kAwSyncWindowUS));
+        // Per-peer AW sync dedup: serving peer 2 at t0+8692 marks peer 2 served for this AW,
+        // while peer 1 (offset 8 ms later) still triggers at t0+16884 without being starved.
+        ps.noteSyncSent(t0 + 8192ULL + 500ULL, kAwSyncWindowUS);
+        assert(!ps.anyInPresentAwStart(t0 + 8192ULL + 2000ULL, kAwSyncWindowUS));
+        assert(ps.anyInPresentAwStart(t0 + 16384ULL + 500ULL, kAwSyncWindowUS));
         // Send gate: peer present only in entry 0 (ch 6) and away on ch 149 for entries 1..15.
         {
             uint8_t sf6[128];
@@ -285,13 +290,65 @@ int main()
             // At t0 + 70000 us (entry 1, peer is on ch 161 -> Away): BOTH modes close the gate!
             assert(ps.gateClosedFor(p4, t0 + 70000ULL, &gcMulti, false));
             assert(gcMulti.awayTicks == 1);
-            // Two-channel hold ceiling is 300 ms (covers a 1-in-16 ch-6 peer's 246 ms away gap).
-            assert(ps.gateClosedFor(p4, t0 + 70000ULL + 150000ULL, &gcMulti, false));
-            assert(!ps.gateClosedFor(p4, t0 + 70000ULL + kGateTwoChanCeilingUS, &gcMulti, false));
-            assert(gcMulti.forced == 1);
+            // Sparse 1-in-16 two-channel hold covers the full 15-EAW (983 ms) away gap instead of forcing at 300 ms!
+            assert(ps.gateClosedFor(p4, t0 + 70000ULL + 350000ULL, &gcMulti, false));
+            assert(ps.gateClosedFor(p4, t0 + 70000ULL + 900000ULL, &gcMulti, false));
+            assert(gcMulti.forced == 0);
+            // Opens right when EAW 16 (entry 0, ch 149) starts at t0 + 16 * 65536 = t0 + 1048576 us (+ 1 ms margin).
+            assert(!ps.gateClosedFor(p4, t0 + 16ULL * 65536ULL + 2000ULL, &gcMulti, false));
+            // Multi-slot two-channel schedule (presentEntries >= 3) stays capped at kGateTwoChanCeilingUS (300 ms).
+            {
+                uint8_t sfMulti[128];
+                size_t nMulti = makeSyncFrame(0, 64, 161, sfMulti);
+                for (unsigned k = 0; k < 4; ++k) {
+                    sfMulti[77 + 6 + 2 * k] = 149;
+                    sfMulti[77 + 7 + 2 * k] = 124;
+                }
+                const uint8_t p5[6] = {0x02, 0, 0, 0, 0, 0x05};
+                assert(ps.noteAction(p5, sfMulti, nMulti, t0, 149));
+                GateCounters gc3{};
+                const uint64_t awayT = t0 + 4ULL * 65536ULL + 5000ULL;
+                assert(ps.gateClosedFor(p5, awayT, &gc3, false));
+                assert(!ps.gateClosedFor(p5, awayT + kGateTwoChanCeilingUS, &gc3, false));
+                assert(gc3.forced == 1);
+            }
             // Live data RX from peer overrides a stale Away entry so TCP ACKs never stall.
             ps.noteDataFrame(p4, t0 + 250000ULL);
             assert(!ps.gateClosedFor(p4, t0 + 250000ULL + 10000ULL, &gcMulti, false));
+        }
+        // IPv6 Neighbor Solicitation (ICMPv6 type 135) target MAC extraction for Ethernet and 802.11 frames.
+        {
+            uint8_t eth[14 + 40 + 24] = {};
+            // Solicited-node multicast for fe80::0011:22ff:fe33:4455 -> peer MAC 02:11:22:33:44:55
+            const uint8_t wantMac[6] = {0x02, 0x11, 0x22, 0x33, 0x44, 0x55};
+            eth[0] = 0x33; eth[1] = 0x33; eth[2] = 0xff; eth[3] = 0x33; eth[4] = 0x44; eth[5] = 0x55;
+            eth[12] = 0x86; eth[13] = 0xdd;
+            eth[14] = 0x60; eth[14 + 6] = 58; eth[14 + 7] = 255;
+            eth[14 + 40] = 135; eth[14 + 41] = 0;
+            uint8_t *tgt = eth + 14 + 40 + 8;
+            tgt[0] = 0xfe; tgt[1] = 0x80;
+            tgt[8] = 0x00; tgt[9] = 0x11; tgt[10] = 0x22;
+            tgt[11] = 0xff; tgt[12] = 0xfe;
+            tgt[13] = 0x33; tgt[14] = 0x44; tgt[15] = 0x55;
+            uint8_t got[6] = {};
+            bool isGrp = false;
+            assert(extractEthTxTarget(eth, sizeof(eth), got, &isGrp));
+            assert(isGrp && memcmp(got, wantMac, 6) == 0);
+            // 802.11 AWDL data frame layout (24-byte 802.11 + 16-byte LLC/AWDL + IPv6 at offset 40)
+            uint8_t dot11[24 + 16 + 40 + 24] = {};
+            dot11[0] = 0x08;
+            memcpy(dot11 + 4, eth, 6);
+            memcpy(dot11 + 40, eth + 14, 40 + 24);
+            memset(got, 0, sizeof(got));
+            assert(extractFrameNdpTargetMac(dot11, sizeof(dot11), got));
+            assert(memcmp(got, wantMac, 6) == 0);
+            // Non-NDP multicast (mDNS 33:33:00:00:00:fb) must NOT match.
+            eth[2] = 0x00;
+            assert(!extractEthTxTarget(eth, sizeof(eth), got, &isGrp));
+            // Unicast IPv6 Ethernet frame extracts DA directly.
+            memcpy(eth, wantMac, 6);
+            assert(extractEthTxTarget(eth, sizeof(eth), got, &isGrp));
+            assert(!isGrp && memcmp(got, wantMac, 6) == 0);
         }
         ps.clear();
         assert(ps.freshCount(t0) == 0 && ps.minUsUntilPresentAw(t0) == 0);

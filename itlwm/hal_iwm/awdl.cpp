@@ -48,9 +48,9 @@ static_assert(IwmAwdl::kRateHtNssPos == RATE_HT_MCS_NSS_POS, "HT NSS pos mismatc
 static_assert(IwmAwdl::kRateVhtNssPos == RATE_VHT_MCS_NSS_POS, "VHT NSS pos mismatch");
 
 /* Each peer's service records across its frames, one cache per sender (iwx keeps one). RX is in the gate. */
-static IwmAwdl::PeerCaches<4> iwm_awdl_service_caches;
+static IwmAwdl::PeerCaches<16> iwm_awdl_service_caches;
 /* Per-peer AWDL schedules for -itlawdlawsync. All reads, writes and clears run inside the main command gate. */
-static IwmAwdl::PeerSchedules<4> iwm_awdl_peer_schedules;
+static IwmAwdl::PeerSchedules<16> iwm_awdl_peer_schedules;
 
 /* One AWDL data frame for awdl0, with the four zero bytes after it awdl0 expects (RX is in the gate). */
 static uint8_t iwm_awdl_data_buf[2304 + 4];
@@ -70,6 +70,7 @@ extern bool itlAWDLServiceTransmit(IOEthernetController *);
 extern IOReturn itlAWDLBuildTransmit(IOEthernetController *, mbuf_t *);
 extern IOReturn itlAWDLBuildTransmit(IOEthernetController *, mbuf_t *, const uint8_t *, bool);
 extern unsigned itlAWDLTransmitQueued(IOEthernetController *);
+extern bool itlAWDLPeekTransmitHead(IOEthernetController *, uint8_t *, size_t, size_t *);
 
 /*
  * iwm_send_cmd() returns ENOSPC when the command ring's current slot is still
@@ -855,16 +856,7 @@ iwm_awdl_note_rx(struct iwm_softc *sc, mbuf_t m, int chanidx, int rssi, uint32_t
             ai.subtype == 0 ? sc->sc_awdl_p_psf++ : ai.subtype == 3 ? sc->sc_awdl_p_mif++ : sc->sc_awdl_p_other++;
             sc->sc_awdl_p_version = ai.version;
             if (ai.tlv6) sc->sc_awdl_p_tlv6++;
-            if (ai.tlv2) {
-                sc->sc_awdl_p_tlv2++;
-                /* Active peer AirDrop/Bonjour service advertisement: boost two-channel quota before TCP SYN. */
-                if (sc->sc_awdl_multi && sc->sc_awdl_active && (unsigned)chanidx == sc->sc_awdl_channel) {
-                    sc->sc_awdl_last_peer_svc_us = iwm_awdl_uptime_us();
-                    if (!sc->sc_awdl_quota_boost && !(sc->sc_flags & IWM_FLAG_SHUTDOWN) &&
-                        sc->sc_awdl_tx_enabled && sc->sc_awdl_sta_active && !sc->sc_awdl_held && !sc->sc_awdl_latched)
-                        iwm_add_task(sc, sc->sc_nswq, &sc->awdl_tx_task);
-                }
-            }
+            if (ai.tlv2) sc->sc_awdl_p_tlv2++;
             const uint16_t tag = uint16_t(frame[14] << 8 | frame[15]);
             unsigned i;
             for (i = 0; i < sc->sc_awdl_p_npeers && sc->sc_awdl_p_peers[i] != tag; i++)
@@ -916,7 +908,18 @@ iwm_awdl_note_rx(struct iwm_softc *sc, mbuf_t m, int chanidx, int rssi, uint32_t
         if (sc->sc_awdl_svcmerge && !fromOwn) {
             /* As iwx: note this frame's records, then hand up a copy with the peer's missing ones added. */
             ItlAWDL::PeerServiceCache &cache = iwm_awdl_service_caches.forPeer(frame + 10);
+            const bool hadCache = cache.valid;
+            const uint16_t prevSui = cache.sui;
+            const unsigned prevRecords = cache.records;
             cache.note(frame + 10, frame, len);
+            /* Boost two-channel quota when a peer publishes new/changed services (not unchanged bystander repeats). */
+            if (sc->sc_awdl_multi && cache.valid && cache.records > 0 &&
+                (!hadCache || cache.sui != prevSui || cache.records != prevRecords)) {
+                sc->sc_awdl_last_peer_svc_us = iwm_awdl_uptime_us();
+                if (!sc->sc_awdl_quota_boost && !(sc->sc_flags & IWM_FLAG_SHUTDOWN) &&
+                    sc->sc_awdl_tx_enabled && sc->sc_awdl_sta_active && !sc->sc_awdl_held && !sc->sc_awdl_latched)
+                    iwm_add_task(sc, sc->sc_nswq, &sc->awdl_tx_task);
+            }
             mbuf_t merged = NULL;
             if (!mbuf_getpacket(MBUF_DONTWAIT, &merged) && merged && mbuf_maxlen(merged) > len + 4) {
                 unsigned added = 0;
@@ -1117,6 +1120,8 @@ iwm_awdl_tx_one(struct iwm_softc *sc)
             sc->sc_awdl_tx_override = 0;
             if (e)
                 ieee80211_release_node(ic, ni);
+            else if (sc->sc_awdl_awsync)
+                iwm_awdl_peer_schedules.noteSyncSent(iwm_awdl_uptime_us(), IwmAwdl::kAwSyncWindowUS);
             return e ? kIOReturnError : kIOReturnSuccess;
         }, this, sc, p);
     if (err) {
@@ -1217,45 +1222,60 @@ iwm_awdl_data_pump_in_gate(struct iwm_softc *sc, bool serviceSkywalk)
     unsigned sent = 0;
     if (serviceSkywalk)
         (void)itlAWDLServiceTransmit(getController());
-    const uint8_t *holdPeer = NULL;
-    bool gateClosed = false;
     /*
-     * Gate queued unicast data TX against the peer's channel schedule:
-     * same-channel keeps Away+Doze gating; two-channel gates only on Away
-     * (capped at 300 ms so a 1-in-16 ch-6 schedule's 246 ms away gap is
-     * covered) and bypasses immediately while live data RX arrived within
-     * 80 ms so mid-transfer TCP ACKs never stall. Passing holdEverySize
-     * = gateClosed ensures cold-start TCP SYNs wait for the peer's channel-6
-     * window instead of spraying retries while the peer is off-channel.
+     * Gate each queued frame against ITS OWN target peer's schedule by peeking the
+     * head Ethernet frame (unicast DA or IPv6 Neighbor Solicitation EUI-64 target):
+     *   - Never gates against a stale previous peer or a random bystander in the room.
+     *   - Holds sparse 1-in-16 ch-6 schedules (up to 1.1 s) until the peer enters ch 6.
+     *   - Mirrors IPv6 Neighbor Solicitations as 802.11 unicast so the peer HW-ACKs them.
      */
-    if (sc->sc_awdl_gate_enabled &&
-        itlAWDLTransmitQueued(getController()) != 0) {
-        const uint64_t gateNow = iwm_awdl_uptime_us();
-        const uint8_t *target = (sc->sc_awdl_tx_peer_valid &&
-            iwm_awdl_peer_schedules.find(sc->sc_awdl_tx_peer) >= 0) ?
-            sc->sc_awdl_tx_peer : iwm_awdl_peer_schedules.mostRecentPeer(gateNow);
-        IwmAwdl::GateCounters gc{};
-        if (target && iwm_awdl_peer_schedules.gateClosedFor(target, gateNow, &gc, !sc->sc_awdl_multi)) {
-            holdPeer = target;
-            gateClosed = true;
-        }
-        sc->sc_awdl_gate_holds += gc.holds;
-        sc->sc_awdl_gate_away += gc.awayTicks;
-        sc->sc_awdl_gate_doze += gc.dozeTicks;
-        sc->sc_awdl_gate_forced += gc.forced;
-    }
     while (sc->sc_awdl_active && sc->sc_awdl_sta_active && !sc->sc_awdl_held && ic->ic_bss &&
            sc->txq[IwmAwdl::kQueue].queued < (int)IwmAwdl::kDataTxQueued) {
+        if (sc->sc_awdl_gate_enabled) {
+            uint8_t headBuf[96];
+            size_t headLen = 0;
+            uint8_t targetMac[6];
+            if (itlAWDLPeekTransmitHead(getController(), headBuf, sizeof(headBuf), &headLen) &&
+                IwmAwdl::extractEthTxTarget(headBuf, headLen, targetMac)) {
+                const uint64_t gateNow = iwm_awdl_uptime_us();
+                IwmAwdl::GateCounters gc{};
+                const bool closed = iwm_awdl_peer_schedules.gateClosedFor(targetMac, gateNow, &gc, !sc->sc_awdl_multi);
+                sc->sc_awdl_gate_holds += gc.holds;
+                sc->sc_awdl_gate_away += gc.awayTicks;
+                sc->sc_awdl_gate_doze += gc.dozeTicks;
+                sc->sc_awdl_gate_forced += gc.forced;
+                if (closed)
+                    break;
+            }
+        }
         mbuf_t m = NULL;
-        if (itlAWDLBuildTransmit(getController(), &m, holdPeer, gateClosed) != kIOReturnSuccess || !m)
+        if (itlAWDLBuildTransmit(getController(), &m) != kIOReturnSuccess || !m)
             break;
-        if (mbuf_len(m) < 24 || mbuf_next(m)) {
+        const size_t flen = mbuf_len(m);
+        if (flen < 24 || mbuf_next(m)) {
             mbuf_freem(m);
             sc->sc_awdl_data_tx_err++;
             continue;
         }
         const uint8_t *hdr = static_cast<const uint8_t *>(mbuf_data(m));
-        const IwmAwdl::FrameKind kind = IwmAwdl::classify(hdr, mbuf_len(m), false);
+        const IwmAwdl::FrameKind kind = IwmAwdl::classify(hdr, flen, false);
+        /* Build unicast mirror of ICMPv6 Neighbor Solicitation before iwm_tx() consumes m. */
+        mbuf_t ndpUc = NULL;
+        uint8_t ndpMac[6];
+        if (kind == IwmAwdl::kKindDataGroup &&
+            sc->txq[IwmAwdl::kQueue].queued + 1 < (int)IwmAwdl::kDataTxQueued &&
+            IwmAwdl::extractFrameNdpTargetMac(hdr, flen, ndpMac)) {
+            if (!mbuf_getpacket(MBUF_DONTWAIT, &ndpUc) && ndpUc && mbuf_maxlen(ndpUc) >= flen) {
+                uint8_t *dst = static_cast<uint8_t *>(mbuf_data(ndpUc));
+                memcpy(dst, hdr, flen);
+                memcpy(dst + 4, ndpMac, IEEE80211_ADDR_LEN);
+                mbuf_setlen(ndpUc, flen);
+                mbuf_pkthdr_setlen(ndpUc, flen);
+            } else if (ndpUc) {
+                mbuf_freem(ndpUc);
+                ndpUc = NULL;
+            }
+        }
         const int slot = sc->txq[IwmAwdl::kQueue].cur;
         const uint64_t txNow = iwm_awdl_uptime_us();
         sc->sc_awdl_slot_kind[slot] = kind;
@@ -1275,11 +1295,37 @@ iwm_awdl_data_pump_in_gate(struct iwm_softc *sc, bool serviceSkywalk)
             sc->sc_awdl_slot_kind[slot] = IwmAwdl::kKindNone;
             sc->sc_awdl_slot_tx_us[slot] = 0;
             ieee80211_release_node(ic, ni);
+            if (ndpUc)
+                mbuf_freem(ndpUc);
             sc->sc_awdl_data_tx_err++;
             break;
         }
         sc->sc_awdl_data_tx++;
         sent++;
+        if (ndpUc) {
+            const int ucSlot = sc->txq[IwmAwdl::kQueue].cur;
+            sc->sc_awdl_slot_kind[ucSlot] = IwmAwdl::kKindDataUcast;
+            sc->sc_awdl_slot_tx_us[ucSlot] = txNow;
+            memcpy(sc->sc_awdl_tx_peer, ndpMac, IEEE80211_ADDR_LEN);
+            sc->sc_awdl_tx_peer_valid = 1;
+            sc->sc_awdl_d_last_uc_dst[0] = ndpMac[4];
+            sc->sc_awdl_d_last_uc_dst[1] = ndpMac[5];
+            sc->sc_awdl_d_last_uc_tx_us = txNow;
+            struct ieee80211_node *ucNi = ieee80211_ref_node(ic->ic_bss);
+            sc->sc_awdl_tx_override = 1;
+            int ue = iwm_tx(sc, ndpUc, ucNi, EDCA_AC_BE);
+            sc->sc_awdl_tx_override = 0;
+            if (ue) {
+                sc->sc_awdl_slot_kind[ucSlot] = IwmAwdl::kKindNone;
+                sc->sc_awdl_slot_tx_us[ucSlot] = 0;
+                ieee80211_release_node(ic, ucNi);
+                sc->sc_awdl_data_tx_err++;
+                break;
+            }
+            sc->sc_awdl_ndp_ucast++;
+            sc->sc_awdl_data_tx++;
+            sent++;
+        }
     }
     /* Hand finished Skywalk packets back to awdl0 immediately so its ring keeps moving. */
     if (serviceSkywalk)
@@ -1522,15 +1568,16 @@ iwm_awdl_publish(struct iwm_softc *sc)
     snprintf(buf, sizeof(buf), "%s heard %u sent %u", sc->sc_awdl_awsync ? "on" : "off",
              sc->sc_awdl_awsync_heard, sc->sc_awdl_awsync_sent);
     root->setProperty("ITLIwmAwdlAwSync", buf);
-    snprintf(buf, sizeof(buf), "%s holds %u away %u doze %u forced %u", sc->sc_awdl_gate_enabled ? "on" : "off",
-             sc->sc_awdl_gate_holds, sc->sc_awdl_gate_away, sc->sc_awdl_gate_doze, sc->sc_awdl_gate_forced);
+    snprintf(buf, sizeof(buf), "%s holds %u away %u doze %u forced %u ndp-uc %u", sc->sc_awdl_gate_enabled ? "on" : "off",
+             sc->sc_awdl_gate_holds, sc->sc_awdl_gate_away, sc->sc_awdl_gate_doze, sc->sc_awdl_gate_forced,
+             sc->sc_awdl_ndp_ucast);
     root->setProperty("ITLIwmAwdlGateHold", buf);
     snprintf(buf, sizeof(buf), "notawdl %u unsupported %u malformed %u | last v 0x%02x sub %u fc1 0x%02x",
              sc->sc_awdl_rej_notawdl, sc->sc_awdl_rej_unsupported, sc->sc_awdl_rej_malformed,
              sc->sc_awdl_rej_version, sc->sc_awdl_rej_subtype, sc->sc_awdl_rej_flags);
     root->setProperty("ITLIwmAwdlRxReject", buf);
     {
-        char p[320];
+        char p[512];
         int o = snprintf(p, sizeof(p), "own %u bad %u | psf %u mif %u other %u | tlv6 %u tlv2 %u | version %u | peers %u:",
                          sc->sc_awdl_p_own, sc->sc_awdl_p_bad, sc->sc_awdl_p_psf, sc->sc_awdl_p_mif,
                          sc->sc_awdl_p_other, sc->sc_awdl_p_tlv6, sc->sc_awdl_p_tlv2, sc->sc_awdl_p_version,

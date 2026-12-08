@@ -73,9 +73,12 @@ constexpr unsigned kTxIntervalMs = 100;     /* sync interval while data flows (i
 constexpr unsigned kSyncIdleMs = 45;        /* sync interval when idle (iwx kSyncIdleIntervalUS) */
 constexpr unsigned kDataActiveMs = 1000;    /* "data flows" = data sent or received this recently */
 constexpr unsigned syncIntervalMs(bool dataActive) { return dataActive ? kTxIntervalMs : kSyncIdleMs; }
-/* -itlawdlawsync: wake for the start of each peer's AW on our channel, at most once per 8 ms (iwx). */
-constexpr uint64_t kAwSyncWindowUS = 2000;
-constexpr uint64_t kAwSyncMinGapUS = 8000;
+/* -itlawdlawsync: wake for the start of each peer's AW on our channel.
+ * 5 ms window tolerates macOS timer/workloop jitter; 4 ms global / 12 ms per-peer
+ * gaps prevent bystanders on offset AW clocks from starving another peer's AW start. */
+constexpr uint64_t kAwSyncWindowUS = 5000;
+constexpr uint64_t kAwSyncMinGapUS = 4000;
+constexpr uint64_t kAwSyncPeerMinGapUS = 12000;
 /* Keep queue 2 strictly below IWM_FRAME_LIMIT (64) so SCD window/frame limit is never exceeded. */
 constexpr unsigned kTxMaxQueued = 56;       /* sync frames still go out above the data cap */
 
@@ -426,8 +429,71 @@ constexpr uint64_t kGateAwWindowUS = 4000;
 constexpr uint64_t kGateAwakeUS = 100000;
 /* Peer actively sent us data this recently -> proven present on our channel right now. */
 constexpr uint64_t kGateLiveDataRxUS = 80000;
-/* Two-channel hold ceiling covers a full 15-slot (246 ms) away period of a 1-in-16 ch-6 schedule. */
+/* Two-channel hold ceiling for multi-slot schedules (e.g. ch 149: 1-2 EAW away gaps). */
 constexpr uint64_t kGateTwoChanCeilingUS = 300000;
+/* Sparse two-channel ceiling (1-in-16 or 2-in-16 ch-6 schedule: 15 EAWs = 983.04 ms away). */
+constexpr uint64_t kGateSparseTwoChanCeilingUS = 1100000;
+
+/*
+ * Extract the 48-bit peer MAC from an IPv6 Neighbor Solicitation (ICMPv6 type 135)
+ * targeting a link-local EUI-64 AWDL address (fe80::XXYY:ZZff:feAA:BBCC).
+ */
+inline bool extractIpv6NdpTargetMac(const uint8_t *ip, size_t ipLen, const uint8_t dstMac[6], uint8_t out[6])
+{
+    if (!ip || !dstMac || !out || ipLen < 40 + 24)
+        return false;
+    if (dstMac[0] != 0x33 || dstMac[1] != 0x33 || dstMac[2] != 0xff)
+        return false;
+    if ((ip[0] >> 4) != 6 || ip[6] != 58 || ip[7] != 255)
+        return false;
+    const uint8_t *icmp = ip + 40;
+    if (icmp[0] != 135 || icmp[1] != 0)
+        return false;
+    const uint8_t *tgt = icmp + 8;
+    if (tgt[0] != 0xfe || tgt[1] != 0x80 ||
+        tgt[2] || tgt[3] || tgt[4] || tgt[5] || tgt[6] || tgt[7] ||
+        tgt[11] != 0xff || tgt[12] != 0xfe)
+        return false;
+    const uint8_t mac[6] = {
+        uint8_t(tgt[8] ^ 0x02), tgt[9], tgt[10], tgt[13], tgt[14], tgt[15]
+    };
+    if ((mac[0] & 1) || mac[3] != dstMac[3] || mac[4] != dstMac[4] || mac[5] != dstMac[5])
+        return false;
+    memcpy(out, mac, 6);
+    return true;
+}
+
+/* Target peer MAC of a queued AWDL Ethernet frame: unicast DA or ICMPv6 NS EUI-64 target. */
+inline bool extractEthTxTarget(const uint8_t *eth, size_t len, uint8_t out[6], bool *isGroup = nullptr)
+{
+    if (!eth || !out || len < 14 + 40 || eth[12] != 0x86 || eth[13] != 0xdd)
+        return false;
+    if (!(eth[0] & 1)) {
+        bool nonzero = false;
+        for (unsigned i = 0; i < 6; ++i)
+            nonzero |= eth[i] != 0;
+        if (!nonzero)
+            return false;
+        memcpy(out, eth, 6);
+        if (isGroup)
+            *isGroup = false;
+        return true;
+    }
+    if (extractIpv6NdpTargetMac(eth + 14, len - 14, eth, out)) {
+        if (isGroup)
+            *isGroup = true;
+        return true;
+    }
+    return false;
+}
+
+/* Target peer MAC of an 802.11 AWDL group data frame carrying an ICMPv6 Neighbor Solicitation. */
+inline bool extractFrameNdpTargetMac(const uint8_t *frame, size_t len, uint8_t out[6])
+{
+    if (!frame || !out || len < 24 + 16 + 40 + 24 || frame[0] != 0x08)
+        return false;
+    return extractIpv6NdpTargetMac(frame + 40, len - 40, frame + 4, out);
+}
 
 struct GateCounters {
     uint32_t holds, awayTicks, dozeTicks, forced;
@@ -441,6 +507,7 @@ struct PeerSchedules {
         uint32_t lastUse;
         uint64_t lastRxUS;
         uint64_t lastDataRxUS;
+        uint64_t lastAwSyncUS;
         uint64_t gateSinceUS;
         uint64_t gateLimitUS;
         uint8_t gateKind;
@@ -456,6 +523,7 @@ struct PeerSchedules {
             entries[i].lastUse = 0;
             entries[i].lastRxUS = 0;
             entries[i].lastDataRxUS = 0;
+            entries[i].lastAwSyncUS = 0;
             entries[i].gateSinceUS = 0;
             entries[i].gateLimitUS = 0;
             entries[i].gateKind = 0;
@@ -496,6 +564,7 @@ struct PeerSchedules {
         entries[victim].lastUse = clock;
         entries[victim].lastRxUS = 0;
         entries[victim].lastDataRxUS = 0;
+        entries[victim].lastAwSyncUS = 0;
         entries[victim].gateSinceUS = 0;
         entries[victim].gateLimitUS = 0;
         entries[victim].gateKind = 0;
@@ -582,10 +651,21 @@ struct PeerSchedules {
                 c->holds++;
             e.gateSinceUS = nowUS;
             e.gateKind = kind;
-            uint64_t lim = gate == ItlAWDL::PeerSchedule::SendGate::Away ?
-                e.sched.pauseLimitUS(nowUS) : e.sched.awUS() + 2000;
-            if (!allowDoze && lim > kGateTwoChanCeilingUS)
-                lim = kGateTwoChanCeilingUS;
+            uint64_t lim;
+            if (gate == ItlAWDL::PeerSchedule::SendGate::Away) {
+                if (!allowDoze && e.sched.presentEntries() >= 1 && e.sched.presentEntries() <= 2) {
+                    const uint64_t until = e.sched.usUntilPresentAw(nowUS, true);
+                    lim = until ? (until + ItlAWDL::kPeerResumeLateUS + 2000) : kGateTwoChanCeilingUS;
+                    if (lim > kGateSparseTwoChanCeilingUS)
+                        lim = kGateSparseTwoChanCeilingUS;
+                } else {
+                    lim = e.sched.pauseLimitUS(nowUS);
+                    if (!allowDoze && lim > kGateTwoChanCeilingUS)
+                        lim = kGateTwoChanCeilingUS;
+                }
+            } else {
+                lim = e.sched.awUS() + 2000;
+            }
             e.gateLimitUS = lim;
         }
         if (nowUS - e.gateSinceUS < e.gateLimitUS) {
@@ -603,10 +683,24 @@ struct PeerSchedules {
 
     bool anyInPresentAwStart(uint64_t nowUS, uint64_t windowUS) const
     {
-        for (unsigned i = 0; i < N; i++)
-            if (entries[i].used && entries[i].sched.inPresentAwStart(nowUS, windowUS, true))
-                return true;
+        for (unsigned i = 0; i < N; i++) {
+            const Entry &e = entries[i];
+            if (!e.used || !e.sched.inPresentAwStart(nowUS, windowUS, true))
+                continue;
+            if (e.lastAwSyncUS && nowUS >= e.lastAwSyncUS && nowUS - e.lastAwSyncUS < kAwSyncPeerMinGapUS)
+                continue;
+            return true;
+        }
         return false;
+    }
+
+    void noteSyncSent(uint64_t nowUS, uint64_t windowUS)
+    {
+        for (unsigned i = 0; i < N; i++) {
+            Entry &e = entries[i];
+            if (e.used && e.sched.inPresentAwStart(nowUS, windowUS, true))
+                e.lastAwSyncUS = nowUS;
+        }
     }
 
     uint64_t minUsUntilPresentAw(uint64_t nowUS) const

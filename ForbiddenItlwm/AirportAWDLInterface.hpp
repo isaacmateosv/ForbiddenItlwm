@@ -28,6 +28,8 @@ public:
     bool hasMasterIndication() const { return masterIndicationLength != 0; }
     // Under the shared gate. Converts the oldest queued frame into a caller-owned buffer.
     bool popTransmit(uint8_t *, size_t, size_t *, const uint8_t *holdPayloadFor, bool holdEverySize = false);
+    // Under the shared gate. Copies the head queued Ethernet frame prefix without popping it.
+    bool peekTransmitHead(uint8_t *, size_t, size_t *) const;
     // Frames macOS has queued that the driver hasn't taken yet.
     unsigned queuedTransmit() const { return transmitQueued; }
     unsigned heldShortTransmit() const { return transmitHeldShort; }

@@ -708,10 +708,10 @@ struct iwm_softc {
     uint32_t sc_awdl_p_psf, sc_awdl_p_mif, sc_awdl_p_other, sc_awdl_p_bad, sc_awdl_p_tlv6, sc_awdl_p_tlv2;
     uint32_t sc_awdl_p_own;
     uint8_t sc_awdl_p_version;
-    uint16_t sc_awdl_p_peers[8];
-    uint32_t sc_awdl_p_peer_frames[8], sc_awdl_p_peer_tlv2[8];
+    uint16_t sc_awdl_p_peers[16];
+    uint32_t sc_awdl_p_peer_frames[16], sc_awdl_p_peer_tlv2[16];
     unsigned sc_awdl_p_npeers;
-    uint32_t sc_awdl_p_peer_rej[8];
+    uint32_t sc_awdl_p_peer_rej[16];
     /* Action frames awdl0's parser (ItlAWDL::parseAction) would refuse; no longer forwarded. */
     uint32_t sc_awdl_rej_notawdl, sc_awdl_rej_unsupported, sc_awdl_rej_malformed;
     uint8_t sc_awdl_rej_version, sc_awdl_rej_subtype, sc_awdl_rej_flags;
@@ -725,6 +725,7 @@ struct iwm_softc {
     uint8_t sc_awdl_tx_peer[IEEE80211_ADDR_LEN];
     int sc_awdl_tx_peer_valid;
     uint32_t sc_awdl_gate_holds, sc_awdl_gate_away, sc_awdl_gate_doze, sc_awdl_gate_forced;
+    uint32_t sc_awdl_ndp_ucast;
 
 	int sc_intmask;
 	int sc_flags;

@@ -630,6 +630,17 @@ bool ItlAWDLInterface::popTransmit(uint8_t *output, size_t available, size_t *wr
     return false;
 }
 
+bool ItlAWDLInterface::peekTransmitHead(uint8_t *output, size_t capacity, size_t *written) const
+{
+    if (!transmitQueued || !transmitFrames || !output || !written || !capacity)
+        return false;
+    const auto &frame = transmitFrames[transmitHead];
+    const size_t n = frame.length < capacity ? frame.length : capacity;
+    memcpy(output, frame.bytes, n);
+    *written = n;
+    return true;
+}
+
 bool ItlAWDLInterface::serviceTransmit()
 {
     for (unsigned batch = 0; batch < 4 && transmitDoneCount; ++batch) {
@@ -1319,6 +1330,12 @@ unsigned itlAWDLTransmitQueued(IOEthernetController *owner)
     return controller ? controller->queuedAWDLTransmit() : 0;
 }
 
+bool itlAWDLPeekTransmitHead(IOEthernetController *owner, uint8_t *out, size_t capacity, size_t *written)
+{
+    auto *controller = OSDynamicCast(AirportItlwm, owner);
+    return controller && controller->peekAWDLTransmitHead(out, capacity, written);
+}
+
 bool itlAWDLServiceTransmit(IOEthernetController *owner)
 {
     auto *controller = OSDynamicCast(AirportItlwm, owner);
@@ -1361,6 +1378,13 @@ unsigned AirportItlwm::heldShortAWDLTransmit()
     if (!_fWorkloop || !_fWorkloop->inGate() || !awdlManagementInputEnabled || !fAWDLInterface)
         return 0;
     return static_cast<ItlAWDLInterface *>(fAWDLInterface)->heldShortTransmit();
+}
+
+bool AirportItlwm::peekAWDLTransmitHead(uint8_t *out, size_t capacity, size_t *written)
+{
+    if (!_fWorkloop || !_fWorkloop->inGate() || !awdlManagementInputEnabled || !fAWDLInterface)
+        return false;
+    return static_cast<ItlAWDLInterface *>(fAWDLInterface)->peekTransmitHead(out, capacity, written);
 }
 
 bool AirportItlwm::serviceAWDLTransmit()
