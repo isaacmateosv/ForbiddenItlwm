@@ -681,10 +681,11 @@ struct iwm_softc {
     uint32_t sc_awdl_rx_rate[6];        /* IwmAwdl::RxRateBucket counts for AWDL data RX */
     /* Diagnostics: queue-2 frame kind per ring slot (IwmAwdl::FrameKind), completions per kind. */
     uint8_t sc_awdl_slot_kind[IWM_TX_RING_COUNT];
+    uint8_t sc_awdl_slot_peer[IWM_TX_RING_COUNT][IEEE80211_ADDR_LEN];
     uint64_t sc_awdl_slot_tx_us[IWM_TX_RING_COUNT];
     uint32_t sc_awdl_d_sync_ok, sc_awdl_d_sync_fail;
     uint32_t sc_awdl_d_uc_ok, sc_awdl_d_uc_noack, sc_awdl_d_uc_otherfail;
-    uint32_t sc_awdl_d_uc_retried, sc_awdl_d_uc_retry_sum;
+    uint32_t sc_awdl_d_uc_retried, sc_awdl_d_uc_retry_sum, sc_awdl_d_uc_bt_kills;
     uint64_t sc_awdl_d_uc_air_us, sc_awdl_d_uc_flight_us;
     uint32_t sc_awdl_d_uc_air_max_us, sc_awdl_d_uc_flight_max_us;
     uint32_t sc_awdl_d_gr_ok, sc_awdl_d_gr_fail, sc_awdl_d_other_ok, sc_awdl_d_other_fail;

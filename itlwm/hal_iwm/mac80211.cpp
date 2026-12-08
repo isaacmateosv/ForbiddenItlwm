@@ -1449,7 +1449,7 @@ iwm_rx_tx_cmd_single(struct iwm_softc *sc, struct iwm_tx_resp *tx_resp,
 
             if (qid == IWM_DQA_INJECT_MONITOR_QUEUE && sc->sc_ic.ic_opmode != IEEE80211_M_MONITOR) {
                 /* The AWDL listener's frames: counted, never fed to the station's rate scaling. */
-                iwm_awdl_tx_done(sc, status, ring->tail, tx_resp->failure_frame,
+                iwm_awdl_tx_done(sc, status, ring->tail, tx_resp->failure_frame, tx_resp->bt_kill_count,
                                  le16toh(tx_resp->wireless_media_time));
                 iwm_reset_sched(sc, ring->qid, ring->tail, IWM_MONITOR_STA_ID);
             } else {

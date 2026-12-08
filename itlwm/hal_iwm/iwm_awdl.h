@@ -107,6 +107,17 @@ constexpr uint8_t pickTxAnt(uint8_t valid, bool availA, bool availB)
         (valid & 1) ? 1 : (valid & 2) ? 2 : 0;
 }
 
+/*
+ * Two-antenna (2SS MIMO) AWDL TX is restricted to 5 GHz (> 14). On 2.4 GHz (ch 6)
+ * Intel 8265 shares Antenna B with Bluetooth while BTLE AirDrop scans are active,
+ * and fixed-rate 2SS without HW rate fallback fails repeatedly under BT contention;
+ * 1SS on Antenna A (up to HT20 MCS 7 SGI, 72.2 Mbps) stays completely BT-antenna-free.
+ */
+constexpr bool allowTwoAntTx(unsigned channel, uint8_t validAnt, bool availA, bool availB)
+{
+    return channel > 14 && (validAnt & 3) == 3 && availA && availB;
+}
+
 /* rate_n_flags for OFDM 6 Mbit/s (PLCP 13) on the chosen chain: no CCK, HT or VHT bit, either band. */
 constexpr uint32_t ofdm6RateNFlags(uint8_t ant, unsigned antPos)
 {
@@ -319,16 +330,18 @@ constexpr const char *txRateLabel(unsigned step)
     }
 }
 
-/* Frames needing >= this many HW retries at fixed non-fallback rate count as degraded. */
+/* Frames needing >= this many HW retries or >= 2.5 ms air time (firmware VER_3 leaves failure_frame=0
+ * when STA_RATE is off) count as degraded for rate stepping. */
 constexpr uint8_t kTxRateHeavyRetries = 3;
+constexpr uint16_t kTxHeavyAirUS = 2500;
 
 inline void stepTxRate(uint8_t &step, uint32_t &winOk, uint32_t &winFail,
                        uint32_t &ups, uint32_t &downs, bool ok, unsigned maxStep,
-                       uint8_t retries = 0)
+                       uint8_t retries = 0, uint16_t mediaTimeUS = 0)
 {
     if (step > maxStep)
         step = uint8_t(maxStep);
-    if (ok && retries < kTxRateHeavyRetries)
+    if (ok && retries < kTxRateHeavyRetries && mediaTimeUS < kTxHeavyAirUS)
         winOk++;
     else
         winFail++;
@@ -350,8 +363,8 @@ inline void stepTxRate(uint8_t &step, uint32_t &winOk, uint32_t &winFail,
 constexpr unsigned kActivePumpTickMs = 1;
 constexpr unsigned kDataTickMs = 2;
 constexpr unsigned kIdleTickMs = 20;
-constexpr unsigned kDataTxQueued = 52;      /* strictly below kTxMaxQueued (56) and IWM_FRAME_LIMIT (64) */
-constexpr unsigned kDataTxRefillMark = 36;  /* refill queue 2 immediately in-gate once ring drops here */
+constexpr unsigned kDataTxQueued = 20;      /* caps queue-2 bufferbloat (~29 KB) while saturating 72..585 Mbps */
+constexpr unsigned kDataTxRefillMark = 12;  /* refill queue 2 immediately in-gate once ring drops here */
 
 constexpr unsigned nextTickMs(bool dataActive, bool awSyncOn, uint64_t untilAwUS, bool immediateWork = false)
 {
@@ -493,10 +506,10 @@ struct PeerCaches {
  */
 constexpr uint64_t kGateAwWindowUS = 4000;
 constexpr uint64_t kGateAwakeUS = 100000;
-/* Peer actively sent us data this recently -> proven present on our channel right now. */
-constexpr uint64_t kGateLiveDataRxUS = 500000;
-/* Two-channel hold ceiling for multi-slot schedules (covers up to 6-EAW away gaps on ch 6/149). */
-constexpr uint64_t kGateTwoChanCeilingUS = 450000;
+/* Peer actively exchanged data or HW-ACKed our unicast frames this recently -> active Data session on our channel. */
+constexpr uint64_t kGateLiveDataRxUS = 2500000;
+/* Two-channel hold ceiling for multi-slot idle discovery schedules (kept below TCP 375 ms SYN RTO). */
+constexpr uint64_t kGateTwoChanCeilingUS = 200000;
 /* Sparse two-channel ceiling (1-in-16 or 2-in-16 ch-6 schedule: 15 EAWs = 983.04 ms away). */
 constexpr uint64_t kGateSparseTwoChanCeilingUS = 1100000;
 
@@ -574,6 +587,7 @@ struct PeerSchedules {
         uint32_t lastUse;
         uint64_t lastRxUS;
         uint64_t lastDataRxUS;
+        uint64_t lastTxAckUS;
         uint64_t lastAwSyncUS;
         uint64_t gateSinceUS;
         uint64_t gateLimitUS;
@@ -590,6 +604,7 @@ struct PeerSchedules {
             entries[i].lastUse = 0;
             entries[i].lastRxUS = 0;
             entries[i].lastDataRxUS = 0;
+            entries[i].lastTxAckUS = 0;
             entries[i].lastAwSyncUS = 0;
             entries[i].gateSinceUS = 0;
             entries[i].gateLimitUS = 0;
@@ -631,6 +646,7 @@ struct PeerSchedules {
         entries[victim].lastUse = clock;
         entries[victim].lastRxUS = 0;
         entries[victim].lastDataRxUS = 0;
+        entries[victim].lastTxAckUS = 0;
         entries[victim].lastAwSyncUS = 0;
         entries[victim].gateSinceUS = 0;
         entries[victim].gateLimitUS = 0;
@@ -672,6 +688,15 @@ struct PeerSchedules {
         }
     }
 
+    void noteTxAck(const uint8_t peer[6], uint64_t nowUS)
+    {
+        if (!peer)
+            return;
+        const int idx = find(peer);
+        if (idx >= 0)
+            entries[idx].lastTxAckUS = nowUS;
+    }
+
     const uint8_t *mostRecentPeer(uint64_t nowUS) const
     {
         const Entry *best = nullptr;
@@ -703,8 +728,9 @@ struct PeerSchedules {
             e.gateKind = 0;
             return false;
         }
-        /* Peer is actively streaming data to us on our channel right now: never stall replies. */
-        if (timeWithinUS(nowUS, e.lastDataRxUS, kGateLiveDataRxUS)) {
+        /* Peer is actively exchanging data or HW-ACKing our frames on our channel: never stall mid-transfer. */
+        if (timeWithinUS(nowUS, e.lastDataRxUS, kGateLiveDataRxUS) ||
+            timeWithinUS(nowUS, e.lastTxAckUS, kGateLiveDataRxUS)) {
             e.gateSinceUS = 0;
             e.gateKind = 0;
             return false;

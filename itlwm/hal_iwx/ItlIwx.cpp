@@ -5847,6 +5847,7 @@ extern unsigned itlIwmAwdlChannel;
 extern unsigned itlIwmAwdlWidth;
 unsigned itlAWDLFixedChannel() { return itlIwmAwdlChannel ? itlIwmAwdlChannel : awdlFixedChannel; }
 bool itlAWDLForce20MHz() { return itlIwmAwdlChannel != 0 && itlIwmAwdlWidth == 20; }
+bool itlAWDLForce1SS() { return itlIwmAwdlChannel != 0 && itlIwmAwdlChannel <= 14; }
 static bool awdlSyncProbe;
 static bool awdlSyncTrain;
 static bool awdlFastProbe;

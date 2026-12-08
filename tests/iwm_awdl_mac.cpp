@@ -296,7 +296,7 @@ int main()
             assert(gcMulti.forced == 0);
             // Opens right when EAW 16 (entry 0, ch 149) starts at t0 + 16 * 65536 = t0 + 1048576 us (+ 1 ms margin).
             assert(!ps.gateClosedFor(p4, t0 + 16ULL * 65536ULL + 2000ULL, &gcMulti, false));
-            // Multi-slot two-channel schedule (presentEntries >= 3) stays capped at kGateTwoChanCeilingUS (450 ms).
+            // Multi-slot two-channel schedule (presentEntries >= 3) stays capped at kGateTwoChanCeilingUS (200 ms).
             {
                 uint8_t sfMulti[128];
                 size_t nMulti = makeSyncFrame(0, 64, 161, sfMulti);
@@ -309,14 +309,17 @@ int main()
                 GateCounters gc3{};
                 const uint64_t awayT = t0 + 4ULL * 65536ULL + 5000ULL;
                 assert(ps.gateClosedFor(p5, awayT, &gc3, false));
-                assert(ps.gateClosedFor(p5, awayT + 350000ULL, &gc3, false));
+                assert(ps.gateClosedFor(p5, awayT + 150000ULL, &gc3, false));
                 assert(!ps.gateClosedFor(p5, awayT + kGateTwoChanCeilingUS, &gc3, false));
                 assert(gc3.forced == 1);
+                // Live HW TX ACK keeps the gate open for 2.5 s so mid-transfer bursts never stall.
+                ps.noteTxAck(p5, awayT + 300000ULL);
+                assert(!ps.gateClosedFor(p5, awayT + 300000ULL + 1500000ULL, &gc3, false));
             }
-            // Live data RX from peer overrides a stale Away entry so TCP ACKs never stall (up to 500 ms).
+            // Live data RX from peer overrides a stale Away entry so TCP ACKs never stall (up to 2.5 s).
             ps.noteDataFrame(p4, t0 + 250000ULL);
             assert(!ps.gateClosedFor(p4, t0 + 250000ULL + 10000ULL, &gcMulti, false));
-            assert(!ps.gateClosedFor(p4, t0 + 250000ULL + 300000ULL, &gcMulti, false));
+            assert(!ps.gateClosedFor(p4, t0 + 250000ULL + 1500000ULL, &gcMulti, false));
             // A peer heard on our channel whose TLV 18 has 0 entries on our channel must NEVER be gated.
             {
                 uint8_t sfZero[128];
@@ -415,7 +418,13 @@ int main()
         assert(!cmdSlotOrphaned(true, false, 255, 256, 10000000ULL, 1000000ULL));
         assert(!cmdSlotOrphaned(true, false, 1, 256, 5999999ULL, 1000000ULL));
         assert(!cmdSlotOrphaned(true, false, 1, 256, 10000000ULL, 0));
-        // Retry-aware adaptive TX rate ladder: heavy retries (>= 3) or > 10% loss step down;
+        // 2SS MIMO restricted to 5 GHz (> 14); 2.4 GHz (ch 6) stays 1SS on BT-free Antenna A.
+        assert(!allowTwoAntTx(6, 3, true, true));
+        assert(!allowTwoAntTx(11, 3, true, true));
+        assert(allowTwoAntTx(44, 3, true, true));
+        assert(allowTwoAntTx(149, 3, true, true));
+        assert(!allowTwoAntTx(149, 1, true, true));
+        // Retry-aware adaptive TX rate ladder: heavy retries (>= 3) or >= 2.5 ms air time or > 10% loss step down;
         // short unicast control frames (<= 256 B) always stay on robust 1SS OFDM 24 Mbit/s.
         static_assert(kDataTxRefillMark < kDataTxQueued && kDataTxQueued < kTxMaxQueued && kTxMaxQueued < 64,
                       "queue 2 watermarks must stay strictly below IWM_FRAME_LIMIT");
@@ -457,8 +466,11 @@ int main()
             stepTxRate(rStep, rOk, rFail, rUps, rDowns, true, 6, i < 4 ? 3 : 0); // 4/32 = 12.5% (> 10%) steps down
         assert(rStep == 5 && rDowns == 1);
         for (unsigned i = 0; i < kTxRateWindow; ++i)
-            stepTxRate(rStep, rOk, rFail, rUps, rDowns, true, 6, 2); // <= 2 retries stays healthy & steps up
-        assert(rStep == 6 && rUps == 1);
+            stepTxRate(rStep, rOk, rFail, rUps, rDowns, true, 6, 0, i < 4 ? 2600 : 300); // heavy air time steps down too
+        assert(rStep == 4 && rDowns == 2);
+        for (unsigned i = 0; i < kTxRateWindow; ++i)
+            stepTxRate(rStep, rOk, rFail, rUps, rDowns, true, 6, 2, 300); // healthy frames step back up
+        assert(rStep == 5 && rUps == 1);
     }
 
     // Per-peer service caches: two peers alternating keep their own records.

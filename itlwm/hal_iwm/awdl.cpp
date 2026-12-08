@@ -48,9 +48,9 @@ static_assert(IwmAwdl::kRateHtNssPos == RATE_HT_MCS_NSS_POS, "HT NSS pos mismatc
 static_assert(IwmAwdl::kRateVhtNssPos == RATE_VHT_MCS_NSS_POS, "VHT NSS pos mismatch");
 
 /* Each peer's service records across its frames, one cache per sender (iwx keeps one). RX is in the gate. */
-static IwmAwdl::PeerCaches<16> iwm_awdl_service_caches;
+static IwmAwdl::PeerCaches<32> iwm_awdl_service_caches;
 /* Per-peer AWDL schedules for -itlawdlawsync. All reads, writes and clears run inside the main command gate. */
-static IwmAwdl::PeerSchedules<16> iwm_awdl_peer_schedules;
+static IwmAwdl::PeerSchedules<32> iwm_awdl_peer_schedules;
 
 /* One AWDL data frame for awdl0, with the four zero bytes after it awdl0 expects (RX is in the gate). */
 static uint8_t iwm_awdl_data_buf[2304 + 4];
@@ -1256,7 +1256,7 @@ iwm_awdl_data_pump_in_gate(struct iwm_softc *sc, bool serviceSkywalk)
     const bool availA = iwm_coex_is_ant_avail(sc, 1);
     const bool availB = iwm_coex_is_ant_avail(sc, 2);
     sc->sc_awdl_tx_ant = IwmAwdl::pickTxAnt(validAnt, availA, availB);
-    sc->sc_awdl_tx_two_ant = ((validAnt & 3) == 3 && availA && availB) ? 1 : 0;
+    sc->sc_awdl_tx_two_ant = IwmAwdl::allowTwoAntTx(sc->sc_awdl_channel, validAnt, availA, availB) ? 1 : 0;
     if (!sc->sc_awdl_tx_ant)
         return 0;
     unsigned sent = 0;
@@ -1325,6 +1325,7 @@ iwm_awdl_data_pump_in_gate(struct iwm_softc *sc, bool serviceSkywalk)
         sc->sc_awdl_slot_kind[slot] = kind;
         sc->sc_awdl_slot_tx_us[slot] = txNow;
         if (isUcastData) {
+            memcpy(sc->sc_awdl_slot_peer[slot], hdr + 4, IEEE80211_ADDR_LEN);
             memcpy(sc->sc_awdl_tx_peer, hdr + 4, IEEE80211_ADDR_LEN);
             sc->sc_awdl_tx_peer_valid = 1;
             sc->sc_awdl_d_last_uc_dst[0] = hdr[8];
@@ -1350,6 +1351,7 @@ iwm_awdl_data_pump_in_gate(struct iwm_softc *sc, bool serviceSkywalk)
             const int ucSlot = sc->txq[IwmAwdl::kQueue].cur;
             sc->sc_awdl_slot_kind[ucSlot] = IwmAwdl::kKindDataUcastShort;
             sc->sc_awdl_slot_tx_us[ucSlot] = txNow;
+            memcpy(sc->sc_awdl_slot_peer[ucSlot], ndpMac, IEEE80211_ADDR_LEN);
             memcpy(sc->sc_awdl_tx_peer, ndpMac, IEEE80211_ADDR_LEN);
             sc->sc_awdl_tx_peer_valid = 1;
             sc->sc_awdl_d_last_uc_dst[0] = ndpMac[4];
@@ -1439,11 +1441,17 @@ iwm_awdl_tx_fill(struct iwm_softc *sc, struct iwm_tx_cmd *tx, const struct ieee8
 
 /* TX completion on queue 2, counted per frame kind (the slot was tagged before iwm_tx()). */
 void ItlIwm::
-iwm_awdl_tx_done(struct iwm_softc *sc, uint32_t status, int slot, uint8_t retries, uint16_t media_time_us)
+iwm_awdl_tx_done(struct iwm_softc *sc, uint32_t status, int slot, uint8_t retries, uint8_t bt_kills,
+                 uint16_t media_time_us)
 {
     const bool ok = IwmAwdl::txAcked(status);
     const uint8_t kind = (slot >= 0 && slot < IWM_TX_RING_COUNT) ? sc->sc_awdl_slot_kind[slot] : 0;
     const uint64_t txUS = (slot >= 0 && slot < IWM_TX_RING_COUNT) ? sc->sc_awdl_slot_tx_us[slot] : 0;
+    uint8_t slotPeer[IEEE80211_ADDR_LEN] = {};
+    const bool hasPeer = (slot >= 0 && slot < IWM_TX_RING_COUNT) &&
+        (kind == IwmAwdl::kKindDataUcast || kind == IwmAwdl::kKindDataUcastShort);
+    if (hasPeer)
+        memcpy(slotPeer, sc->sc_awdl_slot_peer[slot], IEEE80211_ADDR_LEN);
     if (slot >= 0 && slot < IWM_TX_RING_COUNT) {
         sc->sc_awdl_slot_kind[slot] = IwmAwdl::kKindNone;
         sc->sc_awdl_slot_tx_us[slot] = 0;
@@ -1462,14 +1470,18 @@ iwm_awdl_tx_done(struct iwm_softc *sc, uint32_t status, int slot, uint8_t retrie
             if (ok) {
                 sc->sc_awdl_d_uc_ok++;
                 sc->sc_awdl_d_last_uc_ack_us = now;
+                if (hasPeer && sc->sc_awdl_awsync)
+                    iwm_awdl_peer_schedules.noteTxAck(slotPeer, now);
             } else {
                 IwmAwdl::txNoAck(status) ? sc->sc_awdl_d_uc_noack++ : sc->sc_awdl_d_uc_otherfail++;
                 sc->sc_awdl_d_last_uc_fail_status = status & 0xff;
             }
-            if (retries) {
+            if (retries || media_time_us >= IwmAwdl::kTxHeavyAirUS) {
                 sc->sc_awdl_d_uc_retried++;
-                sc->sc_awdl_d_uc_retry_sum += retries;
+                sc->sc_awdl_d_uc_retry_sum += retries ? retries : 1u;
             }
+            if (bt_kills)
+                sc->sc_awdl_d_uc_bt_kills += bt_kills;
             sc->sc_awdl_d_uc_air_us += media_time_us;
             if (media_time_us > sc->sc_awdl_d_uc_air_max_us)
                 sc->sc_awdl_d_uc_air_max_us = media_time_us;
@@ -1483,7 +1495,7 @@ iwm_awdl_tx_done(struct iwm_softc *sc, uint32_t status, int slot, uint8_t retrie
                 IwmAwdl::stepTxRate(sc->sc_awdl_tx_rate_step, sc->sc_awdl_tx_rate_win_ok, sc->sc_awdl_tx_rate_win_fail,
                                     sc->sc_awdl_tx_rate_ups, sc->sc_awdl_tx_rate_downs, ok,
                                     IwmAwdl::maxTxRateStep(sc->sc_awdl_width, sc->sc_awdl_tx_two_ant != 0),
-                                    retries);
+                                    retries, media_time_us);
             }
             break;
         }
@@ -1606,8 +1618,8 @@ iwm_awdl_publish(struct iwm_softc *sc)
         const unsigned long long avgFlight = ucTot ? (unsigned long long)(sc->sc_awdl_d_uc_flight_us / ucTot) : 0ULL;
         char pbuf[160];
         snprintf(pbuf, sizeof(pbuf),
-                 "ucast %u retried %u retries %u avg-air %lluus max-air %uus avg-flight %lluus max-flight %uus",
-                 ucTot, sc->sc_awdl_d_uc_retried, sc->sc_awdl_d_uc_retry_sum,
+                 "ucast %u retried %u retries %u bt-kill %u avg-air %lluus max-air %uus avg-flight %lluus max-flight %uus",
+                 ucTot, sc->sc_awdl_d_uc_retried, sc->sc_awdl_d_uc_retry_sum, sc->sc_awdl_d_uc_bt_kills,
                  avgAir, sc->sc_awdl_d_uc_air_max_us, avgFlight, sc->sc_awdl_d_uc_flight_max_us);
         root->setProperty("ITLIwmAwdlTxPerf", pbuf);
     }

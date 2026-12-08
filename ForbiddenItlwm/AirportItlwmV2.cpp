@@ -217,6 +217,7 @@ void ItlAWDLInterface::storeMasterIndication(const apple80211_awdl_oob_request *
 extern unsigned itlAWDLFixedChannel();
 extern unsigned itlAWDLChannelClass();
 extern bool itlAWDLForce20MHz();
+extern bool itlAWDLForce1SS();
 extern bool itlAWDLBuildAllowed();
 extern const char *itlAWDLBuildStatus();
 // The card's own spatial streams, from the HAL's MCS set: MCS 8-15 exists only with MIMO enabled and
@@ -240,7 +241,7 @@ static bool itlAWDLTwoStreams()
         cached = itlAWDLBuildAllowed() && PE_parse_boot_argn("-itlawdlcaps", &dummy, sizeof(dummy)) &&
             !PE_parse_boot_argn("-itlawdlcapshtonly", &dummy, sizeof(dummy)) ? 1 : 0;
     }
-    return cached == 1 && gItlAWDLCardStreams != 1;
+    return cached == 1 && gItlAWDLCardStreams != 1 && !itlAWDLForce1SS();
 }
 
 bool ItlAWDLInterface::copyMasterIndication(uint8_t *output, size_t capacity, size_t *written)

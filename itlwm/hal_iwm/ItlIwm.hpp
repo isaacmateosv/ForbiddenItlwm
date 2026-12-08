@@ -422,7 +422,7 @@ public:
     int    iwm_awdl_data_pump_in_gate(struct iwm_softc *, bool);
     int    iwm_awdl_data_pump(struct iwm_softc *);
     void   iwm_awdl_set_quota_boost(struct iwm_softc *, bool);
-    void   iwm_awdl_tx_done(struct iwm_softc *, uint32_t, int, uint8_t, uint16_t);
+    void   iwm_awdl_tx_done(struct iwm_softc *, uint32_t, int, uint8_t, uint8_t, uint16_t);
     void   iwm_awdl_tx_refill_in_gate(struct iwm_softc *);
     virtual void kickAWDLTransmit() override;
     void   iwm_awdl_attach(struct iwm_softc *);
