@@ -70,7 +70,14 @@ inline void listenerAddress(const uint8_t station[6], uint8_t out[6])
 constexpr uint8_t kStaId = 2;        /* IWM_MONITOR_STA_ID; unused in station mode */
 constexpr uint8_t kPeerStaId = 3;    /* Stage 4 RX Block Ack peer station (IWM_STA_LINK, < IWM_STATION_COUNT) */
 constexpr uint8_t kQueue = 2;        /* IWM_DQA_INJECT_MONITOR_QUEUE; its ring is allocated at attach */
-constexpr uint64_t kBaPeerIdleUS = 30000000ULL;     /* retire RX BA peer station after 30 s idle */
+constexpr uint64_t kBaPeerIdleUS = 60000000ULL;     /* retire RX BA peer station after 60 s idle */
+/* Intel 8265 (non-MQRX) returns IWM_ADD_STA_SUCCESS without BAID_VALID_MASK; only MQRX sets BAID_VALID_MASK. */
+constexpr bool addBaTidOk(int err, uint32_t status, uint32_t statusMask, uint32_t statusSuccess,
+                          bool mqrxSupported, uint32_t baidValidMask)
+{
+    return !err && (status & statusMask) == statusSuccess &&
+        (!mqrxSupported || (status & baidValidMask) != 0);
+}
 constexpr uint64_t kBgscanDeferUS = 15000000ULL;    /* defer en0 bgscans for 15 s during active AirDrop */
 constexpr uint64_t kRxDupWindowUS = 2000000ULL;
 constexpr unsigned kTxIntervalMs = 100;     /* sync interval while data flows (iwx) */
@@ -159,8 +166,8 @@ constexpr unsigned kMaxQuota = 128;
 constexpr unsigned kQuotaIdleAwdl = 64;     /* 50.0% AWDL / 50.0% station while no peer is nearby */
 constexpr unsigned kQuotaPeerAwdl = 88;     /* 68.8% AWDL / 31.3% station while a peer is heard on our channel */
 constexpr unsigned kQuotaBoostAwdl = 104;   /* 81.3% AWDL / 18.8% station (24 TU) while AirDrop is active */
-constexpr uint64_t kQuotaPeerHoldUS = 10000000ULL;   /* hold peer-discovery tier 10 s after last peer action frame */
-constexpr uint64_t kQuotaBoostHoldUS = 12000000ULL;  /* hold active tier 12 s after last data / service frame */
+constexpr uint64_t kQuotaPeerHoldUS = 20000000ULL;   /* hold peer-discovery tier 20 s after last peer action frame */
+constexpr uint64_t kQuotaBoostHoldUS = 20000000ULL;  /* hold active tier 20 s after last data / service frame */
 constexpr uint64_t kQuotaRetryBackoffUS = 250000ULL; /* wait 250 ms after transient ENOSPC before retrying quota */
 
 enum QuotaLevel : uint8_t {
@@ -265,6 +272,8 @@ struct PeerRxDupFilter {
         bool seen[9];         /* TID 0..7 + slot 8 for non-QoS */
         uint16_t lastSeq[9];
         uint64_t lastUS[9];
+        uint16_t headSeq[9];
+        uint64_t seenMask[9];
     };
     Entry entries[N];
     uint32_t clock;
@@ -297,8 +306,39 @@ struct PeerRxDupFilter {
         }
         Entry &e = entries[idx];
         e.lastUse = clock;
-        const bool dup = isRetry && e.seen[t] && e.lastSeq[t] == seqCtrl &&
-            timeWithinUS(nowUS, e.lastUS[t], kRxDupWindowUS);
+        const bool fresh = e.seen[t] && timeWithinUS(nowUS, e.lastUS[t], kRxDupWindowUS);
+        bool dup = false;
+        if ((seqCtrl & 0xfu) != 0) {
+            dup = isRetry && fresh && e.lastSeq[t] == seqCtrl;
+        } else {
+            const uint16_t seq = uint16_t(seqCtrl >> 4);
+            if (!fresh) {
+                e.headSeq[t] = seq;
+                e.seenMask[t] = 1ULL;
+                dup = false;
+            } else {
+                const uint16_t diff = uint16_t((seq - e.headSeq[t]) & 0xfffu);
+                if (diff == 0) {
+                    dup = isRetry && ((e.seenMask[t] & 1ULL) != 0);
+                    e.seenMask[t] |= 1ULL;
+                } else if (diff < 2048u) {
+                    e.seenMask[t] = (diff >= 64u) ? 1ULL : ((e.seenMask[t] << diff) | 1ULL);
+                    e.headSeq[t] = seq;
+                    dup = false;
+                } else {
+                    const uint16_t back = uint16_t(4096u - diff);
+                    if (back < 64u) {
+                        const uint64_t bit = 1ULL << back;
+                        dup = isRetry && ((e.seenMask[t] & bit) != 0);
+                        e.seenMask[t] |= bit;
+                    } else {
+                        e.headSeq[t] = seq;
+                        e.seenMask[t] = 1ULL;
+                        dup = false;
+                    }
+                }
+            }
+        }
         e.seen[t] = true;
         e.lastSeq[t] = seqCtrl;
         e.lastUS[t] = nowUS;

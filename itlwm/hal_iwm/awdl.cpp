@@ -1411,8 +1411,11 @@ iwm_awdl_ba_handle(struct iwm_softc *sc)
         uint8_t teardown;
         bool hasReq;
         bool idleExpired;
+        bool peerSwitched;
+        uint8_t retireTids;
+        uint8_t retirePeer[IEEE80211_ADDR_LEN];
         ItlAWDL::AddbaRequest req;
-    } work{sc, gen, iwm_awdl_uptime_us(), 0, false, false, {}};
+    } work{sc, gen, iwm_awdl_uptime_us(), 0, false, false, false, 0, {}, {}};
     if (!getMainCommandGate())
         return;
     getMainCommandGate()->runAction(
@@ -1425,10 +1428,29 @@ iwm_awdl_ba_handle(struct iwm_softc *sc)
                 w->hasReq = iwm_awdl_ba_pending.take(0, w->req);
             w->idleExpired = !w->hasReq && s->sc_awdl_ba_peer_added && s->sc_awdl_ba_last_us &&
                 w->now >= s->sc_awdl_ba_last_us && (w->now - s->sc_awdl_ba_last_us > IwmAwdl::kBaPeerIdleUS);
+            w->peerSwitched = !w->hasReq && s->sc_awdl_ba_peer_added && s->sc_awdl_tx_peer_valid &&
+                memcmp(s->sc_awdl_tx_peer, s->sc_awdl_ba_peer, IEEE80211_ADDR_LEN) != 0;
+            if (w->idleExpired || w->peerSwitched) {
+                memcpy(w->retirePeer, s->sc_awdl_ba_peer, IEEE80211_ADDR_LEN);
+                w->retireTids = s->sc_awdl_ba_tids;
+            }
             return kIOReturnSuccess;
         }, &work);
-    if (!work.hasReq && !work.teardown && !work.idleExpired)
+    if (!work.hasReq && !work.teardown && !work.idleExpired && !work.peerSwitched)
         return;
+
+    if ((work.idleExpired || work.peerSwitched) && work.retireTids) {
+        for (unsigned tid = 0; tid < 8; tid++) {
+            if (!(work.retireTids & (1u << tid)))
+                continue;
+            uint8_t delba[ItlAWDL::kDelbaLength];
+            const size_t dlen = ItlAWDL::buildDelba(delba, sizeof(delba), work.retirePeer,
+                                                    sc->sc_awdl_addr, IwmAwdl::kAwdlBssid,
+                                                    uint8_t(tid), false, 39, ++sc->sc_awdl_ba_seq);
+            if (dlen)
+                (void)iwm_awdl_send_mgmt(sc, delba, dlen);
+        }
+    }
 
     bool changed = false;
     bool sendAccept = false;
@@ -1443,7 +1465,7 @@ iwm_awdl_ba_handle(struct iwm_softc *sc)
         sizeof(struct iwm_add_sta_cmd) : sizeof(struct iwm_add_sta_cmd_v7);
     const uint32_t macColor = IWM_FW_CMD_ID_AND_COLOR(IwmAwdl::kListenerMacId, 0);
 
-    if (work.idleExpired) {
+    if (work.idleExpired || work.peerSwitched) {
         iwm_awdl_ba_remove_peer(sc, true);
         changed = true;
     }
@@ -1548,8 +1570,8 @@ iwm_awdl_ba_handle(struct iwm_softc *sc)
                 const int err = iwm_send_cmd_pdu_status(sc, IWM_ADD_STA, cmdsize, &cmd, &status);
                 sc->sc_awdl_last_op = NULL;
                 sc->sc_awdl_ba_status = err ? (0x80000000U | uint32_t(err)) : status;
-                if (err || (status & IWM_ADD_STA_STATUS_MASK) != IWM_ADD_STA_SUCCESS ||
-                    !(status & IWM_ADD_STA_BAID_VALID_MASK)) {
+                if (!IwmAwdl::addBaTidOk(err, status, IWM_ADD_STA_STATUS_MASK, IWM_ADD_STA_SUCCESS,
+                                         sc->sc_mqrx_supported != 0, IWM_ADD_STA_BAID_VALID_MASK)) {
                     iwm_awdl_ba_remove_peer(sc, true);
                     sc->sc_awdl_ba_failed_gen = gen;
                     sendDecline = true;
@@ -1831,6 +1853,8 @@ iwm_awdl_tx_done(struct iwm_softc *sc, uint32_t status, int slot, uint8_t retrie
                 sc->sc_awdl_d_last_uc_ack_us = now;
                 if (hasPeer && sc->sc_awdl_awsync)
                     iwm_awdl_peer_schedules.noteTxAck(slotPeer, now);
+                if (hasPeer && sc->sc_awdl_ba_peer_added && !memcmp(slotPeer, sc->sc_awdl_ba_peer, IEEE80211_ADDR_LEN))
+                    sc->sc_awdl_ba_last_us = now;
             } else {
                 IwmAwdl::txNoAck(status) ? sc->sc_awdl_d_uc_noack++ : sc->sc_awdl_d_uc_otherfail++;
                 sc->sc_awdl_d_last_uc_fail_status = status & 0xff;

@@ -564,6 +564,36 @@ int main()
         // Same seq retried past kRxDupWindowUS is accepted again.
         assert(!dups.isDuplicateAndNote(peer1, 0, 0x1230, true, t0 + 2000 + kRxDupWindowUS + 1));
 
+        // 64-MPDU A-MPDU sliding window: out-of-order and duplicates across buffered MPDUs.
+        const uint64_t t1 = t0 + 10000000ULL;
+        const auto scCtrl = [](uint16_t seq, uint8_t frag = 0) -> uint16_t {
+            return uint16_t((seq << 4) | (frag & 0xfu));
+        };
+        assert(!dups.isDuplicateAndNote(peer1, 2, scCtrl(100), false, t1));
+        assert(!dups.isDuplicateAndNote(peer1, 2, scCtrl(102), false, t1 + 10));
+        assert(!dups.isDuplicateAndNote(peer1, 2, scCtrl(103), false, t1 + 20));
+        assert(!dups.isDuplicateAndNote(peer1, 2, scCtrl(101), true, t1 + 30));  // out-of-order retry
+        assert(dups.isDuplicateAndNote(peer1, 2, scCtrl(101), true, t1 + 40));   // duplicate retry
+        assert(dups.isDuplicateAndNote(peer1, 2, scCtrl(102), true, t1 + 50));   // duplicate retry
+        assert(!dups.isDuplicateAndNote(peer1, 2, scCtrl(102), false, t1 + 60)); // non-retry accepted
+        // Large forward jump (>= 64) shifts seq 103 out of the 64-MPDU window.
+        assert(!dups.isDuplicateAndNote(peer1, 2, scCtrl(200), false, t1 + 70));
+        assert(!dups.isDuplicateAndNote(peer1, 2, scCtrl(103), true, t1 + 80));
+        // 12-bit sequence wrap-around (4095 -> 0 -> 1 -> out-of-order 4094).
+        assert(!dups.isDuplicateAndNote(peer1, 3, scCtrl(4095), false, t1 + 100));
+        assert(!dups.isDuplicateAndNote(peer1, 3, scCtrl(0), false, t1 + 110));
+        assert(!dups.isDuplicateAndNote(peer1, 3, scCtrl(1), false, t1 + 120));
+        assert(dups.isDuplicateAndNote(peer1, 3, scCtrl(4095), true, t1 + 130));
+        assert(!dups.isDuplicateAndNote(peer1, 3, scCtrl(4094), false, t1 + 140));
+        assert(dups.isDuplicateAndNote(peer1, 3, scCtrl(4094), true, t1 + 150));
+
+        // Non-MQRX (8265) vs MQRX ADD_STA BA status check.
+        assert(addBaTidOk(0, 0x1, 0xff, 0x1, false, 0x8000));
+        assert(!addBaTidOk(0, 0x0, 0xff, 0x1, false, 0x8000));
+        assert(!addBaTidOk(5, 0x1, 0xff, 0x1, false, 0x8000));
+        assert(!addBaTidOk(0, 0x1, 0xff, 0x1, true, 0x8000));
+        assert(addBaTidOk(0, 0x8001, 0xff, 0x1, true, 0x8000));
+
         // Background scan deferral: off when idle or peer-only, on during active AirDrop / discovery.
         assert(!bgscanDeferWanted(t0, 0, 0, kQuotaLevelIdle));
         assert(!bgscanDeferWanted(t0, 0, 0, kQuotaLevelPeer));
