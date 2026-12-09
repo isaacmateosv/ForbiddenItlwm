@@ -392,14 +392,14 @@ int main()
         assert(ps.freshCount(t0) == 0 && ps.minUsUntilPresentAw(t0) == 0);
     }
 
-    // Two-channel 3-tier demand-driven quota split (idle 72/56, peer 56/72, active 44/84).
+    // Two-channel 3-tier demand-driven quota split (idle 96/32, peer 84/44, active 40/88).
     {
         const QuotaSplit idle = twoChannelQuota(kQuotaLevelIdle);
         const QuotaSplit peer = twoChannelQuota(kQuotaLevelPeer);
         const QuotaSplit active = twoChannelQuota(kQuotaLevelActive);
-        assert(idle.station == 72 && idle.listener == 56 && idle.station + idle.listener == kMaxQuota);
-        assert(peer.station == 56 && peer.listener == 72 && peer.station + peer.listener == kMaxQuota);
-        assert(active.station == 44 && active.listener == 84 && active.station + active.listener == kMaxQuota);
+        assert(idle.station == 96 && idle.listener == 32 && idle.station + idle.listener == kMaxQuota);
+        assert(peer.station == 84 && peer.listener == 44 && peer.station + peer.listener == kMaxQuota);
+        assert(active.station == 40 && active.listener == 88 && active.station + active.listener == kMaxQuota);
         assert(twoChannelQuota(false).listener == idle.listener && twoChannelQuota(true).listener == active.listener);
         assert(active.station > 0 && active.listener > peer.listener && peer.listener > idle.listener);
         assert(quotaLevelWanted(1000000ULL, 0, false, 0, 0) == kQuotaLevelIdle);
