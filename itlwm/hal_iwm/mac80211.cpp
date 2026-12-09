@@ -2314,7 +2314,7 @@ iwm_update_quotas(struct iwm_softc *sc, struct iwm_node *in, int running)
     const bool awdlSplit = sc->sc_awdl_multi && num_active_macs == 2 &&
         in && in->in_phyctxt && in->in_phyctxt->id != sc->sc_phyctxt[1].id &&
         n_ifs[in->in_phyctxt->id] == 1 && n_ifs[sc->sc_phyctxt[1].id] == 1;
-    const IwmAwdl::QuotaSplit split = IwmAwdl::twoChannelQuota(sc->sc_awdl_quota_boost != 0);
+    const IwmAwdl::QuotaSplit split = IwmAwdl::twoChannelQuota((uint8_t)sc->sc_awdl_quota_boost);
 
     quota = 0;
     quota_rem = 0;
@@ -2339,8 +2339,6 @@ iwm_update_quotas(struct iwm_softc *sc, struct iwm_node *in, int running)
             const unsigned share = isListener ? split.listener : split.station;
             cmd.quotas[idx].quota = htole32(share);
             cmd.quotas[idx].max_duration = htole32(0);
-            if (isListener && sc->sc_awdl_quota_boost)
-                low_latency[idx] = htole32(IWM_QUOTA_LOW_LATENCY_TX | IWM_QUOTA_LOW_LATENCY_RX);
         } else {
             cmd.quotas[idx].quota = htole32(quota * n_ifs[i]);
             cmd.quotas[idx].max_duration = htole32(0);

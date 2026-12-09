@@ -296,25 +296,48 @@ int main()
             assert(gcMulti.forced == 0);
             // Opens right when EAW 16 (entry 0, ch 149) starts at t0 + 16 * 65536 = t0 + 1048576 us (+ 1 ms margin).
             assert(!ps.gateClosedFor(p4, t0 + 16ULL * 65536ULL + 2000ULL, &gcMulti, false));
-            // Multi-slot two-channel schedule (presentEntries >= 3) stays capped at kGateTwoChanCeilingUS (200 ms).
+            // Idle sparse two-channel schedules (presentEntries <= 5, e.g. pres=3 on ch 149 -> 852 ms away,
+            // pres=4 on ch 6 -> 786 ms away) hold through the full away run instead of forcing at 200 ms.
             {
-                uint8_t sfMulti[128];
-                size_t nMulti = makeSyncFrame(0, 64, 161, sfMulti);
-                for (unsigned k = 0; k < 4; ++k) {
-                    sfMulti[77 + 6 + 2 * k] = 149;
-                    sfMulti[77 + 7 + 2 * k] = 124;
+                uint8_t sfPres3[128];
+                size_t nPres3 = makeSyncFrame(0, 64, 161, sfPres3);
+                for (unsigned k = 0; k < 3; ++k) {
+                    sfPres3[77 + 6 + 2 * k] = 149;
+                    sfPres3[77 + 7 + 2 * k] = 124;
                 }
                 const uint8_t p5[6] = {0x02, 0, 0, 0, 0, 0x05};
-                assert(ps.noteAction(p5, sfMulti, nMulti, t0, 149));
+                assert(ps.noteAction(p5, sfPres3, nPres3, t0, 149));
+                // Schedule remains fresh across two-channel 2..5 s gaps (up to kIwmPeerScheduleStaleUS = 8 s).
+                assert(ps.entries[ps.find(p5)].sched.fresh(t0 + 4000000ULL));
+                assert(!ps.entries[ps.find(p5)].sched.fresh(t0 + kIwmPeerScheduleStaleUS));
                 GateCounters gc3{};
-                const uint64_t awayT = t0 + 4ULL * 65536ULL + 5000ULL;
+                const uint64_t awayT = t0 + 3ULL * 65536ULL + 5000ULL;
                 assert(ps.gateClosedFor(p5, awayT, &gc3, false));
-                assert(ps.gateClosedFor(p5, awayT + 150000ULL, &gc3, false));
-                assert(!ps.gateClosedFor(p5, awayT + kGateTwoChanCeilingUS, &gc3, false));
-                assert(gc3.forced == 1);
+                assert(ps.gateClosedFor(p5, awayT + 250000ULL, &gc3, false));
+                assert(ps.gateClosedFor(p5, awayT + 700000ULL, &gc3, false));
+                assert(gc3.forced == 0);
+                // Opens cleanly once EAW 16 (entry 0, ch 149) starts.
+                assert(!ps.gateClosedFor(p5, t0 + 16ULL * 65536ULL + 2000ULL, &gc3, false));
                 // Live HW TX ACK keeps the gate open for 2.5 s so mid-transfer bursts never stall.
                 ps.noteTxAck(p5, awayT + 300000ULL);
                 assert(!ps.gateClosedFor(p5, awayT + 300000ULL + 1500000ULL, &gc3, false));
+            }
+            // Active multi-slot two-channel schedule (presentEntries > 5, e.g. Data mode 7/16) stays capped at 200 ms.
+            {
+                uint8_t sfData[128];
+                size_t nData = makeSyncFrame(0, 64, 161, sfData);
+                for (unsigned k = 0; k < 7; ++k) {
+                    sfData[77 + 6 + 2 * k] = 149;
+                    sfData[77 + 7 + 2 * k] = 124;
+                }
+                const uint8_t p5d[6] = {0x02, 0, 0, 0, 0, 0x15};
+                assert(ps.noteAction(p5d, sfData, nData, t0, 149));
+                GateCounters gcd{};
+                const uint64_t awayT = t0 + 7ULL * 65536ULL + 5000ULL;
+                assert(ps.gateClosedFor(p5d, awayT, &gcd, false));
+                assert(ps.gateClosedFor(p5d, awayT + 150000ULL, &gcd, false));
+                assert(!ps.gateClosedFor(p5d, awayT + kGateTwoChanCeilingUS, &gcd, false));
+                assert(gcd.forced == 1);
             }
             // Live data RX from peer overrides a stale Away entry so TCP ACKs never stall (up to 2.5 s).
             ps.noteDataFrame(p4, t0 + 250000ULL);
@@ -369,13 +392,22 @@ int main()
         assert(ps.freshCount(t0) == 0 && ps.minUsUntilPresentAw(t0) == 0);
     }
 
-    // Two-channel demand-driven quota split (idle 64/64, active AirDrop boost 24/104, 12 s hold).
+    // Two-channel 3-tier demand-driven quota split (idle 64/64, peer 40/88, active 24/104).
     {
-        const QuotaSplit idle = twoChannelQuota(false);
-        const QuotaSplit active = twoChannelQuota(true);
+        const QuotaSplit idle = twoChannelQuota(kQuotaLevelIdle);
+        const QuotaSplit peer = twoChannelQuota(kQuotaLevelPeer);
+        const QuotaSplit active = twoChannelQuota(kQuotaLevelActive);
         assert(idle.station == 64 && idle.listener == 64 && idle.station + idle.listener == kMaxQuota);
+        assert(peer.station == 40 && peer.listener == 88 && peer.station + peer.listener == kMaxQuota);
         assert(active.station == 24 && active.listener == 104 && active.station + active.listener == kMaxQuota);
-        assert(active.station > 0 && active.listener > idle.listener);
+        assert(twoChannelQuota(false).listener == idle.listener && twoChannelQuota(true).listener == active.listener);
+        assert(active.station > 0 && active.listener > peer.listener && peer.listener > idle.listener);
+        assert(quotaLevelWanted(1000000ULL, 0, false, 0, 0) == kQuotaLevelIdle);
+        assert(quotaLevelWanted(5000000ULL, 0, false, 0, 1000000ULL) == kQuotaLevelPeer);
+        assert(quotaLevelWanted(1000000ULL + kQuotaPeerHoldUS, 0, false, 0, 1000000ULL) == kQuotaLevelIdle);
+        assert(quotaLevelWanted(5000000ULL, 1000000ULL, false, 0, 1000000ULL) == kQuotaLevelActive);
+        assert(quotaLevelWanted(5000000ULL, 0, true, 0, 0) == kQuotaLevelActive);
+        assert(quotaLevelWanted(5000000ULL, 0, false, 4000000ULL, 1000000ULL) == kQuotaLevelActive);
         assert(!quotaBoostWanted(1000000ULL, 0, false));
         assert(quotaBoostWanted(1000000ULL, 0, true));
         assert(quotaBoostWanted(5000000ULL, 1000000ULL, false));

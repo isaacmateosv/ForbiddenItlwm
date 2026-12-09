@@ -577,6 +577,7 @@ fail:
     if (stage >= 3 || (stage >= 2 && multi)) {
         sc->sc_awdl_multi = 0;
         sc->sc_awdl_quota_boost = 0;
+        sc->sc_awdl_last_peer_rx_us = 0;
         sc->sc_awdl_last_op = "quota";
         (void)iwm_update_quotas(sc, in, 1);
     }
@@ -642,6 +643,7 @@ iwm_awdl_mac_remove(struct iwm_softc *sc, const char *why)
         }
         sc->sc_awdl_multi = 0;
         sc->sc_awdl_quota_boost = 0;
+        sc->sc_awdl_last_peer_rx_us = 0;
         sc->sc_awdl_active = 0;
         IOLockUnlock(sc->sc_awdl_lock);
         iwm_awdl_publish(sc);
@@ -658,6 +660,7 @@ iwm_awdl_mac_remove(struct iwm_softc *sc, const char *why)
         /* The quota stops naming PHY 1's binding before that binding goes. */
         sc->sc_awdl_multi = 0;
         sc->sc_awdl_quota_boost = 0;
+        sc->sc_awdl_last_peer_rx_us = 0;
         if (gen == sc->sc_generation) {
             sc->sc_awdl_last_op = "quota";
             err = iwm_update_quotas(sc, (struct iwm_node *)sc->sc_ic.ic_bss, 1);
@@ -825,7 +828,7 @@ iwm_awdl_note_rx(struct iwm_softc *sc, mbuf_t m, int chanidx, int rssi, uint32_t
                 if (!(sc->sc_flags & IWM_FLAG_SHUTDOWN) && sc->sc_awdl_tx_enabled && sc->sc_awdl_sta_active &&
                     !sc->sc_awdl_held && !sc->sc_awdl_latched &&
                     (!prevDataUS || (now >= prevDataUS && now - prevDataUS >= 50000ULL) ||
-                     (sc->sc_awdl_multi && !sc->sc_awdl_quota_boost) ||
+                     (sc->sc_awdl_multi && sc->sc_awdl_quota_boost < (int)IwmAwdl::kQuotaLevelActive) ||
                      itlAWDLTransmitQueued(getController()) != 0)) {
                     iwm_add_task(sc, sc->sc_nswq, &sc->awdl_tx_task);
                 }
@@ -940,8 +943,16 @@ iwm_awdl_note_rx(struct iwm_softc *sc, mbuf_t m, int chanidx, int rssi, uint32_t
             sc->sc_awdl_rej_flags = frame[1];
             goto counted;
         }
+        const uint64_t rxNow = iwm_awdl_uptime_us();
+        if (!fromOwn && !(frame[10] & 1)) {
+            sc->sc_awdl_last_peer_rx_us = rxNow;
+            if (sc->sc_awdl_multi && sc->sc_awdl_quota_boost < (int)IwmAwdl::kQuotaLevelPeer &&
+                !(sc->sc_flags & IWM_FLAG_SHUTDOWN) && sc->sc_awdl_tx_enabled && sc->sc_awdl_sta_active &&
+                !sc->sc_awdl_held && !sc->sc_awdl_latched)
+                iwm_add_task(sc, sc->sc_nswq, &sc->awdl_tx_task);
+        }
         if (sc->sc_awdl_awsync && !fromOwn && !(frame[10] & 1)) {
-            if (iwm_awdl_peer_schedules.noteAction(frame + 10, frame, len, iwm_awdl_uptime_us(),
+            if (iwm_awdl_peer_schedules.noteAction(frame + 10, frame, len, rxNow,
                                                    uint8_t(sc->sc_awdl_channel)))
                 sc->sc_awdl_awsync_heard++;
         }
@@ -952,12 +963,13 @@ iwm_awdl_note_rx(struct iwm_softc *sc, mbuf_t m, int chanidx, int rssi, uint32_t
             const uint16_t prevSui = cache.sui;
             const unsigned prevRecords = cache.records;
             cache.note(frame + 10, frame, len);
-            /* Boost two-channel quota when a peer publishes new/changed services (not unchanged bystander repeats). */
+            /* Boost two-channel quota to active tier when a peer publishes new/changed services. */
             if (sc->sc_awdl_multi && cache.valid && cache.records > 0 &&
                 (!hadCache || cache.sui != prevSui || cache.records != prevRecords)) {
-                sc->sc_awdl_last_peer_svc_us = iwm_awdl_uptime_us();
-                if (!sc->sc_awdl_quota_boost && !(sc->sc_flags & IWM_FLAG_SHUTDOWN) &&
-                    sc->sc_awdl_tx_enabled && sc->sc_awdl_sta_active && !sc->sc_awdl_held && !sc->sc_awdl_latched)
+                sc->sc_awdl_last_peer_svc_us = rxNow;
+                if (sc->sc_awdl_quota_boost < (int)IwmAwdl::kQuotaLevelActive &&
+                    !(sc->sc_flags & IWM_FLAG_SHUTDOWN) && sc->sc_awdl_tx_enabled && sc->sc_awdl_sta_active &&
+                    !sc->sc_awdl_held && !sc->sc_awdl_latched)
                     iwm_add_task(sc, sc->sc_nswq, &sc->awdl_tx_task);
             }
             mbuf_t merged = NULL;
@@ -1053,10 +1065,10 @@ iwm_awdl_tx_one(struct iwm_softc *sc)
     if (moved == 2)
         sc->sc_awdl_last_data_us = afterPump;
     if (sc->sc_awdl_multi && !(sc->sc_flags & (IWM_FLAG_SCANNING | IWM_FLAG_BGSCAN))) {
-        const bool wantBoost = IwmAwdl::quotaBoostWanted(afterPump, sc->sc_awdl_last_data_us, moved != 0,
-                                                         sc->sc_awdl_last_peer_svc_us);
-        if (wantBoost != (sc->sc_awdl_quota_boost != 0) && afterPump >= sc->sc_awdl_quota_retry_us)
-            iwm_awdl_set_quota_boost(sc, wantBoost);
+        const uint8_t wantLevel = IwmAwdl::quotaLevelWanted(afterPump, sc->sc_awdl_last_data_us, moved != 0,
+                                                            sc->sc_awdl_last_peer_svc_us, sc->sc_awdl_last_peer_rx_us);
+        if ((int)wantLevel != sc->sc_awdl_quota_boost && afterPump >= sc->sc_awdl_quota_retry_us)
+            iwm_awdl_set_quota_boost(sc, wantLevel);
     }
     const bool dataActive = moved == 2 ||
         IwmAwdl::timeWithinUS(afterPump, sc->sc_awdl_last_data_us, IwmAwdl::kDataActiveMs * 1000ULL);
@@ -1139,7 +1151,7 @@ iwm_awdl_tx_one(struct iwm_softc *sc)
         const bool availA = iwm_coex_is_ant_avail(sc, 1);
         const bool availB = iwm_coex_is_ant_avail(sc, 2);
         sc->sc_awdl_tx_ant = IwmAwdl::pickTxAnt(validAnt, availA, availB);
-        sc->sc_awdl_tx_two_ant = ((validAnt & 3) == 3 && availA && availB) ? 1 : 0;
+        sc->sc_awdl_tx_two_ant = IwmAwdl::allowTwoAntTx(sc->sc_awdl_channel, validAnt, availA, availB) ? 1 : 0;
     }
     if (!sc->sc_awdl_tx_ant) {
         mbuf_freem(p);
@@ -1196,11 +1208,12 @@ rearm:
 
 /*
  * Two-channel demand-driven TIME_QUOTA shift (iwlmvm quota.c equivalent of
- * CAPA_DYNAMIC_QUOTA): 104/128 for AWDL during active transfers, 64/128 idle.
- * Called on sc_nswq only on actual state transitions.
+ * CAPA_DYNAMIC_QUOTA): 64/128 idle, 88/128 while a peer is heard on our channel,
+ * 104/128 during active AirDrop transfers / service discovery.
+ * Called on sc_nswq only on actual level transitions.
  */
 void ItlIwm::
-iwm_awdl_set_quota_boost(struct iwm_softc *sc, bool boost)
+iwm_awdl_set_quota_boost(struct iwm_softc *sc, uint8_t level)
 {
     if (!sc->sc_awdl_lock)
         return;
@@ -1208,12 +1221,12 @@ iwm_awdl_set_quota_boost(struct iwm_softc *sc, bool boost)
     const int gen = sc->sc_generation;
     if (!sc->sc_awdl_active || !sc->sc_awdl_multi || sc->sc_awdl_held ||
         sc->sc_awdl_latched || (sc->sc_flags & IWM_FLAG_SHUTDOWN) ||
-        boost == (sc->sc_awdl_quota_boost != 0)) {
+        (int)level == sc->sc_awdl_quota_boost) {
         IOLockUnlock(sc->sc_awdl_lock);
         return;
     }
     const int prev = sc->sc_awdl_quota_boost;
-    sc->sc_awdl_quota_boost = boost ? 1 : 0;
+    sc->sc_awdl_quota_boost = (int)level;
     sc->sc_awdl_last_op = "quota-boost";
     const int err = iwm_update_quotas(sc, (struct iwm_node *)sc->sc_ic.ic_bss, 1);
     sc->sc_awdl_last_op = NULL;
@@ -1223,7 +1236,7 @@ iwm_awdl_set_quota_boost(struct iwm_softc *sc, bool boost)
         if (gen == sc->sc_generation) {
             sc->sc_awdl_quota_err++;
             sc->sc_awdl_last_err = err;
-            IOLog("itlwm: AWDL: TIME_QUOTA boost=%d failed: %d\n", boost ? 1 : 0, err);
+            IOLog("itlwm: AWDL: TIME_QUOTA level=%u failed: %d\n", (unsigned)level, err);
             if (IwmAwdl::isTransientCmdErr(err, ENOSPC, EBUSY, ECANCELED, ENXIO)) {
                 /* Host command ring was temporarily busy (nothing sent to firmware): back off and retry later. */
                 sc->sc_awdl_quota_retry_us = iwm_awdl_uptime_us() + IwmAwdl::kQuotaRetryBackoffUS;
@@ -1233,7 +1246,7 @@ iwm_awdl_set_quota_boost(struct iwm_softc *sc, bool boost)
         }
     } else {
         sc->sc_awdl_quota_retry_us = 0;
-        if (boost)
+        if ((int)level > prev)
             sc->sc_awdl_quota_boosts++;
     }
     IOLockUnlock(sc->sc_awdl_lock);
@@ -1414,7 +1427,7 @@ kickAWDLTransmit()
         moved = iwm_awdl_data_pump_in_gate(sc, false);
     /* Only wake sc_nswq when quota boost needs to turn on or frames remain queued/gated
      * (Skywalk TX completions are drained directly in iwm_awdl_tx_refill_in_gate()). */
-    if ((sc->sc_awdl_multi && !sc->sc_awdl_quota_boost) || moved != 2)
+    if ((sc->sc_awdl_multi && sc->sc_awdl_quota_boost < (int)IwmAwdl::kQuotaLevelActive) || moved != 2)
         iwm_add_task(sc, sc->sc_nswq, &sc->awdl_tx_task);
 }
 
@@ -1524,7 +1537,7 @@ iwm_awdl_tx_refill_in_gate(struct iwm_softc *sc)
     if (sc->txq[IwmAwdl::kQueue].queued <= (int)IwmAwdl::kDataTxRefillMark &&
         itlAWDLTransmitQueued(getController()) != 0) {
         const int moved = iwm_awdl_data_pump_in_gate(sc, true);
-        if (moved && sc->sc_awdl_multi && !sc->sc_awdl_quota_boost)
+        if (moved && sc->sc_awdl_multi && sc->sc_awdl_quota_boost < (int)IwmAwdl::kQuotaLevelActive)
             iwm_add_task(sc, sc->sc_nswq, &sc->awdl_tx_task);
     } else {
         /* Hand finished Skywalk TX packets back immediately on TX-done without waiting for sc_nswq. */
@@ -1583,10 +1596,10 @@ iwm_awdl_publish(struct iwm_softc *sc)
         root->setProperty("ITLIwmAwdlTxRate", buf);
     }
     const unsigned liveShare = sc->sc_awdl_multi ?
-        IwmAwdl::twoChannelQuota(sc->sc_awdl_quota_boost != 0).listener : 0;
+        IwmAwdl::twoChannelQuota((uint8_t)sc->sc_awdl_quota_boost).listener : 0;
     snprintf(buf, sizeof(buf), "sends %u err %u phy-err %u share %u/%u boost %s (%u)", sc->sc_awdl_quota_sends,
              sc->sc_awdl_quota_err, sc->sc_awdl_phy_err, liveShare, IwmAwdl::kMaxQuota,
-             sc->sc_awdl_quota_boost ? "on" : "off", sc->sc_awdl_quota_boosts);
+             IwmAwdl::quotaLevelLabel((uint8_t)sc->sc_awdl_quota_boost), sc->sc_awdl_quota_boosts);
     root->setProperty("ITLIwmAwdlQuota", buf);
     root->setProperty("ITLIwmAwdlCmdRetries", (unsigned long long)sc->sc_awdl_cmd_retries, 32);
     {

@@ -101,10 +101,17 @@ struct PeerSchedule {
     // found. Pauses and holds may use that before 300 frames have calibrated it. The same check that
     // revokes a calibration refutes the assumption; it then waits for a calibration or a new anchor.
     bool assumeZero;  // Policy, kept across reset().
+    uint64_t staleUS; // Policy (0 = kPeerScheduleStaleUS), kept across reset().
     bool refuted;
     uint32_t refutations;
 
-    void reset() { const bool a = assumeZero; memset(this, 0, sizeof(*this)); assumeZero = a; }
+    void reset() {
+        const bool a = assumeZero;
+        const uint64_t s = staleUS;
+        memset(this, 0, sizeof(*this));
+        assumeZero = a;
+        staleUS = s;
+    }
     // Whether the entry for a time is known: calibrated, or assumed at offset 0 and not refuted.
     bool known() const { return calibrated || (assumeZero && !refuted); }
     uint8_t entryOffset() const { return calibrated ? offset : 0; }
@@ -154,7 +161,8 @@ struct PeerSchedule {
         heardUS = nowUS;
         valid = true;
     }
-    bool fresh(uint64_t nowUS) const { return valid && nowUS >= heardUS && nowUS - heardUS < kPeerScheduleStaleUS; }
+    uint64_t staleLimitUS() const { return staleUS ? staleUS : kPeerScheduleStaleUS; }
+    bool fresh(uint64_t nowUS) const { return valid && nowUS >= heardUS && nowUS - heardUS < staleLimitUS(); }
     // The extended AW number at `t`, and how far into it `t` is.
     uint32_t eawAt(uint64_t t, uint64_t *intoUS) const {
         int64_t d = int64_t(t) - int64_t(anchorEndUS);

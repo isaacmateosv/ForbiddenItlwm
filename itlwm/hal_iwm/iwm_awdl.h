@@ -152,10 +152,18 @@ inline Placement choosePlacement(unsigned station, uint32_t ref6, uint32_t ref44
 
 /* Two bindings share the firmware's session (IWM_MAX_QUOTA fragments), as iwlmvm quota.c does. */
 constexpr unsigned kMaxQuota = 128;
-constexpr unsigned kQuotaIdleAwdl = 64;     /* 50% AWDL / 50% station while idle */
+constexpr unsigned kQuotaIdleAwdl = 64;     /* 50.0% AWDL / 50.0% station while no peer is nearby */
+constexpr unsigned kQuotaPeerAwdl = 88;     /* 68.8% AWDL / 31.3% station while a peer is heard on our channel */
 constexpr unsigned kQuotaBoostAwdl = 104;   /* 81.3% AWDL / 18.8% station (24 TU) while AirDrop is active */
-constexpr uint64_t kQuotaBoostHoldUS = 12000000ULL;  /* hold boosted 12 s after last data frame */
-constexpr uint64_t kQuotaRetryBackoffUS = 250000ULL; /* wait 250 ms after transient ENOSPC before retrying boost */
+constexpr uint64_t kQuotaPeerHoldUS = 10000000ULL;   /* hold peer-discovery tier 10 s after last peer action frame */
+constexpr uint64_t kQuotaBoostHoldUS = 12000000ULL;  /* hold active tier 12 s after last data / service frame */
+constexpr uint64_t kQuotaRetryBackoffUS = 250000ULL; /* wait 250 ms after transient ENOSPC before retrying quota */
+
+enum QuotaLevel : uint8_t {
+    kQuotaLevelIdle = 0,
+    kQuotaLevelPeer = 1,
+    kQuotaLevelActive = 2,
+};
 
 /* Transient host-side command errors where nothing was sent to firmware: never permanently latch AWDL off. */
 constexpr bool isTransientCmdErr(int err, int enospc, int ebusy, int ecanceled, int enxio)
@@ -189,10 +197,22 @@ constexpr unsigned quotaFor(unsigned bindingsActive) { return bindingsActive ? k
 
 struct QuotaSplit { unsigned station, listener; };
 
+constexpr QuotaSplit twoChannelQuota(uint8_t level)
+{
+    const unsigned l = level >= kQuotaLevelActive ? kQuotaBoostAwdl
+                     : level == kQuotaLevelPeer   ? kQuotaPeerAwdl
+                                                  : kQuotaIdleAwdl;
+    return {kMaxQuota - l, l};
+}
+
 constexpr QuotaSplit twoChannelQuota(bool boost)
 {
-    const unsigned l = boost ? kQuotaBoostAwdl : kQuotaIdleAwdl;
-    return {kMaxQuota - l, l};
+    return twoChannelQuota(boost ? kQuotaLevelActive : kQuotaLevelIdle);
+}
+
+constexpr const char *quotaLevelLabel(uint8_t level)
+{
+    return level >= kQuotaLevelActive ? "active" : level == kQuotaLevelPeer ? "peer" : "off";
 }
 
 /* True if eventUS is within windowUS of nowUS, treating eventUS > nowUS (concurrent RX/TX update) as active. */
@@ -201,11 +221,21 @@ constexpr bool timeWithinUS(uint64_t nowUS, uint64_t eventUS, uint64_t windowUS)
     return eventUS != 0 && (nowUS < eventUS || (nowUS - eventUS) < windowUS);
 }
 
+constexpr uint8_t quotaLevelWanted(uint64_t nowUS, uint64_t lastDataUS, bool hasQueuedTx,
+                                   uint64_t lastPeerSvcUS = 0, uint64_t lastPeerRxUS = 0)
+{
+    const uint64_t lastActive = lastPeerSvcUS > lastDataUS ? lastPeerSvcUS : lastDataUS;
+    if (hasQueuedTx || timeWithinUS(nowUS, lastActive, kQuotaBoostHoldUS))
+        return kQuotaLevelActive;
+    if (timeWithinUS(nowUS, lastPeerRxUS, kQuotaPeerHoldUS))
+        return kQuotaLevelPeer;
+    return kQuotaLevelIdle;
+}
+
 constexpr bool quotaBoostWanted(uint64_t nowUS, uint64_t lastDataUS, bool hasQueuedTx,
                                 uint64_t lastPeerSvcUS = 0)
 {
-    const uint64_t lastActive = lastPeerSvcUS > lastDataUS ? lastPeerSvcUS : lastDataUS;
-    return hasQueuedTx || timeWithinUS(nowUS, lastActive, kQuotaBoostHoldUS);
+    return quotaLevelWanted(nowUS, lastDataUS, hasQueuedTx, lastPeerSvcUS, 0) >= kQuotaLevelActive;
 }
 
 /* Effective listener PHY width in MHz: PHY 1 is always 20 MHz; PHY 0 matches the station's BSS width. */
@@ -526,10 +556,12 @@ constexpr uint64_t kGateAwWindowUS = 4000;
 constexpr uint64_t kGateAwakeUS = 100000;
 /* Peer actively exchanged data or HW-ACKed our unicast frames this recently -> active Data session on our channel. */
 constexpr uint64_t kGateLiveDataRxUS = 2500000;
-/* Two-channel hold ceiling for multi-slot idle discovery schedules (kept below TCP 375 ms SYN RTO). */
+/* Two-channel hold ceiling for active multi-slot schedules (present > 5; kept below TCP 375 ms SYN RTO). */
 constexpr uint64_t kGateTwoChanCeilingUS = 200000;
-/* Sparse two-channel ceiling (1-in-16 or 2-in-16 ch-6 schedule: 15 EAWs = 983.04 ms away). */
+/* Idle sparse two-channel ceiling (1..5 of 16 slots: up to 15 EAWs = 983.04 ms away, e.g. pres=3 is 852 ms). */
 constexpr uint64_t kGateSparseTwoChanCeilingUS = 1100000;
+/* Two-channel 8265 hears sparse peers every 2..5 s; 8 s keeps <= 0.2 ms drift while preserving AW sync + gate. */
+constexpr uint64_t kIwmPeerScheduleStaleUS = 8000000ULL;
 
 /*
  * Extract the 48-bit peer MAC from an IPv6 Neighbor Solicitation (ICMPv6 type 135)
@@ -628,6 +660,7 @@ struct PeerSchedules {
             entries[i].gateLimitUS = 0;
             entries[i].gateKind = 0;
             entries[i].sched.assumeZero = true;
+            entries[i].sched.staleUS = kIwmPeerScheduleStaleUS;
             entries[i].sched.reset();
         }
         clock = 0;
@@ -670,6 +703,7 @@ struct PeerSchedules {
         entries[victim].gateLimitUS = 0;
         entries[victim].gateKind = 0;
         entries[victim].sched.assumeZero = true;
+        entries[victim].sched.staleUS = kIwmPeerScheduleStaleUS;
         entries[victim].sched.reset();
         return entries[victim];
     }
@@ -769,7 +803,7 @@ struct PeerSchedules {
             e.gateKind = kind;
             uint64_t lim;
             if (gate == ItlAWDL::PeerSchedule::SendGate::Away) {
-                if (!allowDoze && present <= 2) {
+                if (!allowDoze && present <= ItlAWDL::kPeerDozeMaxEntries) {
                     const uint64_t until = e.sched.usUntilPresentAw(nowUS, true);
                     lim = until ? (until + ItlAWDL::kPeerResumeLateUS + 2000) : kGateTwoChanCeilingUS;
                     if (lim > kGateSparseTwoChanCeilingUS)
