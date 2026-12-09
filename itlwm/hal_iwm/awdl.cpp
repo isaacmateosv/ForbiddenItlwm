@@ -54,6 +54,9 @@ static IwmAwdl::PeerCaches<32> iwm_awdl_service_caches;
 static IwmAwdl::PeerSchedules<32> iwm_awdl_peer_schedules;
 /* Per-peer 802.11 unicast RX duplicate filter (inside main command gate). */
 static IwmAwdl::PeerRxDupFilter<32> iwm_awdl_rx_dups;
+/* Two-channel Action-Frame keepalive cache (inside main command gate). */
+static IwmAwdl::PeerAfKeepalive<4> iwm_awdl_af_keepalive;
+static uint8_t iwm_awdl_ka_buf[IwmAwdl::kAfKeepaliveMaxBytes];
 /* Pending peer ADDBA requests (noted in gate, handled by iwm_awdl_ba_handle on sc_nswq). */
 static ItlAWDL::PendingAddbaRequests iwm_awdl_ba_pending;
 
@@ -160,6 +163,7 @@ iwm_awdl_attach(struct iwm_softc *sc)
     sc->sc_awdl_gate_enabled = sc->sc_awdl_awsync && !PE_parse_boot_argn("-itlawdlcoexnogate", &dummy, sizeof(dummy));
     iwm_awdl_peer_schedules.clear();
     iwm_awdl_rx_dups.clear();
+    iwm_awdl_af_keepalive.clear();
     iwm_awdl_ba_pending.clear();
     sc->sc_awdl_ba_failed_gen = -1;
     /* Two-channel mode: the listener on PHY 1 when the station isn't on an allowed AWDL channel. */
@@ -431,6 +435,7 @@ iwm_awdl_sta_remove(struct iwm_softc *sc)
         memset(s->sc_awdl_slot_tx_us, 0, sizeof(s->sc_awdl_slot_tx_us));
         iwm_awdl_peer_schedules.clear();
         iwm_awdl_rx_dups.clear();
+        iwm_awdl_af_keepalive.clear();
         iwm_awdl_ba_pending.clear();
     };
     if (getMainWorkLoop() && getMainWorkLoop()->inGate()) {
@@ -449,6 +454,7 @@ iwm_awdl_sta_remove(struct iwm_softc *sc)
                 memset(s->sc_awdl_slot_tx_us, 0, sizeof(s->sc_awdl_slot_tx_us));
                 iwm_awdl_peer_schedules.clear();
                 iwm_awdl_rx_dups.clear();
+                iwm_awdl_af_keepalive.clear();
                 iwm_awdl_ba_pending.clear();
                 return kIOReturnSuccess;
             }, sc);
@@ -568,12 +574,14 @@ iwm_awdl_mac_add(struct iwm_softc *sc)
     if (getMainWorkLoop() && getMainWorkLoop()->inGate()) {
         iwm_awdl_peer_schedules.clear();
         iwm_awdl_rx_dups.clear();
+        iwm_awdl_af_keepalive.clear();
         iwm_awdl_ba_pending.clear();
     } else if (getMainCommandGate()) {
         getMainCommandGate()->runAction(
             [](OSObject *, void *, void *, void *, void *) -> IOReturn {
                 iwm_awdl_peer_schedules.clear();
                 iwm_awdl_rx_dups.clear();
+                iwm_awdl_af_keepalive.clear();
                 iwm_awdl_ba_pending.clear();
                 return kIOReturnSuccess;
             });
@@ -654,6 +662,7 @@ iwm_awdl_mac_remove(struct iwm_softc *sc, const char *why)
             sc->sc_awdl_sta_active = 0;
             iwm_awdl_peer_schedules.clear();
             iwm_awdl_rx_dups.clear();
+            iwm_awdl_af_keepalive.clear();
             iwm_awdl_ba_pending.clear();
         } else if (getMainCommandGate()) {
             getMainCommandGate()->runAction(
@@ -661,6 +670,7 @@ iwm_awdl_mac_remove(struct iwm_softc *sc, const char *why)
                     static_cast<struct iwm_softc *>(a0)->sc_awdl_sta_active = 0;
                     iwm_awdl_peer_schedules.clear();
                     iwm_awdl_rx_dups.clear();
+                    iwm_awdl_af_keepalive.clear();
                     iwm_awdl_ba_pending.clear();
                     return kIOReturnSuccess;
                 }, sc);
@@ -849,6 +859,8 @@ iwm_awdl_note_rx(struct iwm_softc *sc, mbuf_t m, int chanidx, int rssi, uint32_t
                     }
                     if (sc->sc_awdl_ba_peer_added && !memcmp(frame + 10, sc->sc_awdl_ba_peer, IEEE80211_ADDR_LEN))
                         sc->sc_awdl_ba_last_us = now;
+                    if (!(frame[10] & 1) && !(sc->sc_awdl_addr_known && !memcmp(frame + 10, sc->sc_awdl_addr, IEEE80211_ADDR_LEN)))
+                        iwm_awdl_af_keepalive.noteData(frame + 10, now);
                 } else {
                     sc->sc_awdl_d_rx_uc_other++;
                 }
@@ -1024,6 +1036,9 @@ iwm_awdl_note_rx(struct iwm_softc *sc, mbuf_t m, int chanidx, int rssi, uint32_t
                         sc->sc_awdl_rx_forwarded++;
                         sc->sc_awdl_svc_merged++;
                         sc->sc_awdl_svc_records += added;
+                        if (!(frame[10] & 1))
+                            iwm_awdl_af_keepalive.noteAction(frame + 10, (const uint8_t *)mbuf_data(merged), n,
+                                                             (uint32_t)chanidx, reportRssi, rxNow);
                     } else {
                         sc->sc_awdl_svc_refused++;
                         sc->sc_awdl_svc_last_err = (uint32_t)sent;
@@ -1041,10 +1056,13 @@ iwm_awdl_note_rx(struct iwm_softc *sc, mbuf_t m, int chanidx, int rssi, uint32_t
             mbuf_pkthdr_setlen(copy, len + 4);
             const int32_t reportRssi = IwmAwdl::reportedActionRssiDbm((unsigned)chanidx, rssi + IWM_MIN_DBM);
             if (itlAWDLReceiveAction(getController(), copy, len, (uint32_t)chanidx, reportRssi) ==
-                kIOReturnSuccess)
+                kIOReturnSuccess) {
                 sc->sc_awdl_rx_forwarded++;
-            else
+                if (!fromOwn && !(frame[10] & 1))
+                    iwm_awdl_af_keepalive.noteAction(frame + 10, frame, len, (uint32_t)chanidx, reportRssi, rxNow);
+            } else {
                 sc->sc_awdl_rx_refused++;
+            }
         }
         if (copy)
             mbuf_freem(copy);
@@ -1428,8 +1446,11 @@ iwm_awdl_ba_handle(struct iwm_softc *sc)
                 w->hasReq = iwm_awdl_ba_pending.take(0, w->req);
             w->idleExpired = !w->hasReq && s->sc_awdl_ba_peer_added && s->sc_awdl_ba_last_us &&
                 w->now >= s->sc_awdl_ba_last_us && (w->now - s->sc_awdl_ba_last_us > IwmAwdl::kBaPeerIdleUS);
-            w->peerSwitched = !w->hasReq && s->sc_awdl_ba_peer_added && s->sc_awdl_tx_peer_valid &&
-                memcmp(s->sc_awdl_tx_peer, s->sc_awdl_ba_peer, IEEE80211_ADDR_LEN) != 0;
+            const bool sameBaPeer = s->sc_awdl_ba_peer_added && s->sc_awdl_tx_peer_valid &&
+                memcmp(s->sc_awdl_tx_peer, s->sc_awdl_ba_peer, IEEE80211_ADDR_LEN) == 0;
+            w->peerSwitched = IwmAwdl::baPeerSwitchAllowed(w->hasReq, s->sc_awdl_ba_peer_added != 0,
+                                                           s->sc_awdl_tx_peer_valid != 0, sameBaPeer,
+                                                           w->now, s->sc_awdl_ba_last_us);
             if (w->idleExpired || w->peerSwitched) {
                 memcpy(w->retirePeer, s->sc_awdl_ba_peer, IEEE80211_ADDR_LEN);
                 w->retireTids = s->sc_awdl_ba_tids;
@@ -1640,6 +1661,27 @@ iwm_awdl_data_pump_in_gate(struct iwm_softc *sc, bool serviceSkywalk)
     sc->sc_awdl_tx_two_ant = IwmAwdl::allowTwoAntTx(sc->sc_awdl_channel, validAnt, availA, availB) ? 1 : 0;
     if (!sc->sc_awdl_tx_ant)
         return 0;
+    if (sc->sc_awdl_multi && sc->sc_awdl_rx_forward) {
+        const uint64_t kaNow = iwm_awdl_uptime_us();
+        size_t kaLen = 0;
+        int32_t kaRssi = 0;
+        if (iwm_awdl_af_keepalive.takeKeepalive(kaNow, (uint32_t)sc->sc_awdl_channel,
+                                                iwm_awdl_ka_buf, sizeof(iwm_awdl_ka_buf),
+                                                &kaLen, &kaRssi)) {
+            mbuf_t kam = NULL;
+            if (!mbuf_getpacket(MBUF_DONTWAIT, &kam) && kam && mbuf_maxlen(kam) >= kaLen + 4) {
+                memcpy(mbuf_data(kam), iwm_awdl_ka_buf, kaLen);
+                memset((uint8_t *)mbuf_data(kam) + kaLen, 0, 4);
+                mbuf_setlen(kam, kaLen + 4);
+                mbuf_pkthdr_setlen(kam, kaLen + 4);
+                if (itlAWDLReceiveAction(getController(), kam, kaLen, (uint32_t)sc->sc_awdl_channel, kaRssi) ==
+                    kIOReturnSuccess)
+                    sc->sc_awdl_af_keepalives++;
+            }
+            if (kam)
+                mbuf_freem(kam);
+        }
+    }
     unsigned sent = 0;
     if (serviceSkywalk)
         (void)itlAWDLServiceTransmit(getController());
@@ -1855,6 +1897,8 @@ iwm_awdl_tx_done(struct iwm_softc *sc, uint32_t status, int slot, uint8_t retrie
                     iwm_awdl_peer_schedules.noteTxAck(slotPeer, now);
                 if (hasPeer && sc->sc_awdl_ba_peer_added && !memcmp(slotPeer, sc->sc_awdl_ba_peer, IEEE80211_ADDR_LEN))
                     sc->sc_awdl_ba_last_us = now;
+                if (hasPeer)
+                    iwm_awdl_af_keepalive.noteData(slotPeer, now);
             } else {
                 IwmAwdl::txNoAck(status) ? sc->sc_awdl_d_uc_noack++ : sc->sc_awdl_d_uc_otherfail++;
                 sc->sc_awdl_d_last_uc_fail_status = status & 0xff;
@@ -2020,8 +2064,8 @@ iwm_awdl_publish(struct iwm_softc *sc)
     snprintf(buf, sizeof(buf), "peers %u evictions %u", iwm_awdl_service_caches.peers(),
              iwm_awdl_service_caches.evictions);
     root->setProperty("ITLIwmAwdlSvcPeers", buf);
-    snprintf(buf, sizeof(buf), "%s heard %u sent %u", sc->sc_awdl_awsync ? "on" : "off",
-             sc->sc_awdl_awsync_heard, sc->sc_awdl_awsync_sent);
+    snprintf(buf, sizeof(buf), "%s heard %u sent %u ka %u", sc->sc_awdl_awsync ? "on" : "off",
+             sc->sc_awdl_awsync_heard, sc->sc_awdl_awsync_sent, sc->sc_awdl_af_keepalives);
     root->setProperty("ITLIwmAwdlAwSync", buf);
     snprintf(buf, sizeof(buf), "%s holds %u away %u doze %u forced %u ndp-uc %u pres %u",
              sc->sc_awdl_gate_enabled ? "on" : "off", sc->sc_awdl_gate_holds, sc->sc_awdl_gate_away,

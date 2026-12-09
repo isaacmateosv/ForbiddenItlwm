@@ -71,6 +71,7 @@ constexpr uint8_t kStaId = 2;        /* IWM_MONITOR_STA_ID; unused in station mo
 constexpr uint8_t kPeerStaId = 3;    /* Stage 4 RX Block Ack peer station (IWM_STA_LINK, < IWM_STATION_COUNT) */
 constexpr uint8_t kQueue = 2;        /* IWM_DQA_INJECT_MONITOR_QUEUE; its ring is allocated at attach */
 constexpr uint64_t kBaPeerIdleUS = 60000000ULL;     /* retire RX BA peer station after 60 s idle */
+constexpr uint64_t kBaPeerSwitchQuietUS = 5000000ULL; /* hold active BA peer 5 s before TX to another peer can retire it */
 /* Intel 8265 (non-MQRX) returns IWM_ADD_STA_SUCCESS without BAID_VALID_MASK; only MQRX sets BAID_VALID_MASK. */
 constexpr bool addBaTidOk(int err, uint32_t status, uint32_t statusMask, uint32_t statusSuccess,
                           bool mqrxSupported, uint32_t baidValidMask)
@@ -230,6 +231,13 @@ constexpr const char *quotaLevelLabel(uint8_t level)
 constexpr bool timeWithinUS(uint64_t nowUS, uint64_t eventUS, uint64_t windowUS)
 {
     return eventUS != 0 && (nowUS < eventUS || (nowUS - eventUS) < windowUS);
+}
+
+constexpr bool baPeerSwitchAllowed(bool hasReq, bool baPeerAdded, bool txPeerValid,
+                                   bool samePeer, uint64_t nowUS, uint64_t baLastUS)
+{
+    return !hasReq && baPeerAdded && txPeerValid && !samePeer &&
+        !timeWithinUS(nowUS, baLastUS, kBaPeerSwitchQuietUS);
 }
 
 constexpr uint8_t quotaLevelWanted(uint64_t nowUS, uint64_t lastDataUS, bool hasQueuedTx,
@@ -519,8 +527,131 @@ inline void stepTxRate(uint8_t &step, uint32_t &winOk, uint32_t &winFail,
 constexpr unsigned kActivePumpTickMs = 1;
 constexpr unsigned kDataTickMs = 2;
 constexpr unsigned kIdleTickMs = 20;
-constexpr unsigned kDataTxQueued = 20;      /* caps queue-2 bufferbloat (~29 KB) while saturating 72..585 Mbps */
-constexpr unsigned kDataTxRefillMark = 12;  /* refill queue 2 immediately in-gate once ring drops here */
+constexpr unsigned kDataTxQueued = 28;      /* caps queue-2 bufferbloat (~40 KB) while saturating 72..585 Mbps */
+constexpr unsigned kDataTxRefillMark = 18;  /* refill queue 2 immediately in-gate once ring drops here */
+
+/*
+ * Two-channel Action-Frame keepalive cache: during long two-channel transfers when a peer's
+ * periodic PSF/MIF Action Frames miss our active quota window for > 2.8 s while live HW RX
+ * data or TX ACKs are still flowing within 3.5 s, replay the peer's latest valid Action Frame
+ * with updated 802.11 seq + phyTime/targetTime so macOS doesn't drop the NDP peer at 6.0 s.
+ */
+constexpr size_t kAfKeepaliveMaxBytes = 1536;
+constexpr uint64_t kAfKeepaliveDataWindowUS = 3500000ULL;
+constexpr uint64_t kAfKeepaliveSilenceUS = 2800000ULL;
+constexpr uint64_t kAfKeepaliveMaxAgeUS = 60000000ULL;
+
+template <unsigned N>
+struct PeerAfKeepalive {
+    struct Entry {
+        bool used;
+        uint8_t peer[6];
+        uint32_t lastUse;
+        uint32_t channel;
+        int32_t rssi;
+        size_t len;
+        uint64_t rxUS;
+        uint64_t lastDeliverUS;
+        uint64_t lastDataUS;
+        uint16_t replays;
+        uint8_t frame[kAfKeepaliveMaxBytes];
+    };
+    Entry entries[N];
+    uint32_t clock;
+
+    void clear() { memset(this, 0, sizeof(*this)); }
+
+    void noteAction(const uint8_t peer[6], const uint8_t *frame, size_t len, uint32_t channel,
+                    int32_t rssi, uint64_t nowUS)
+    {
+        if (!peer || !frame || len < 40 || len > kAfKeepaliveMaxBytes)
+            return;
+        ++clock;
+        int idx = -1;
+        for (unsigned i = 0; i < N; i++) {
+            if (entries[i].used && !memcmp(entries[i].peer, peer, 6)) {
+                idx = int(i);
+                break;
+            }
+        }
+        if (idx < 0) {
+            unsigned victim = 0;
+            for (unsigned i = 0; i < N; i++) {
+                if (!entries[i].used) { victim = i; break; }
+                if (entries[i].lastUse < entries[victim].lastUse) victim = i;
+            }
+            memset(&entries[victim], 0, sizeof(entries[victim]));
+            entries[victim].used = true;
+            memcpy(entries[victim].peer, peer, 6);
+            idx = int(victim);
+        }
+        Entry &e = entries[idx];
+        e.lastUse = clock;
+        e.channel = channel;
+        e.rssi = rssi;
+        e.len = len;
+        e.rxUS = nowUS;
+        e.lastDeliverUS = nowUS;
+        e.replays = 0;
+        memcpy(e.frame, frame, len);
+    }
+
+    void noteData(const uint8_t peer[6], uint64_t nowUS)
+    {
+        if (!peer)
+            return;
+        ++clock;
+        for (unsigned i = 0; i < N; i++) {
+            if (entries[i].used && !memcmp(entries[i].peer, peer, 6)) {
+                entries[i].lastDataUS = nowUS;
+                entries[i].lastUse = clock;
+                return;
+            }
+        }
+    }
+
+    bool takeKeepalive(uint64_t nowUS, uint32_t activeChannel, uint8_t *outBuf, size_t outCap,
+                       size_t *outLen, int32_t *outRssi)
+    {
+        if (!outBuf || !outLen || !outRssi)
+            return false;
+        for (unsigned i = 0; i < N; i++) {
+            Entry &e = entries[i];
+            if (!e.used || e.len < 40 || e.len > outCap || e.channel != activeChannel)
+                continue;
+            if (!timeWithinUS(nowUS, e.lastDataUS, kAfKeepaliveDataWindowUS))
+                continue;
+            if (!timeWithinUS(nowUS, e.rxUS, kAfKeepaliveMaxAgeUS))
+                continue;
+            if (nowUS < e.lastDeliverUS || (nowUS - e.lastDeliverUS) < kAfKeepaliveSilenceUS)
+                continue;
+            memcpy(outBuf, e.frame, e.len);
+            ++e.replays;
+            const uint16_t sc0 = uint16_t(outBuf[22] | (uint16_t(outBuf[23]) << 8));
+            const uint16_t nextSeq = uint16_t(((sc0 >> 4) + e.replays) & 0xfffu);
+            const uint16_t sc1 = uint16_t((nextSeq << 4) | (sc0 & 0xfu));
+            outBuf[22] = uint8_t(sc1);
+            outBuf[23] = uint8_t(sc1 >> 8);
+            const uint32_t deltaUS = uint32_t(nowUS >= e.rxUS ? (nowUS - e.rxUS) : 0ULL);
+            auto advanceU32 = [deltaUS](uint8_t *p) {
+                const uint32_t v = uint32_t(p[0]) | (uint32_t(p[1]) << 8) |
+                    (uint32_t(p[2]) << 16) | (uint32_t(p[3]) << 24);
+                const uint32_t nv = v + deltaUS;
+                p[0] = uint8_t(nv);
+                p[1] = uint8_t(nv >> 8);
+                p[2] = uint8_t(nv >> 16);
+                p[3] = uint8_t(nv >> 24);
+            };
+            advanceU32(outBuf + 32);
+            advanceU32(outBuf + 36);
+            e.lastDeliverUS = nowUS;
+            *outLen = e.len;
+            *outRssi = e.rssi;
+            return true;
+        }
+        return false;
+    }
+};
 
 constexpr unsigned nextTickMs(bool dataActive, bool awSyncOn, uint64_t untilAwUS, bool immediateWork = false)
 {

@@ -601,6 +601,68 @@ int main()
         assert(bgscanDeferWanted(t0, t0 - kBgscanDeferUS + 1000, 0, kQuotaLevelIdle));
         assert(bgscanDeferWanted(t0, 0, t0 - kBgscanDeferUS + 1000, kQuotaLevelIdle));
         assert(!bgscanDeferWanted(t0, t0 - kBgscanDeferUS, 0, kQuotaLevelIdle));
+
+        // BA peer switch guard: hold active BA peer for kBaPeerSwitchQuietUS before switching.
+        assert(!baPeerSwitchAllowed(false, true, true, false, t1, t1 - 1000000ULL));
+        assert(baPeerSwitchAllowed(false, true, true, false, t1, t1 - kBaPeerSwitchQuietUS));
+        assert(!baPeerSwitchAllowed(false, true, true, true, t1, t1 - kBaPeerSwitchQuietUS - 1000ULL));
+        assert(!baPeerSwitchAllowed(true, true, true, false, t1, t1 - kBaPeerSwitchQuietUS - 1000ULL));
+
+        // Two-channel Action-Frame keepalive cache.
+        static PeerAfKeepalive<4> ka{};
+        uint8_t af[64]{};
+        af[0] = 0xd0;
+        const uint16_t initSc = uint16_t(4095u << 4);
+        af[22] = uint8_t(initSc);
+        af[23] = uint8_t(initSc >> 8);
+        af[32] = 0x10; af[33] = 0x27; // phyTime = 10000 (0x2710)
+        af[36] = 0x20; af[37] = 0x4e; // targetTime = 20000 (0x4e20)
+        uint8_t kaOut[128]{};
+        size_t kaLen = 0;
+        int32_t kaRssi = 0;
+
+        const uint64_t tBase = 100000000ULL;
+        ka.noteAction(peer1, af, sizeof(af), 149, -50, tBase);
+        // Does not fire without recent noteData.
+        assert(!ka.takeKeepalive(tBase + kAfKeepaliveSilenceUS + 1000ULL, 149, kaOut, sizeof(kaOut), &kaLen, &kaRssi));
+        // Add live data heartbeat; still does not fire before kAfKeepaliveSilenceUS.
+        ka.noteData(peer1, tBase + 2000000ULL);
+        assert(!ka.takeKeepalive(tBase + kAfKeepaliveSilenceUS - 1ULL, 149, kaOut, sizeof(kaOut), &kaLen, &kaRssi));
+        // Wrong channel does not fire.
+        assert(!ka.takeKeepalive(tBase + kAfKeepaliveSilenceUS + 100000ULL, 6, kaOut, sizeof(kaOut), &kaLen, &kaRssi));
+        // Fires once >= kAfKeepaliveSilenceUS with live data; advances 12-bit seq (4095 -> 0) and LE timestamps.
+        const uint64_t tFire1 = tBase + kAfKeepaliveSilenceUS + 100000ULL;
+        assert(ka.takeKeepalive(tFire1, 149, kaOut, sizeof(kaOut), &kaLen, &kaRssi));
+        assert(kaLen == sizeof(af) && kaRssi == -50);
+        const uint16_t gotSc1 = uint16_t(kaOut[22] | (uint16_t(kaOut[23]) << 8));
+        assert((gotSc1 >> 4) == 0u);
+        auto readU32 = [](const uint8_t *p) -> uint32_t {
+            return uint32_t(p[0]) | (uint32_t(p[1]) << 8) | (uint32_t(p[2]) << 16) | (uint32_t(p[3]) << 24);
+        };
+        const uint32_t d1 = uint32_t(tFire1 - tBase);
+        assert(readU32(kaOut + 32) == 10000u + d1);
+        assert(readU32(kaOut + 36) == 20000u + d1);
+        // Enforces kAfKeepaliveSilenceUS before second replay.
+        ka.noteData(peer1, tFire1 + 500000ULL);
+        assert(!ka.takeKeepalive(tFire1 + kAfKeepaliveSilenceUS - 1ULL, 149, kaOut, sizeof(kaOut), &kaLen, &kaRssi));
+        // Fires second replay advancing seq 0 -> 1.
+        const uint64_t tFire2 = tFire1 + kAfKeepaliveSilenceUS;
+        ka.noteData(peer1, tFire2 - 100000ULL);
+        assert(ka.takeKeepalive(tFire2, 149, kaOut, sizeof(kaOut), &kaLen, &kaRssi));
+        assert((uint16_t(kaOut[22] | (uint16_t(kaOut[23]) << 8)) >> 4) == 1u);
+        // Stops firing once noteData is older than kAfKeepaliveDataWindowUS.
+        const uint64_t tStaleData = (tFire2 - 100000ULL) + kAfKeepaliveDataWindowUS;
+        assert(!ka.takeKeepalive(tStaleData + kAfKeepaliveSilenceUS, 149, kaOut, sizeof(kaOut), &kaLen, &kaRssi));
+        // Stops firing when real AF exceeds kAfKeepaliveMaxAgeUS even with fresh data.
+        ka.noteData(peer1, tBase + kAfKeepaliveMaxAgeUS);
+        assert(!ka.takeKeepalive(tBase + kAfKeepaliveMaxAgeUS + 1000ULL, 149, kaOut, sizeof(kaOut), &kaLen, &kaRssi));
+        // New real noteAction resets rxUS, lastDeliverUS, and replays.
+        const uint64_t tReset = tBase + kAfKeepaliveMaxAgeUS + 2000000ULL;
+        ka.noteAction(peer1, af, sizeof(af), 149, -45, tReset);
+        assert(!ka.takeKeepalive(tReset + 1000000ULL, 149, kaOut, sizeof(kaOut), &kaLen, &kaRssi));
+        ka.noteData(peer1, tReset + 2500000ULL);
+        assert(ka.takeKeepalive(tReset + kAfKeepaliveSilenceUS, 149, kaOut, sizeof(kaOut), &kaLen, &kaRssi));
+        assert(kaRssi == -45 && (uint16_t(kaOut[22] | (uint16_t(kaOut[23]) << 8)) >> 4) == 0u);
     }
     puts("iwm_awdl_mac ok");
     return 0;

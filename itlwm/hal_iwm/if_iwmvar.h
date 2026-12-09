@@ -729,7 +729,7 @@ struct iwm_softc {
     uint64_t sc_awdl_last_peer_svc_us;  /* last peer TLV 2 action frame (two-channel quota boost) */
     /* -itlawdlawsync: wake for peers' Availability Windows on our channel, as iwx. */
     int sc_awdl_awsync;
-    uint32_t sc_awdl_awsync_heard, sc_awdl_awsync_sent;
+    uint32_t sc_awdl_awsync_heard, sc_awdl_awsync_sent, sc_awdl_af_keepalives;
     /* iface161 send gate: hold data TX while the active peer is off-channel or dozing. */
     int sc_awdl_gate_enabled;
     uint8_t sc_awdl_tx_peer[IEEE80211_ADDR_LEN];
