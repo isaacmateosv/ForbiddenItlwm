@@ -694,7 +694,15 @@ struct iwm_softc {
     uint8_t sc_awdl_d_last_uc_dst[2];
     uint64_t sc_awdl_d_last_uc_tx_us, sc_awdl_d_last_uc_ack_us;
     uint32_t sc_awdl_d_rx_uc_us, sc_awdl_d_rx_uc_other, sc_awdl_d_rx_group;
-    uint32_t sc_awdl_d_rx_retry, sc_awdl_d_rx_addba, sc_awdl_d_tx_addba_decl;
+    uint32_t sc_awdl_d_rx_retry, sc_awdl_d_rx_dup, sc_awdl_d_rx_addba, sc_awdl_d_tx_addba_decl;
+    uint32_t sc_awdl_bgscan_deferred;
+    /* Stage 4: hardware RX Block Ack on kPeerStaId (3) with promiscuous filter off while active. */
+    int sc_awdl_ba_peer_added, sc_awdl_ba_filter_off, sc_awdl_ba_failed_gen;
+    uint8_t sc_awdl_ba_peer[IEEE80211_ADDR_LEN];
+    uint8_t sc_awdl_ba_tids, sc_awdl_ba_tid_teardown, sc_awdl_ba_tid_token[8];
+    uint16_t sc_awdl_ba_seq;
+    uint64_t sc_awdl_ba_last_us;
+    uint32_t sc_awdl_ba_sessions, sc_awdl_ba_answers, sc_awdl_ba_delbas, sc_awdl_ba_status;
     uint64_t sc_awdl_d_last_rx_us;
     uint32_t sc_awdl_cmd_retries;
     /* Command-ring leak/recovery telemetry (ITLIwmCmdRing). */

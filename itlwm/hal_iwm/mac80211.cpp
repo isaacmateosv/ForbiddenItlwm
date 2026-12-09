@@ -2339,6 +2339,8 @@ iwm_update_quotas(struct iwm_softc *sc, struct iwm_node *in, int running)
             const unsigned share = isListener ? split.listener : split.station;
             cmd.quotas[idx].quota = htole32(share);
             cmd.quotas[idx].max_duration = htole32(0);
+            if (isListener && sc->sc_awdl_quota_boost >= (int)IwmAwdl::kQuotaLevelActive)
+                low_latency[idx] = htole32(IWM_QUOTA_LOW_LATENCY_TX | IWM_QUOTA_LOW_LATENCY_RX);
         } else {
             cmd.quotas[idx].quota = htole32(quota * n_ifs[i]);
             cmd.quotas[idx].max_duration = htole32(0);
@@ -3819,6 +3821,11 @@ iwm_stop(struct _ifnet *ifp)
     sc->sc_awdl_sta_active = 0;
     sc->sc_awdl_multi = 0;
     sc->sc_awdl_quota_boost = 0;
+    sc->sc_awdl_ba_peer_added = 0;
+    sc->sc_awdl_ba_tids = 0;
+    sc->sc_awdl_ba_tid_teardown = 0;
+    sc->sc_awdl_ba_filter_off = 0;
+    sc->sc_awdl_ba_last_us = 0;
     sc->sc_awdl_held = 0;
     sc->sc_awdl_last_op = NULL;
     sc->sc_awdl_width = 0;

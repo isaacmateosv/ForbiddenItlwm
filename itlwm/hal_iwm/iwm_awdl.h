@@ -68,7 +68,11 @@ inline void listenerAddress(const uint8_t station[6], uint8_t out[6])
 
 /* Stage 3b/3c: the listener's station and queue, as Linux's snif station. */
 constexpr uint8_t kStaId = 2;        /* IWM_MONITOR_STA_ID; unused in station mode */
+constexpr uint8_t kPeerStaId = 3;    /* Stage 4 RX Block Ack peer station (IWM_STA_LINK, < IWM_STATION_COUNT) */
 constexpr uint8_t kQueue = 2;        /* IWM_DQA_INJECT_MONITOR_QUEUE; its ring is allocated at attach */
+constexpr uint64_t kBaPeerIdleUS = 30000000ULL;     /* retire RX BA peer station after 30 s idle */
+constexpr uint64_t kBgscanDeferUS = 15000000ULL;    /* defer en0 bgscans for 15 s during active AirDrop */
+constexpr uint64_t kRxDupWindowUS = 2000000ULL;
 constexpr unsigned kTxIntervalMs = 100;     /* sync interval while data flows (iwx) */
 constexpr unsigned kSyncIdleMs = 45;        /* sync interval when idle (iwx kSyncIdleIntervalUS) */
 constexpr unsigned kDataActiveMs = 1000;    /* "data flows" = data sent or received this recently */
@@ -237,6 +241,70 @@ constexpr bool quotaBoostWanted(uint64_t nowUS, uint64_t lastDataUS, bool hasQue
 {
     return quotaLevelWanted(nowUS, lastDataUS, hasQueuedTx, lastPeerSvcUS, 0) >= kQuotaLevelActive;
 }
+
+/* Defer periodic en0 background scans while AirDrop is actively transferring or discovering services. */
+constexpr bool bgscanDeferWanted(uint64_t nowUS, uint64_t lastDataUS, uint64_t lastPeerSvcUS,
+                                 uint8_t quotaLevel)
+{
+    return quotaLevel >= kQuotaLevelActive ||
+        timeWithinUS(nowUS, lastDataUS, kBgscanDeferUS) ||
+        timeWithinUS(nowUS, lastPeerSvcUS, kBgscanDeferUS);
+}
+
+/*
+ * Per-peer IEEE 802.11 RX duplicate filter for AWDL unicast data frames (separate from
+ * the station AP's dup_data so promiscuous / AP traffic can never clobber AWDL retries
+ * and duplicate 802.11 retries never trigger bogus TCP DupACKs / Fast Retransmits).
+ */
+template <unsigned N>
+struct PeerRxDupFilter {
+    struct Entry {
+        bool used;
+        uint8_t peer[6];
+        uint32_t lastUse;
+        bool seen[9];         /* TID 0..7 + slot 8 for non-QoS */
+        uint16_t lastSeq[9];
+        uint64_t lastUS[9];
+    };
+    Entry entries[N];
+    uint32_t clock;
+
+    void clear() { memset(this, 0, sizeof(*this)); }
+
+    bool isDuplicateAndNote(const uint8_t peer[6], uint8_t tid, uint16_t seqCtrl, bool isRetry, uint64_t nowUS)
+    {
+        if (!peer)
+            return false;
+        const unsigned t = tid < 8 ? tid : 8u;
+        ++clock;
+        int idx = -1;
+        for (unsigned i = 0; i < N; i++) {
+            if (entries[i].used && !memcmp(entries[i].peer, peer, 6)) {
+                idx = int(i);
+                break;
+            }
+        }
+        if (idx < 0) {
+            unsigned victim = 0;
+            for (unsigned i = 0; i < N; i++) {
+                if (!entries[i].used) { victim = i; break; }
+                if (entries[i].lastUse < entries[victim].lastUse) victim = i;
+            }
+            memset(&entries[victim], 0, sizeof(entries[victim]));
+            entries[victim].used = true;
+            memcpy(entries[victim].peer, peer, 6);
+            idx = int(victim);
+        }
+        Entry &e = entries[idx];
+        e.lastUse = clock;
+        const bool dup = isRetry && e.seen[t] && e.lastSeq[t] == seqCtrl &&
+            timeWithinUS(nowUS, e.lastUS[t], kRxDupWindowUS);
+        e.seen[t] = true;
+        e.lastSeq[t] = seqCtrl;
+        e.lastUS[t] = nowUS;
+        return dup;
+    }
+};
 
 /* Effective listener PHY width in MHz: PHY 1 is always 20 MHz; PHY 0 matches the station's BSS width. */
 constexpr unsigned listenerWidthMhz(bool multi, unsigned stationWidthMhz)
@@ -441,6 +509,27 @@ enum FrameKind : uint8_t {
 constexpr size_t kAddbaFrameLen = 33;
 constexpr uint16_t kStatusRequestDeclined = 37;
 
+inline bool buildAddbaDeclineFields(const uint8_t peer[6], const uint8_t ownAddr[6], const uint8_t bssid[6],
+                                     uint8_t token, uint8_t tid, bool immediate, uint8_t out[kAddbaFrameLen])
+{
+    if (!peer || !ownAddr || !bssid || !out || (peer[0] & 1) || tid >= 8)
+        return false;
+    memset(out, 0, kAddbaFrameLen);
+    out[0] = 0xd0;                                 /* Management / Action */
+    memcpy(out + 4, peer, 6);                      /* addr1 (DA) = peer SA */
+    memcpy(out + 10, ownAddr, 6);                  /* addr2 (SA) = our AWDL MAC */
+    memcpy(out + 16, bssid, 6);                    /* addr3 = AWDL BSSID */
+    out[24] = 3;                                   /* Category: Block Ack */
+    out[25] = 1;                                   /* Action: ADDBA Response */
+    out[26] = token;                               /* Dialog Token */
+    out[27] = uint8_t(kStatusRequestDeclined & 0xff);
+    out[28] = uint8_t(kStatusRequestDeclined >> 8);
+    const uint16_t baParam = uint16_t((immediate ? 2u : 0u) | (unsigned(tid) << 2));
+    out[29] = uint8_t(baParam & 0xff);             /* BA Policy + TID; A-MSDU=0, BufSize=0 */
+    out[30] = uint8_t(baParam >> 8);
+    return true;
+}
+
 inline bool buildAddbaDecline(const uint8_t *req, size_t reqLen, const uint8_t ownAddr[6],
                               uint8_t out[kAddbaFrameLen])
 {
@@ -448,22 +537,9 @@ inline bool buildAddbaDecline(const uint8_t *req, size_t reqLen, const uint8_t o
         return false;
     if (req[0] != 0xd0 || req[24] != 3 || req[25] != 0)
         return false;
-    if (req[10] & 1)
-        return false;
-    memset(out, 0, kAddbaFrameLen);
-    out[0] = 0xd0;                                 /* Management / Action */
-    memcpy(out + 4, req + 10, 6);                  /* addr1 (DA) = peer SA */
-    memcpy(out + 10, ownAddr, 6);                  /* addr2 (SA) = our AWDL MAC */
-    memcpy(out + 16, kAwdlBssid, 6);               /* addr3 = AWDL BSSID */
-    out[24] = 3;                                   /* Category: Block Ack */
-    out[25] = 1;                                   /* Action: ADDBA Response */
-    out[26] = req[26];                             /* Dialog Token */
-    out[27] = uint8_t(kStatusRequestDeclined & 0xff);
-    out[28] = uint8_t(kStatusRequestDeclined >> 8);
-    const uint16_t baParam = uint16_t((uint16_t(req[27]) | (uint16_t(req[28]) << 8)) & 0x003eu);
-    out[29] = uint8_t(baParam & 0xff);             /* BA Policy + TID; A-MSDU=0, BufSize=0 */
-    out[30] = uint8_t(baParam >> 8);
-    return true;
+    const uint16_t params = uint16_t(req[27] | (uint16_t(req[28]) << 8));
+    const uint8_t tid = uint8_t((params >> 2) & 0x0fu);
+    return buildAddbaDeclineFields(req + 10, ownAddr, kAwdlBssid, req[26], tid, (params & 2u) != 0, out);
 }
 
 inline FrameKind classify(const uint8_t *frame, size_t length, bool isSync)

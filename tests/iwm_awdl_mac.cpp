@@ -547,6 +547,31 @@ int main()
         }
         assert(pc.peers() == 4 && pc.evictions == 1);
     }
+
+    // Per-peer 802.11 RX duplicate filter and background scan deferral.
+    {
+        static PeerRxDupFilter<4> dups{};
+        const uint8_t peer1[6] = {0x02, 0, 0, 0, 0, 0x01};
+        const uint8_t peer2[6] = {0x02, 0, 0, 0, 0, 0x02};
+        const uint64_t t0 = 50000000ULL;
+        // Initial frame accepted; non-retry same seq accepted; retry same seq within 2 s dropped.
+        assert(!dups.isDuplicateAndNote(peer1, 0, 0x1230, false, t0));
+        assert(!dups.isDuplicateAndNote(peer1, 0, 0x1230, false, t0 + 1000));
+        assert(dups.isDuplicateAndNote(peer1, 0, 0x1230, true, t0 + 2000));
+        // Different TID or different peer is not a duplicate.
+        assert(!dups.isDuplicateAndNote(peer1, 1, 0x1230, true, t0 + 3000));
+        assert(!dups.isDuplicateAndNote(peer2, 0, 0x1230, true, t0 + 4000));
+        // Same seq retried past kRxDupWindowUS is accepted again.
+        assert(!dups.isDuplicateAndNote(peer1, 0, 0x1230, true, t0 + 2000 + kRxDupWindowUS + 1));
+
+        // Background scan deferral: off when idle or peer-only, on during active AirDrop / discovery.
+        assert(!bgscanDeferWanted(t0, 0, 0, kQuotaLevelIdle));
+        assert(!bgscanDeferWanted(t0, 0, 0, kQuotaLevelPeer));
+        assert(bgscanDeferWanted(t0, 0, 0, kQuotaLevelActive));
+        assert(bgscanDeferWanted(t0, t0 - kBgscanDeferUS + 1000, 0, kQuotaLevelIdle));
+        assert(bgscanDeferWanted(t0, 0, t0 - kBgscanDeferUS + 1000, kQuotaLevelIdle));
+        assert(!bgscanDeferWanted(t0, t0 - kBgscanDeferUS, 0, kQuotaLevelIdle));
+    }
     puts("iwm_awdl_mac ok");
     return 0;
 }

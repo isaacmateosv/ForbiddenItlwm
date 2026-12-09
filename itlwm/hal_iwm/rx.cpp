@@ -473,6 +473,11 @@ iwm_detect_duplicate(struct iwm_softc *sc, mbuf_t m,
         (hasqos && (subtype & IEEE80211_FC0_SUBTYPE_NODATA)) ||
         IEEE80211_IS_MULTICAST(wh->i_addr1))
         return 0;
+
+    if (!memcmp(wh->i_addr3, IwmAwdl::kAwdlBssid, IEEE80211_ADDR_LEN) ||
+        (sc->sc_awdl_active && sc->sc_awdl_addr_known &&
+         !memcmp(wh->i_addr1, sc->sc_awdl_addr, IEEE80211_ADDR_LEN)))
+        return 0;
     
     if (hasqos) {
         tid = (ieee80211_get_qos(wh) & IEEE80211_QOS_TID);

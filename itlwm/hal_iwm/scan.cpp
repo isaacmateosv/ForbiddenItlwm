@@ -120,6 +120,7 @@
  */
 
 #include "ItlIwm.hpp"
+#include "iwm_awdl.h"
 #include "rs.h"
 #ifdef AIRPORT_WCL
 #include "../../ForbiddenItlwm/WCL/WCL.hpp"
@@ -1023,6 +1024,22 @@ iwm_bgscan(struct ieee80211com *ic)
     
     if (sc->sc_flags & IWM_FLAG_SCANNING)
         return 0;
+
+    if (sc->sc_awdl_active && !sc->sc_awdl_held && !sc->sc_awdl_latched &&
+        ic->ic_state == IEEE80211_S_RUN
+#ifdef AIRPORT_WCL
+        && ic->ic_wcl_scan_ssid_length == 0
+#endif
+        ) {
+        uint64_t ns;
+        absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+        const uint64_t nowUS = ns / 1000ULL;
+        if (IwmAwdl::bgscanDeferWanted(nowUS, sc->sc_awdl_last_data_us, sc->sc_awdl_last_peer_svc_us,
+                                       (uint8_t)sc->sc_awdl_quota_boost)) {
+            sc->sc_awdl_bgscan_deferred++;
+            return EBUSY;
+        }
+    }
     
     if (isset(sc->sc_enabled_capa, IWM_UCODE_TLV_CAPA_UMAC_SCAN))
         err = that->iwm_umac_scan(sc, 1);
