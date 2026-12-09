@@ -2303,7 +2303,7 @@ iwm_update_quotas(struct iwm_softc *sc, struct iwm_node *in, int running)
      * IWM_MAX_QUOTA fragments. Divide these fragments
      * between all the bindings that require quota. When two-channel AWDL is
      * active (station PHY 0 + listener PHY 1), apply IwmAwdl::twoChannelQuota()
-     * so active AirDrop traffic gets 88/128 while keeping station en0/internet responsive.
+     * so active AirDrop traffic gets 84/128 while keeping station en0/internet responsive.
      */
     num_active_macs = 0;
     for (i = 0; i < IWM_MAX_BINDINGS; i++) {

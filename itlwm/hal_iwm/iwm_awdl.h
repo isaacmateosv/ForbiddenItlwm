@@ -164,11 +164,11 @@ inline Placement choosePlacement(unsigned station, uint32_t ref6, uint32_t ref44
 
 /* Two bindings share the firmware's session (IWM_MAX_QUOTA fragments), as iwlmvm quota.c does. */
 constexpr unsigned kMaxQuota = 128;
-constexpr unsigned kQuotaIdleAwdl = 32;     /* 25.0% AWDL / 75.0% station while no peer is nearby */
-constexpr unsigned kQuotaPeerAwdl = 44;     /* 34.4% AWDL / 65.6% station while a peer is heard on our channel */
-constexpr unsigned kQuotaBoostAwdl = 88;    /* 68.8% AWDL / 31.3% station while AirDrop is active */
+constexpr unsigned kQuotaIdleAwdl = 48;     /* 37.5% AWDL / 62.5% station while no peer is nearby */
+constexpr unsigned kQuotaPeerAwdl = 64;     /* 50.0% AWDL / 50.0% station while a peer is heard on our channel */
+constexpr unsigned kQuotaBoostAwdl = 84;    /* 65.6% AWDL / 34.4% station while AirDrop is active */
 constexpr uint64_t kQuotaPeerHoldUS = 10000000ULL;   /* hold peer-discovery tier 10 s after last peer action frame */
-constexpr uint64_t kQuotaBoostHoldUS = 8000000ULL;   /* hold active tier 8 s after last data / service frame */
+constexpr uint64_t kQuotaBoostHoldUS = 10000000ULL;  /* hold active tier 10 s after last data / service frame */
 constexpr uint64_t kQuotaRetryBackoffUS = 250000ULL; /* wait 250 ms after transient ENOSPC before retrying quota */
 
 enum QuotaLevel : uint8_t {

@@ -724,6 +724,8 @@ struct iwm_softc {
     uint32_t sc_awdl_p_peer_rej[16];
     /* Action frames awdl0's parser (ItlAWDL::parseAction) would refuse; no longer forwarded. */
     uint32_t sc_awdl_rej_notawdl, sc_awdl_rej_unsupported, sc_awdl_rej_malformed;
+    uint32_t sc_awdl_zero_pad_trimmed, sc_awdl_rej_tail;
+    uint16_t sc_awdl_rej_len;
     uint8_t sc_awdl_rej_version, sc_awdl_rej_subtype, sc_awdl_rej_flags;
     uint64_t sc_awdl_last_data_us;      /* last AWDL data sent or received (sync pacing) */
     uint64_t sc_awdl_last_peer_svc_us;  /* last peer TLV 2 action frame (two-channel quota boost) */
