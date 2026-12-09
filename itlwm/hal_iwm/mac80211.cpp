@@ -2303,7 +2303,7 @@ iwm_update_quotas(struct iwm_softc *sc, struct iwm_node *in, int running)
      * IWM_MAX_QUOTA fragments. Divide these fragments
      * between all the bindings that require quota. When two-channel AWDL is
      * active (station PHY 0 + listener PHY 1), apply IwmAwdl::twoChannelQuota()
-     * so active AirDrop traffic gets 104/128 without starving station beacons.
+     * so active AirDrop traffic gets 84/128 while keeping station en0/internet responsive.
      */
     num_active_macs = 0;
     for (i = 0; i < IWM_MAX_BINDINGS; i++) {
@@ -2323,7 +2323,6 @@ iwm_update_quotas(struct iwm_softc *sc, struct iwm_node *in, int running)
         quota_rem = IWM_MAX_QUOTA % num_active_macs;
     }
     
-    uint32_t low_latency[IWM_MAX_BINDINGS] = {};
     for (idx = 0, i = 0; i < IWM_MAX_BINDINGS; i++) {
         if (colors[i] < 0)
             continue;
@@ -2339,8 +2338,6 @@ iwm_update_quotas(struct iwm_softc *sc, struct iwm_node *in, int running)
             const unsigned share = isListener ? split.listener : split.station;
             cmd.quotas[idx].quota = htole32(share);
             cmd.quotas[idx].max_duration = htole32(0);
-            if (isListener && sc->sc_awdl_quota_boost >= (int)IwmAwdl::kQuotaLevelActive)
-                low_latency[idx] = htole32(IWM_QUOTA_LOW_LATENCY_TX | IWM_QUOTA_LOW_LATENCY_RX);
         } else {
             cmd.quotas[idx].quota = htole32(quota * n_ifs[i]);
             cmd.quotas[idx].max_duration = htole32(0);
@@ -2362,7 +2359,7 @@ iwm_update_quotas(struct iwm_softc *sc, struct iwm_node *in, int running)
             cmd_v2.quotas[i].quota = cmd.quotas[i].quota;
             cmd_v2.quotas[i].max_duration =
             cmd.quotas[i].max_duration;
-            cmd_v2.quotas[i].low_latency = low_latency[i];
+            cmd_v2.quotas[i].low_latency = htole32(IWM_QUOTA_LOW_LATENCY_NONE);
         }
         return iwm_send_cmd_pdu(sc, IWM_TIME_QUOTA_CMD, 0,
                                 sizeof(cmd_v2), &cmd_v2);
