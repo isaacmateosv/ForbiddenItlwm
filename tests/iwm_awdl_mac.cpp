@@ -664,6 +664,18 @@ int main()
         assert(ka.takeKeepalive(tReset + kAfKeepaliveSilenceUS, 149, kaOut, sizeof(kaOut), &kaLen, &kaRssi));
         assert(kaRssi == -45 && (uint16_t(kaOut[22] | (uint16_t(kaOut[23]) << 8)) >> 4) == 0u);
     }
+
+    // Two-channel RX BA filter: stay off on bidirectional peer activity, restore PROMISC after 5 s idle.
+    {
+        const uint64_t tLast = 10000000ULL;
+        assert(!baFilterOffWanted(false, true, tLast, tLast));
+        assert(!baFilterOffWanted(true, false, tLast, tLast));
+        assert(!baFilterOffWanted(true, true, tLast, 0));
+        assert(baFilterOffWanted(true, true, tLast, tLast));
+        assert(baFilterOffWanted(true, true, tLast + kBaFilterIdleUS - 1ULL, tLast));
+        assert(!baFilterOffWanted(true, true, tLast + kBaFilterIdleUS, tLast));
+        assert(baFilterOffWanted(true, true, tLast, tLast + 50ULL));
+    }
     puts("iwm_awdl_mac ok");
     return 0;
 }

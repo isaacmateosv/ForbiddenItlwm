@@ -59,8 +59,6 @@ static IwmAwdl::PeerAfKeepalive<4> iwm_awdl_af_keepalive;
 static uint8_t iwm_awdl_ka_buf[IwmAwdl::kAfKeepaliveMaxBytes];
 /* Pending peer ADDBA requests (noted in gate, handled by iwm_awdl_ba_handle on sc_nswq). */
 static ItlAWDL::PendingAddbaRequests iwm_awdl_ba_pending;
-/* Two-channel promiscuous filter hysteresis across active RX BA sessions (on sc_nswq / awdl_attach). */
-static ItlAWDL::BaFilterState iwm_awdl_ba_filter{};
 
 /* One AWDL data frame for awdl0, with the four zero bytes after it awdl0 expects (RX is in the gate). */
 static uint8_t iwm_awdl_data_buf[2304 + 4];
@@ -167,7 +165,6 @@ iwm_awdl_attach(struct iwm_softc *sc)
     iwm_awdl_rx_dups.clear();
     iwm_awdl_af_keepalive.clear();
     iwm_awdl_ba_pending.clear();
-    iwm_awdl_ba_filter = ItlAWDL::BaFilterState{};
     sc->sc_awdl_ba_failed_gen = -1;
     /* Two-channel mode: the listener on PHY 1 when the station isn't on an allowed AWDL channel. */
     sc->sc_awdl_multi_enabled = sc->sc_awdl_sta_enabled &&
@@ -573,7 +570,6 @@ iwm_awdl_mac_add(struct iwm_softc *sc)
     sc->sc_awdl_ba_tids = 0;
     sc->sc_awdl_ba_tid_teardown = 0;
     sc->sc_awdl_ba_filter_off = 0;
-    iwm_awdl_ba_filter = ItlAWDL::BaFilterState{};
     sc->sc_awdl_ba_last_us = 0;
     if (getMainWorkLoop() && getMainWorkLoop()->inGate()) {
         iwm_awdl_peer_schedules.clear();
@@ -688,7 +684,6 @@ iwm_awdl_mac_remove(struct iwm_softc *sc, const char *why)
         sc->sc_awdl_ba_tids = 0;
         sc->sc_awdl_ba_tid_teardown = 0;
         sc->sc_awdl_ba_filter_off = 0;
-        iwm_awdl_ba_filter = ItlAWDL::BaFilterState{};
         sc->sc_awdl_ba_last_us = 0;
         sc->sc_awdl_active = 0;
         IOLockUnlock(sc->sc_awdl_lock);
@@ -1417,7 +1412,6 @@ iwm_awdl_ba_remove_peer(struct iwm_softc *sc, bool restoreFilter)
     sc->sc_awdl_ba_peer_added = 0;
     sc->sc_awdl_ba_tids = 0;
     sc->sc_awdl_ba_tid_teardown = 0;
-    iwm_awdl_ba_filter = ItlAWDL::BaFilterState{};
     sc->sc_awdl_ba_last_us = 0;
     if (sc->sc_awdl_ba_filter_off) {
         sc->sc_awdl_ba_filter_off = 0;
@@ -1446,11 +1440,12 @@ iwm_awdl_ba_handle(struct iwm_softc *sc)
         bool idleExpired;
         bool peerSwitched;
         bool baActive;
-        uint32_t rxFrames;
+        bool filterOff;
+        uint64_t baLastUS;
         uint8_t retireTids;
         uint8_t retirePeer[IEEE80211_ADDR_LEN];
         ItlAWDL::AddbaRequest req;
-    } work{sc, gen, iwm_awdl_uptime_us(), 0, false, false, false, false, 0, 0, {}, {}};
+    } work{sc, gen, iwm_awdl_uptime_us(), 0, false, false, false, false, false, 0, 0, {}, {}};
     if (!getMainCommandGate())
         return;
     getMainCommandGate()->runAction(
@@ -1469,16 +1464,18 @@ iwm_awdl_ba_handle(struct iwm_softc *sc)
                                                            s->sc_awdl_tx_peer_valid != 0, sameBaPeer,
                                                            w->now, s->sc_awdl_ba_last_us);
             w->baActive = (s->sc_awdl_ba_peer_added != 0 && s->sc_awdl_ba_tids != 0);
-            w->rxFrames = s->sc_awdl_d_rx_uc_us;
+            w->filterOff = (s->sc_awdl_ba_filter_off != 0);
+            w->baLastUS = s->sc_awdl_ba_last_us;
             if (w->idleExpired || w->peerSwitched) {
                 memcpy(w->retirePeer, s->sc_awdl_ba_peer, IEEE80211_ADDR_LEN);
                 w->retireTids = s->sc_awdl_ba_tids;
             }
             return kIOReturnSuccess;
         }, &work);
-    bool filterToggle = false;
-    if (work.baActive && sc->sc_awdl_multi && !work.idleExpired && !work.peerSwitched && !work.hasReq)
-        filterToggle = ItlAWDL::noteBaFilterTraffic(iwm_awdl_ba_filter, work.now, work.rxFrames);
+    const bool wantFilterOff = IwmAwdl::baFilterOffWanted(
+        sc->sc_awdl_multi != 0, work.baActive && !work.idleExpired && !work.peerSwitched,
+        work.now, work.baLastUS);
+    const bool filterToggle = !work.hasReq && (wantFilterOff != work.filterOff);
     if (!work.hasReq && !work.teardown && !work.idleExpired && !work.peerSwitched && !filterToggle)
         return;
 
@@ -1631,26 +1628,18 @@ iwm_awdl_ba_handle(struct iwm_softc *sc)
                 sc->sc_awdl_ba_last_us = work.now;
                 sendAccept = true;
             }
-            if (sendAccept && sc->sc_awdl_multi && gen == sc->sc_generation) {
-                iwm_awdl_ba_filter.lastCheckUS = work.now;
-                iwm_awdl_ba_filter.lastFrames = work.rxFrames;
-                iwm_awdl_ba_filter.quietChecks = 0;
-                iwm_awdl_ba_filter.off = true;
-            }
         }
     }
     if (sc->sc_awdl_ba_peer_added && sc->sc_awdl_ba_tids && sc->sc_awdl_multi && gen == sc->sc_generation) {
-        const int wantFilterOff = iwm_awdl_ba_filter.off ? 1 : 0;
-        if (wantFilterOff != sc->sc_awdl_ba_filter_off) {
+        const int wantOff = IwmAwdl::baFilterOffWanted(true, true, work.now, sc->sc_awdl_ba_last_us) ? 1 : 0;
+        if (wantOff != sc->sc_awdl_ba_filter_off) {
             const int prevFilterOff = sc->sc_awdl_ba_filter_off;
-            sc->sc_awdl_ba_filter_off = wantFilterOff;
-            sc->sc_awdl_last_op = wantFilterOff ? "ba-filter-off" : "ba-filter-on";
+            sc->sc_awdl_ba_filter_off = wantOff;
+            sc->sc_awdl_last_op = wantOff ? "ba-filter-off" : "ba-filter-on";
             const int ferr = iwm_awdl_mac_cmd(sc, IWM_FW_CTXT_ACTION_MODIFY);
             sc->sc_awdl_last_op = NULL;
-            if (ferr) {
+            if (ferr)
                 sc->sc_awdl_ba_filter_off = prevFilterOff;
-                iwm_awdl_ba_filter.off = (prevFilterOff != 0);
-            }
             changed = true;
         }
     }

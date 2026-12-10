@@ -72,6 +72,7 @@ constexpr uint8_t kPeerStaId = 3;    /* Stage 4 RX Block Ack peer station (IWM_S
 constexpr uint8_t kQueue = 2;        /* IWM_DQA_INJECT_MONITOR_QUEUE; its ring is allocated at attach */
 constexpr uint64_t kBaPeerIdleUS = 60000000ULL;     /* retire RX BA peer station after 60 s idle */
 constexpr uint64_t kBaPeerSwitchQuietUS = 5000000ULL; /* hold active BA peer 5 s before TX to another peer can retire it */
+constexpr uint64_t kBaFilterIdleUS = 5000000ULL;    /* restore PROMISC 5 s after last BA-peer TX/RX activity */
 /* Intel 8265 (non-MQRX) returns IWM_ADD_STA_SUCCESS without BAID_VALID_MASK; only MQRX sets BAID_VALID_MASK. */
 constexpr bool addBaTidOk(int err, uint32_t status, uint32_t statusMask, uint32_t statusSuccess,
                           bool mqrxSupported, uint32_t baidValidMask)
@@ -238,6 +239,17 @@ constexpr bool baPeerSwitchAllowed(bool hasReq, bool baPeerAdded, bool txPeerVal
 {
     return !hasReq && baPeerAdded && txPeerValid && !samePeer &&
         !timeWithinUS(nowUS, baLastUS, kBaPeerSwitchQuietUS);
+}
+
+/*
+ * Keep listener PROMISC off while an active two-channel RX BA peer has recent
+ * TX or RX data activity (so firmware hardware-ACKs both inbound bursts and
+ * sparse outbound TCP/QUIC ACKs), and restore PROMISC once idle in both
+ * directions so multicast/Bonjour and other peers are not blinded.
+ */
+constexpr bool baFilterOffWanted(bool multi, bool baActive, uint64_t nowUS, uint64_t baLastUS)
+{
+    return multi && baActive && timeWithinUS(nowUS, baLastUS, kBaFilterIdleUS);
 }
 
 constexpr uint8_t quotaLevelWanted(uint64_t nowUS, uint64_t lastDataUS, bool hasQueuedTx,
