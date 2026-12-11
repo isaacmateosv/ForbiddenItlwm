@@ -20,7 +20,16 @@ struct State {
     uint32_t addressedSets; bool legacyAddressSent;
     uint8_t setAddress[32][6]; uint32_t knownSetAddresses;
 };
-enum : uint16_t { kOpLeScanParams = 0x200b };
+enum : uint16_t { kOpLeScanParams = 0x200b, kOpLeScanEnable = 0x200c };
+// Intel 4.x controllers apply LE Set Scan Enable's Filter_Duplicates for the whole scan: a nearby
+// device is reported once and then never again until bluetoothd restarts the scan, so sharingd
+// "loses" it (Contacts Only AirDrop's Bonjour server stops; a sender never sees the receiver come
+// back). Apple's own controllers keep reporting. bluetoothd de-duplicates in software, so the
+// controller filter is turned off. Returns true when the command's byte 4 must become 0.
+inline bool wantsScanDupFilterOff(const uint8_t *hci, size_t length) {
+    return hci && length >= 5 && uint16_t(hci[0] | hci[1] << 8) == kOpLeScanEnable && hci[2] >= 2 &&
+        hci[3] == 1 && hci[4] != 0;
+}
 // True once per controller start, before the first legacy scan parameters command.
 inline bool wantsLegacyScanAddress(State &s, const uint8_t *hci, size_t length) {
     if (!hci || length < 3 || uint16_t(hci[0] | hci[1] << 8) != kOpLeScanParams || s.legacyAddressSent)

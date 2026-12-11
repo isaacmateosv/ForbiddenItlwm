@@ -192,5 +192,15 @@ int main(){
         const uint32_t exp=d.expired;
         assert(extraRemoteReads(d,rst,3,t0)==0&&d.aborts==2&&d.expired==exp);
     }
+    {   // Scan duplicate filter: enabling with Filter_Duplicates=1 is rewritten, nothing else.
+        const uint8_t on[5] = {0x0c, 0x20, 2, 1, 1}, onNoDup[5] = {0x0c, 0x20, 2, 1, 0};
+        const uint8_t off[5] = {0x0c, 0x20, 2, 0, 1}, params[5] = {0x0b, 0x20, 2, 1, 1};
+        assert(BTLEAdv::wantsScanDupFilterOff(on, 5));
+        assert(!BTLEAdv::wantsScanDupFilterOff(onNoDup, 5));
+        assert(!BTLEAdv::wantsScanDupFilterOff(off, 5));
+        assert(!BTLEAdv::wantsScanDupFilterOff(params, 5));
+        assert(!BTLEAdv::wantsScanDupFilterOff(on, 4));
+        assert(!BTLEAdv::wantsScanDupFilterOff(nullptr, 5));
+    }
     puts("BTLEAdvFixup HCI decisions: passed (host only)");
 }

@@ -23,6 +23,8 @@
 // Lilu's onProcLoad route was tried first and didn't apply to this process.
 static mach_vm_address_t orig_cs_validate {};
 static bool patchScanning {};
+static bool scanDupFilterOff {};
+static uint32_t scanDupOff {};
 // -btleadvlegacy: Bluetooth 4.x controllers (8260/8265, ...). bluetoothd's advertising set commands are
 // translated to legacy advertising (BTLEAdvLegacy.hpp, from Amossella/continuity-latitude-5580), and the
 // extended scanning and extended connection patches stay off.
@@ -413,6 +415,22 @@ static IOReturn patched_device_request(void *that, IOService *provider, Standard
             descriptor->readBytes(0, hci, hciLength);
             descriptor->complete(kIODirectionOut);
         }
+        // Keep the controller reporting nearby devices for the whole scan (see BTLEAdvHci.hpp).
+        if (scanDupFilterOff && BTLEAdv::wantsScanDupFilterOff(hci, hciLength)) {
+            const uint8_t zero = 0;
+            bool written = false;
+            if (data) {
+                static_cast<uint8_t *>(data)[4] = 0;
+                written = true;
+            } else if (descriptor && descriptor->prepare(kIODirectionOut) == kIOReturnSuccess) {
+                written = descriptor->writeBytes(4, &zero, 1) == 1;
+                descriptor->complete(kIODirectionOut);
+            }
+            if (written) {
+                hci[4] = 0;
+                noteHook("BTLEAdvScanDupOff", bumpCounter(scanDupOff));
+            }
+        }
     }
     if (legacyMode && hciLength >= 3 && provider) {
         static bool sawLegacyCommand {};
@@ -711,6 +729,7 @@ PluginConfiguration ADDPR(config) {
         if (!checkKernelArgument("-btleadv"))
             return;
         legacyMode = checkKernelArgument("-btleadvlegacy");
+        scanDupFilterOff = !checkKernelArgument("-btlekeepdupfilter");
         // Advertising alone, to compare with both. Legacy controllers have neither extended scanning
         // nor extended connections: only the advertising and random address patches.
         patchScanning = !legacyMode && !checkKernelArgument("-btlenoscan");
