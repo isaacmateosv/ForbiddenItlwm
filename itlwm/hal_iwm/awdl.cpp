@@ -235,9 +235,9 @@ iwm_awdl_mac_cmd(struct iwm_softc *sc, uint32_t action)
          * (it would take the station's frames). On its own channel (PHY 1) the
          * listener also needs AWDL's unicast data, so promiscuous there, as iwx.
          */
-        cmd.filter_flags = htole32((sc->sc_awdl_want_multi && !sc->sc_awdl_ba_filter_off) ?
-            (IWM_MAC_FILTER_IN_PROMISC | IWM_MAC_FILTER_IN_CONTROL_AND_MGMT | IWM_MAC_FILTER_ACCEPT_GRP) :
-            IWM_MAC_FILTER_ACCEPT_GRP);
+        cmd.filter_flags = htole32(IwmAwdl::listenerFilterFlags(
+            sc->sc_awdl_want_multi != 0, sc->sc_awdl_ba_filter_off != 0,
+            IWM_MAC_FILTER_IN_PROMISC, IWM_MAC_FILTER_IN_CONTROL_AND_MGMT, IWM_MAC_FILTER_ACCEPT_GRP));
     }
     return iwm_send_cmd_pdu(sc, IWM_MAC_CONTEXT_CMD, 0, sizeof(cmd), &cmd);
 }
@@ -1646,7 +1646,8 @@ iwm_awdl_ba_handle(struct iwm_softc *sc)
         }
     }
     if (sc->sc_awdl_ba_peer_added && sc->sc_awdl_ba_tids && sc->sc_awdl_multi && gen == sc->sc_generation) {
-        const int wantOff = IwmAwdl::baFilterOffWanted(true, true, work.now, sc->sc_awdl_ba_last_us) ? 1 : 0;
+        const int wantOff = IwmAwdl::baFilterOffWanted(true, true, work.now, sc->sc_awdl_ba_last_us,
+                                                       iwm_awdl_bulk.bulk) ? 1 : 0;
         if (wantOff != sc->sc_awdl_ba_filter_off) {
             const int prevFilterOff = sc->sc_awdl_ba_filter_off;
             sc->sc_awdl_ba_filter_off = wantOff;

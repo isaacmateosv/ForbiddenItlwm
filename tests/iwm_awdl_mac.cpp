@@ -707,6 +707,12 @@ int main()
         assert(baFilterOffWanted(true, true, tLast + kBaFilterIdleUS - 1ULL, tLast));
         assert(!baFilterOffWanted(true, true, tLast + kBaFilterIdleUS, tLast));
         assert(baFilterOffWanted(true, true, tLast, tLast + 50ULL));
+        assert(!baFilterOffWanted(true, true, tLast, tLast, false));
+        assert(baFilterOffWanted(true, true, tLast, tLast, true));
+        assert(listenerFilterFlags(false, false, 1, 2, 4) == 4);
+        assert(listenerFilterFlags(false, true, 1, 2, 4) == 4);
+        assert(listenerFilterFlags(true, false, 1, 2, 4) == (1 | 2 | 4));
+        assert(listenerFilterFlags(true, true, 1, 2, 4) == (2 | 4));
     }
     puts("iwm_awdl_mac ok");
     return 0;

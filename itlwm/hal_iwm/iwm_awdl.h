@@ -257,13 +257,27 @@ constexpr bool baPeerSwitchAllowed(bool hasReq, bool baPeerAdded, bool txPeerVal
 
 /*
  * Keep listener PROMISC off while an active two-channel RX BA peer has recent
- * TX or RX data activity (so firmware hardware-ACKs both inbound bursts and
- * sparse outbound TCP/QUIC ACKs), and restore PROMISC once idle in both
- * directions so multicast/Bonjour and other peers are not blinded.
+ * bulk awdl0 data activity (so firmware hardware-ACKs both inbound bursts and
+ * sparse outbound TCP/QUIC ACKs), and restore PROMISC during idle or en0-only
+ * multipath keepalives so multicast/Bonjour and other peers are not blinded.
  */
-constexpr bool baFilterOffWanted(bool multi, bool baActive, uint64_t nowUS, uint64_t baLastUS)
+constexpr bool baFilterOffWanted(bool multi, bool baActive, uint64_t nowUS, uint64_t baLastUS,
+                                 bool awdlBulk = true)
 {
-    return multi && baActive && timeWithinUS(nowUS, baLastUS, kBaFilterIdleUS);
+    return multi && baActive && awdlBulk && timeWithinUS(nowUS, baLastUS, kBaFilterIdleUS);
+}
+
+/*
+ * Two-channel MAC filter flags: when RX BA disables PROMISC (baFilterOff), keep
+ * CONTROL_AND_MGMT enabled so peer AWDL Action Frames (PSF/MIF) and ADDBA mgmt
+ * frames are never dropped during active transfers.
+ */
+constexpr uint32_t listenerFilterFlags(bool multi, bool baFilterOff,
+                                       uint32_t promisc, uint32_t ctrlMgmt, uint32_t acceptGrp)
+{
+    if (!multi)
+        return acceptGrp;
+    return baFilterOff ? (ctrlMgmt | acceptGrp) : (promisc | ctrlMgmt | acceptGrp);
 }
 
 /*
