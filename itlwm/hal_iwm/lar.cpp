@@ -195,8 +195,26 @@ iwm_lar_supported(struct iwm_softc *sc)
 }
 
 /* The gate for AWDL's own channel: 0 allows, otherwise IwmLar::kRefuse* bits. */
+static uint64_t
+iwm_lar_uptime_us(void)
+{
+    uint64_t abs = 0, ns = 0;
+    clock_get_uptime(&abs);
+    absolutetime_to_nanoseconds(abs, &ns);
+    return ns / 1000ULL;
+}
+
+/* A band hint counts for 30 minutes after the last such beacon. */
+static bool
+iwm_lar_hint_fresh(struct iwm_softc *sc)
+{
+    const uint64_t now = iwm_lar_uptime_us();
+    return sc->sc_lar_hint_us != 0 && now >= sc->sc_lar_hint_us &&
+        now - sc->sc_lar_hint_us < 30ULL * 60ULL * 1000000ULL;
+}
+
 uint32_t ItlIwm::
-iwm_lar_awdl_refusal(struct iwm_softc *sc, unsigned ch, bool *ir_concurrent)
+iwm_lar_awdl_refusal(struct iwm_softc *sc, unsigned ch, bool *ir_concurrent, bool *band_hint)
 {
     struct ieee80211com *ic = &sc->sc_ic;
     struct ieee80211_node *ni = ic->ic_bss;
@@ -215,7 +233,10 @@ iwm_lar_awdl_refusal(struct iwm_softc *sc, unsigned ch, bool *ir_concurrent)
     in.apCountry[1] = sc->sc_ap_cc[1];
     in.channel = ch;
     in.flags = ch <= IEEE80211_CHAN_MAX ? sc->sc_reg_chflags[ch] : 0;
-    return IwmLar::awdlRefusal(in, ir_concurrent);
+    in.bandHint = iwm_lar_hint_fresh(sc) && IwmLar::unii(sc->sc_lar_hint_ch) == IwmLar::unii(ch);
+    in.bandHintCountry[0] = sc->sc_lar_hint_cc[0];
+    in.bandHintCountry[1] = sc->sc_lar_hint_cc[1];
+    return IwmLar::awdlRefusal(in, ir_concurrent, band_hint);
 }
 
 /*
@@ -246,6 +267,15 @@ iwm_lar_publish(struct iwm_softc *sc)
     root->setProperty("ITLIwmLarLastError", (unsigned long long)(uint32_t)sc->sc_lar_last_err, 32);
     snprintf(buf, sizeof(buf), "%c%c", iwm_lar_printable(sc->sc_ap_cc[0]), iwm_lar_printable(sc->sc_ap_cc[1]));
     root->setProperty("ITLIwmApCountry", sc->sc_ap_cc_valid ? buf : "--");
+    if (sc->sc_lar_hint_us) {
+        const uint64_t age = (iwm_lar_uptime_us() - sc->sc_lar_hint_us) / 1000000ULL;
+        snprintf(buf, sizeof(buf), "ch %u cc %c%c age %llus %s", sc->sc_lar_hint_ch,
+                 iwm_lar_printable(sc->sc_lar_hint_cc[0]), iwm_lar_printable(sc->sc_lar_hint_cc[1]),
+                 (unsigned long long)age, iwm_lar_hint_fresh(sc) ? "fresh" : "stale");
+        root->setProperty("ITLIwmLarBandHint", buf);
+    } else {
+        root->setProperty("ITLIwmLarBandHint", "none");
+    }
     snprintf(buf, sizeof(buf), "6=0x%04x 44=0x%04x 149=0x%04x", sc->sc_reg_chflags[6],
              sc->sc_reg_chflags[44], sc->sc_reg_chflags[149]);
     root->setProperty("ITLIwmLarChannelFlags", buf);
@@ -264,12 +294,13 @@ iwm_lar_log_gate(struct iwm_softc *sc, const char *why, bool force)
     static const unsigned candidates[3] = { 6, 44, 149 };
     uint32_t verdict[3];
     bool irc[3];
+    bool bh[3] = {false, false, false};
     bool changed = !sc->sc_lar_logged_valid;
     char reasons[160];
     int i;
 
     for (i = 0; i < 3; i++) {
-        verdict[i] = iwm_lar_awdl_refusal(sc, candidates[i], &irc[i]);
+        verdict[i] = iwm_lar_awdl_refusal(sc, candidates[i], &irc[i], &bh[i]);
         if (verdict[i] != sc->sc_lar_logged[i])
             changed = true;
     }
@@ -295,7 +326,7 @@ iwm_lar_log_gate(struct iwm_softc *sc, const char *why, bool force)
         iwm_lar_reasons(verdict[i], reasons, sizeof(reasons));
         IOLog("itlwm: LAR:   ch %3u %s%s%s\n", candidates[i],
               verdict[i] ? "refused: " : "allowed", reasons,
-              irc[i] ? " (GO-concurrent relaxation)" : "");
+              irc[i] ? " (GO-concurrent relaxation)" : bh[i] ? " (U-NII-3 band beacon hint)" : "");
     }
 }
 
@@ -304,7 +335,7 @@ iwm_lar_log_gate(struct iwm_softc *sc, const char *why, bool force)
  * joined (AUTH, ASSOC or RUN). Only read; the frame goes on unchanged.
  */
 void ItlIwm::
-iwm_lar_note_beacon(struct iwm_softc *sc, mbuf_t m)
+iwm_lar_note_beacon(struct iwm_softc *sc, mbuf_t m, int chanidx)
 {
     struct ieee80211com *ic = &sc->sc_ic;
     const struct ieee80211_frame *wh;
@@ -312,14 +343,33 @@ iwm_lar_note_beacon(struct iwm_softc *sc, mbuf_t m)
     size_t len;
     uint8_t cc[2];
 
-    if (ic->ic_state < IEEE80211_S_AUTH || ic->ic_bss == NULL)
-        return;
     len = mbuf_len(m);
     if (len < sizeof(struct ieee80211_frame))
         return;
     frame = mtod(m, const uint8_t *);
     wh = (const struct ieee80211_frame *)frame;
     if ((wh->i_fc[0] & IEEE80211_FC0_TYPE_MASK) != IEEE80211_FC0_TYPE_MGT)
+        return;
+    /* v45 band hint: any AP's beacon/probe response received on a U-NII-3 channel. */
+    if (chanidx > 0 && IwmLar::unii((unsigned)chanidx) == 4 && IwmLar::beaconCountry(frame, len, cc)) {
+        const bool wasFresh = iwm_lar_hint_fresh(sc);
+        const bool changed = !wasFresh || sc->sc_lar_hint_cc[0] != cc[0] || sc->sc_lar_hint_cc[1] != cc[1];
+        sc->sc_lar_hint_us = iwm_lar_uptime_us();
+        sc->sc_lar_hint_cc[0] = cc[0];
+        sc->sc_lar_hint_cc[1] = cc[1];
+        sc->sc_lar_hint_ch = (uint8_t)chanidx;
+        IEEE80211_ADDR_COPY(sc->sc_lar_hint_bssid, wh->i_addr3);
+        if (changed) {
+            IOLog("itlwm: LAR: U-NII-3 band hint ch %d Country IE %c%c\n", chanidx,
+                  iwm_lar_printable(cc[0]), iwm_lar_printable(cc[1]));
+            if (ic->ic_state == IEEE80211_S_RUN) {
+                iwm_lar_log_gate(sc, "band hint", true);
+                if (sc->sc_awdl_enabled)
+                    iwm_add_task(sc, sc->sc_nswq, &sc->awdl_task);
+            }
+        }
+    }
+    if (ic->ic_state < IEEE80211_S_AUTH || ic->ic_bss == NULL)
         return;
     if (!IEEE80211_ADDR_EQ(wh->i_addr3, ic->ic_bss->ni_bssid))
         return;

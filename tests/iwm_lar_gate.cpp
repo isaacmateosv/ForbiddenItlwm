@@ -203,5 +203,34 @@ int main()
         assert(!beaconCountry(beacon, 20, cc));
     }
     puts("iwm_lar_gate ok");
+    /* ---- v45 U-NII-3 band beacon hint (static NVM, test card's real flags) ---- */
+    {
+        bool bh = false;
+        GateInput in = nvm(149, 0x07c1, 5);                     /* station on 2.4 GHz ch 5 */
+        assert(awdlRefusal(in, &irc, &bh) == kRefuseNoIr && !irc && !bh);
+        in.bandHint = true; in.bandHintCountry[0] = 'U'; in.bandHintCountry[1] = 'S';
+        assert(awdlRefusal(in, &irc, &bh) == 0 && !irc && bh);  /* AP on 161 advertising US */
+        in.bandHintCountry[1] = 'C';                            /* "UC" != AP's "US" */
+        assert(awdlRefusal(in, &irc, &bh) == kRefuseNoIr && !bh);
+        in.bandHintCountry[1] = 'S';
+        in.apCountryKnown = false;
+        assert(awdlRefusal(in, &irc, &bh) & kRefuseApCountryUnknown);
+        in.apCountryKnown = true; in.associated = false;
+        assert(awdlRefusal(in, &irc, &bh) & kRefuseNotAssociated);
+        in.associated = true;
+        in.channel = 44; in.flags = 0x07e1;                     /* indoor-only 44 never opens */
+        assert(awdlRefusal(in, &irc, &bh) & kRefuseIndoorOnly);
+        assert(!bh);
+        in.channel = 149; in.flags = 0x07c1 | kRadar;           /* radar never opens */
+        assert(awdlRefusal(in, &irc, &bh) & kRefuseRadar);
+        in.flags = 0x07c1 & ~kGoConcurrent;                     /* needs the GO_CONCURRENT mark */
+        assert(awdlRefusal(in, &irc, &bh) == kRefuseNoIr);
+        GateInput l = lar(149);                                 /* LAR mode: never */
+        l.bssChannel = 5; l.flags = kValid | kGoConcurrent; l.bandHint = true; l.bandHintCountry[0] = 'U'; l.bandHintCountry[1] = 'S';
+        assert(awdlRefusal(l, &irc, &bh) & kRefuseNoIr);
+        in = nvm(149, 0x07c1, 161);                             /* same-band station: GO-concurrent still wins */
+        in.bandHint = true; in.bandHintCountry[0] = 'U'; in.bandHintCountry[1] = 'S';
+        assert(awdlRefusal(in, &irc, &bh) == 0 && irc && !bh);
+    }
     return 0;
 }

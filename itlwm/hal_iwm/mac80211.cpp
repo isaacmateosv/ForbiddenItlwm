@@ -955,7 +955,7 @@ iwm_rx_frame(struct iwm_softc *sc, mbuf_t m, int chanidx,
         chanidx = ieee80211_chan2ieee(ic, ic->ic_ibss_chan);
     
     wh = mtod(m, struct ieee80211_frame *);
-    iwm_lar_note_beacon(sc, m);
+    iwm_lar_note_beacon(sc, m, chanidx);
     iwm_awdl_note_rx(sc, m, chanidx, rxi->rxi_rssi, (uint32_t)rate_n_flags);
     ni = ieee80211_find_rxnode(ic, wh);
     if ((rxi->rxi_flags & IEEE80211_RXI_HWDEC) &&

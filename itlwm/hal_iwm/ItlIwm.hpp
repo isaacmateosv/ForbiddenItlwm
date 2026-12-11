@@ -395,9 +395,9 @@ public:
     void   iwm_lar_apply(struct iwm_softc *, uint32_t, uint16_t, uint8_t,
                          const uint32_t *, uint32_t);
     static void    iwm_mcc_task(void *);
-    uint32_t iwm_lar_awdl_refusal(struct iwm_softc *, unsigned, bool *);
+    uint32_t iwm_lar_awdl_refusal(struct iwm_softc *, unsigned, bool *, bool *bh = NULL);
     void   iwm_lar_log_gate(struct iwm_softc *, const char *, bool);
-    void   iwm_lar_note_beacon(struct iwm_softc *, mbuf_t);
+    void   iwm_lar_note_beacon(struct iwm_softc *, mbuf_t, int);
     void   iwm_lar_publish(struct iwm_softc *);
     bool   iwm_lar_supported(struct iwm_softc *);
     void   iwm_fw_error_capture(struct iwm_softc *);

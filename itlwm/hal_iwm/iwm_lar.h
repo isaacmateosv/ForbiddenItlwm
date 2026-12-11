@@ -76,6 +76,8 @@ struct GateInput {
     uint8_t apCountry[2];
     unsigned channel;         /* the AWDL channel asked about */
     uint16_t flags;           /* the map's flags for that channel, 0 if absent */
+    bool bandHint;            /* static mode: a recent beacon from an AP in the channel's U-NII band */
+    uint8_t bandHintCountry[2]; /* that beacon's Country IE */
 };
 
 /* NO_IR as iwlwifi derives it: !ACTIVE in either map; also !IBSS in the static NVM map. */
@@ -97,11 +99,30 @@ constexpr bool goConcurrentAllows(uint16_t flags, bool staticNvm, unsigned ch, b
         (ch == bss || (unii(ch) != 0 && unii(ch) == unii(bss) && !(ch == 165 && bss != 165)));
 }
 
-inline uint32_t awdlRefusal(const GateInput &in, bool *irConcurrentUsed = nullptr)
+/*
+ * Band beacon hint (user-chosen relaxation, v45; more permissive than Linux,
+ * whose beacon hints are per channel): in static-NVM mode, a GO_CONCURRENT
+ * channel in U-NII-3 (149) that is NO_IR only because of the factory map may be
+ * used while associated on any band, if an AP in that same U-NII band was heard
+ * recently advertising the same Country IE as the associated AP. Never for
+ * radar or indoor-only channels, and never in LAR mode.
+ */
+constexpr bool bandHintAllows(uint16_t flags, bool staticNvm, unsigned ch, bool hint,
+                              const uint8_t *hintCc, bool apCountryKnown, const uint8_t *apCc)
+{
+    return staticNvm && ch == 149 && (flags & kValid) && (flags & kGoConcurrent) &&
+        !(flags & (kRadar | kIndoorOnly)) && noIr(flags, staticNvm) && hint && apCountryKnown &&
+        hintCc[0] == apCc[0] && hintCc[1] == apCc[1];
+}
+
+inline uint32_t awdlRefusal(const GateInput &in, bool *irConcurrentUsed = nullptr,
+                            bool *bandHintUsed = nullptr)
 {
     uint32_t why = 0;
     if (irConcurrentUsed)
         *irConcurrentUsed = false;
+    if (bandHintUsed)
+        *bandHintUsed = false;
     if (!awdlCandidate(in.channel))
         why |= kRefuseNotCandidate;
     if (!in.staticNvm) {
@@ -131,6 +152,10 @@ inline uint32_t awdlRefusal(const GateInput &in, bool *irConcurrentUsed = nullpt
                                        in.bssChannel)) {
             if (irConcurrentUsed)
                 *irConcurrentUsed = true;
+        } else if (!why && bandHintAllows(in.flags, in.staticNvm, in.channel, in.bandHint,
+                                          in.bandHintCountry, in.apCountryKnown, in.apCountry)) {
+            if (bandHintUsed)
+                *bandHintUsed = true;
         } else {
             why |= kRefuseNoIr;
         }
