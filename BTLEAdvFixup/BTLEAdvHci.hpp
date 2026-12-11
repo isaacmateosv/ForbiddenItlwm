@@ -26,6 +26,22 @@ enum : uint16_t { kOpLeScanParams = 0x200b, kOpLeScanEnable = 0x200c };
 // "loses" it (Contacts Only AirDrop's Bonjour server stops; a sender never sees the receiver come
 // back). Apple's own controllers keep reporting. bluetoothd de-duplicates in software, so the
 // controller filter is turned off. Returns true when the command's byte 4 must become 0.
+// LE Set Scan Parameters: bluetoothd's background scan is 30 ms every 300 ms (10%), which this chip
+// (no Apple scan VSCs) turns into missed AirDrop/Nearby advertisements for whole scan cycles. A
+// window under a quarter of the interval is raised to half of it; higher-duty scans pass unchanged.
+// Writes the rewritten command to out (same length) and returns true when it changed anything.
+inline bool scanParamsBoost(const uint8_t *hci, size_t length, uint8_t *out) {
+    if (!hci || !out || length < 10 || uint16_t(hci[0] | hci[1] << 8) != kOpLeScanParams || hci[2] < 7)
+        return false;
+    const uint16_t interval = uint16_t(hci[4] | hci[5] << 8), window = uint16_t(hci[6] | hci[7] << 8);
+    if (interval < 0x0004 || window == 0 || window > interval || uint32_t(window) * 4 >= interval)
+        return false;
+    const uint16_t boosted = uint16_t(interval / 2);
+    for (size_t i = 0; i < length; ++i) out[i] = hci[i];
+    out[6] = uint8_t(boosted);
+    out[7] = uint8_t(boosted >> 8);
+    return true;
+}
 inline bool wantsScanDupFilterOff(const uint8_t *hci, size_t length) {
     return hci && length >= 5 && uint16_t(hci[0] | hci[1] << 8) == kOpLeScanEnable && hci[2] >= 2 &&
         hci[3] == 1 && hci[4] != 0;

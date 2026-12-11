@@ -25,6 +25,7 @@ static mach_vm_address_t orig_cs_validate {};
 static bool patchScanning {};
 static bool scanDupFilterOff {};
 static uint32_t scanDupOff {};
+static uint32_t scanDutyUp {};
 // -btleadvlegacy: Bluetooth 4.x controllers (8260/8265, ...). bluetoothd's advertising set commands are
 // translated to legacy advertising (BTLEAdvLegacy.hpp, from Amossella/continuity-latitude-5580), and the
 // extended scanning and extended connection patches stay off.
@@ -305,7 +306,7 @@ static void publishStats() {
     setNumber(d, "LastOwnOp", s.lastOwnOp); setNumber(d, "LastOwnStatus", s.lastOwnStatus);
     setNumber(d, "AddrFail", s.addrFail); setNumber(d, "ParamFail", s.paramFail); setNumber(d, "DataFail", s.dataFail);
     setNumber(d, "EnableOk", s.enableOk); setNumber(d, "EnableFail", s.enableFail); setNumber(d, "DisableOk", s.disableOk);
-    setNumber(d, "Rotations", s.rotations); setNumber(d, "Stuck", s.stuck); setNumber(d, "Truncated", s.truncated);
+    setNumber(d, "Rotations", s.rotations); setNumber(d, "AirDropTurns", s.airdropTurns); setNumber(d, "Stuck", s.stuck); setNumber(d, "Truncated", s.truncated);
     setNumber(d, "Connections", s.connections); setNumber(d, "SupportedPatched", s.supportedPatched);
     setNumber(d, "EnabledSets", s.enabledSets); setNumber(d, "CurrentHandle", s.currentHandle);
     setNumber(d, "IoAsync", ioAsync); setNumber(d, "IoSync", ioSync); setNumber(d, "IoWrapped", ioWrapped);
@@ -386,11 +387,31 @@ static IOReturn legacyDeviceRequest(void *that, IOService *provider, StandardUSB
         n = legacyCore.onHostCommand(hci, hciLength, out, replaced);
         work = legacyCore.wantsWork();
     }
+    // Same opcode and length, only Filter_Duplicates cleared: its Command Complete still matches
+    // the pass-through the translator queued for it.
+    bool dupOff = false;
+    if (!replaced && scanDupFilterOff && hciLength <= sizeof(out) && BTLEAdv::wantsScanDupFilterOff(hci, hciLength)) {
+        lilu_os_memcpy(out, hci, hciLength);
+        out[4] = 0;
+        n = hciLength;
+        replaced = true;
+        dupOff = true;
+    }
+    bool dutyUp = false;
+    if (!replaced && scanDupFilterOff && hciLength <= sizeof(out) && BTLEAdv::scanParamsBoost(hci, hciLength, out)) {
+        n = hciLength;
+        replaced = true;
+        dutyUp = true;
+    }
     IOReturn result;
     if (replaced)
         result = sendReplacement(that, provider, request, out, n, length, completion, timeout);
     else
         result = FunctionCast(patched_device_request, orig_device_request)(that, provider, request, data, descriptor, length, completion, timeout);
+    if (dupOff && result == kIOReturnSuccess)
+        noteHook("BTLEAdvScanDupOff", bumpCounter(scanDupOff));
+    if (dutyUp && result == kIOReturnSuccess)
+        noteHook("BTLEAdvScanDutyUp", bumpCounter(scanDutyUp));
     if (work) kickWork();
     return result;
 }
@@ -416,20 +437,12 @@ static IOReturn patched_device_request(void *that, IOService *provider, Standard
             descriptor->complete(kIODirectionOut);
         }
         // Keep the controller reporting nearby devices for the whole scan (see BTLEAdvHci.hpp).
-        if (scanDupFilterOff && BTLEAdv::wantsScanDupFilterOff(hci, hciLength)) {
-            const uint8_t zero = 0;
-            bool written = false;
-            if (data) {
-                static_cast<uint8_t *>(data)[4] = 0;
-                written = true;
-            } else if (descriptor && descriptor->prepare(kIODirectionOut) == kIOReturnSuccess) {
-                written = descriptor->writeBytes(4, &zero, 1) == 1;
-                descriptor->complete(kIODirectionOut);
-            }
-            if (written) {
-                hci[4] = 0;
-                noteHook("BTLEAdvScanDupOff", bumpCounter(scanDupOff));
-            }
+        // bluetoothd's buffer is a read-only descriptor, so legacy mode sends a rewritten copy
+        // (legacyDeviceRequest); a kernel caller's plain buffer is rewritten here.
+        if (scanDupFilterOff && data && !legacyMode && BTLEAdv::wantsScanDupFilterOff(hci, hciLength)) {
+            static_cast<uint8_t *>(data)[4] = 0;
+            hci[4] = 0;
+            noteHook("BTLEAdvScanDupOff", bumpCounter(scanDupOff));
         }
     }
     if (legacyMode && hciLength >= 3 && provider) {

@@ -202,5 +202,17 @@ int main(){
         assert(!BTLEAdv::wantsScanDupFilterOff(on, 4));
         assert(!BTLEAdv::wantsScanDupFilterOff(nullptr, 5));
     }
+    {   // Scan duty: bluetoothd's 300 ms / 30 ms passive scan becomes 300 ms / 150 ms; others pass.
+        const uint8_t low[10] = {0x0b, 0x20, 7, 0, 0xe0, 0x01, 0x30, 0x00, 1, 0};   // 480 / 48 (x0.625 ms)
+        uint8_t out[10] = {};
+        assert(BTLEAdv::scanParamsBoost(low, 10, out));
+        assert(out[4] == 0xe0 && out[5] == 0x01 && (out[6] | out[7] << 8) == 240 && out[8] == 1 && out[3] == 0);
+        const uint8_t quarter[10] = {0x0b, 0x20, 7, 0, 0xe0, 0x01, 0x78, 0x00, 1, 0}; // 480 / 120: unchanged
+        assert(!BTLEAdv::scanParamsBoost(quarter, 10, out));
+        const uint8_t full[10] = {0x0b, 0x20, 7, 1, 0x30, 0x00, 0x30, 0x00, 1, 0};
+        assert(!BTLEAdv::scanParamsBoost(full, 10, out));
+        const uint8_t enable[5] = {0x0c, 0x20, 2, 1, 1};
+        assert(!BTLEAdv::scanParamsBoost(enable, 5, out) && !BTLEAdv::scanParamsBoost(low, 9, out));
+    }
     puts("BTLEAdvFixup HCI decisions: passed (host only)");
 }

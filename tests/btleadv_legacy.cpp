@@ -222,6 +222,34 @@ int main() {
     host({0x03, 0x0c, 0}, out, replaced);
     assert(!c.find(5) && !c.ctrlEnabled && c.st.hostCommands == before + 1);
 
+    // AirDrop priority (this tree): Apple manufacturer data with TLV 0x05 is detected...
+    {
+        const uint8_t airdrop[] = {0x02, 0x01, 0x1a, 0x17, 0xff, 0x4c, 0x00, 0x05, 0x12,
+                                   0x40, 0x3b, 0x78, 0x49, 0, 0, 0, 0, 0x03, 0x69, 0x45, 0x4f, 0x9a, 0x00, 0x48, 0x9b, 0x2b, 0x00};
+        const uint8_t nearby[] = {0x0a, 0xff, 0x4c, 0x00, 0x10, 0x06, 0x45, 0x1d, 0x19, 0xe3, 0x21};
+        const uint8_t multi[] = {0x0e, 0xff, 0x4c, 0x00, 0x10, 0x02, 0x00, 0x01, 0x05, 0x05, 1, 2, 3, 4, 5};
+        const uint8_t other[] = {0x07, 0xff, 0x06, 0x00, 0x05, 0x02, 0x00, 0x00};   // not Apple
+        const uint8_t bad[] = {0x20, 0xff, 0x4c, 0x00, 0x05};                     // overruns
+        assert(hasAppleAirDrop(airdrop, sizeof(airdrop)));
+        assert(!hasAppleAirDrop(nearby, sizeof(nearby)));
+        assert(hasAppleAirDrop(multi, sizeof(multi)));
+        assert(!hasAppleAirDrop(other, sizeof(other)));
+        assert(!hasAppleAirDrop(bad, sizeof(bad)));
+        assert(!hasAppleAirDrop(nullptr, 0));
+        // ...and gets every other turn among three sets: A, X, A, Y, A, X ...
+        static Core r;
+        r.init();
+        for (int i = 0; i < 3; ++i) { r.sets[i].used = r.sets[i].enabled = r.sets[i].haveParams = true; r.sets[i].handle = uint8_t(i); }
+        memcpy(r.sets[1].data, airdrop, sizeof(airdrop)); r.sets[1].dataLen = sizeof(airdrop);
+        memcpy(r.sets[0].data, nearby, sizeof(nearby)); r.sets[0].dataLen = sizeof(nearby);
+        memcpy(r.sets[2].data, nearby, sizeof(nearby)); r.sets[2].dataLen = sizeof(nearby);
+        int order[6]; r.current = 0;
+        for (int k = 0; k < 6; ++k) { r.rotationDue = true; r.plan(); order[k] = r.target; r.current = r.target; }
+        assert(order[0] == 1 && order[1] == 2 && order[2] == 1 && order[3] == 0 && order[4] == 1 && order[5] == 2);
+        assert(r.st.airdropTurns == 3);
+        // Without an AirDrop set, plain round robin is unchanged.
+        r.sets[1].dataLen = 0; r.current = 0; r.rotationDue = true; r.plan(); assert(r.target == 1);
+    }
     puts("btleadv_legacy: ok");
     return 0;
 }

@@ -64,7 +64,7 @@ enum Step : uint8_t { kIdle, kDisable, kAddr, kParams, kData, kRsp, kEnable, kDo
 struct Stats {
     uint32_t hostCommands, translated, ownSent, ownDone, nopEvents, rewritten, unmatched;
     uint32_t addrFail, paramFail, dataFail, enableOk, enableFail, disableOk;
-    uint32_t rotations, stuck, truncated, connections, supportedPatched;
+    uint32_t rotations, stuck, truncated, connections, supportedPatched, airdropTurns;
     uint8_t lastOwnStatus; uint16_t lastOwnOp; uint8_t enabledSets, currentHandle;
 };
 
@@ -98,6 +98,27 @@ inline uint8_t legacyType(uint16_t props) {
     return 0x03;                            // ADV_NONCONN_IND
 }
 
+// True when advertising data carries Apple's AirDrop Continuity message (manufacturer data,
+// company 0x004C, TLV type 0x05). Added in this tree, not in the Amossella original.
+inline bool hasAppleAirDrop(const uint8_t *d, size_t len) {
+    for (size_t i = 0; i + 1 < len;) {
+        const size_t l = d[i];
+        if (l == 0 || i + 1 + l > len) return false;
+        if (d[i + 1] == 0xff && l >= 3 && d[i + 2] == 0x4c && d[i + 3] == 0x00) {
+            for (size_t j = i + 4; j + 1 < i + 1 + l;) {
+                if (d[j] == 0x05) return true;
+                j += 2 + (d[j + 1] & 0x1f);
+            }
+        }
+        i += 1 + l;
+    }
+    return false;
+}
+// The AirDrop set's turn uses at most this interval (100 ms, the Core 4.x floor for scannable and
+// non-connectable advertising): a legacy controller airs one set at a time, so a native Mac's
+// concurrent AirDrop advertising is approximated by a faster rate during its (more frequent) turns.
+static constexpr uint32_t kAirDropIntervalMax = 0x00a0;
+
 inline uint16_t legacyInterval(uint32_t v, uint8_t type) {
     // Core 4.x: scannable and non-connectable undirected advertising may not go below 100 ms.
     const uint32_t lo = (type == 0x02 || type == 0x03) ? 0x00a0 : 0x0020;
@@ -112,12 +133,13 @@ struct Core {
     unsigned fifoCount;
     bool ctrlEnabled, dirty, rotationDue, inflight;
     int current;                 // index into sets, -1 for none
+    int lastOther;               // last non-AirDrop set on air (AirDrop priority round robin)
     int target;                  // the set being programmed
     uint8_t step, ownTypeUsed;
     uint64_t inflightSince, lastRotate, now;
     Stats st;
 
-    void init() { zero(this, sizeof(*this)); current = target = -1; }
+    void init() { zero(this, sizeof(*this)); current = target = lastOther = -1; }
 
     // Forgets the controller state (HCI Reset) but keeps the statistics.
     void resetState() {
@@ -137,6 +159,10 @@ struct Core {
     }
     int indexOf(const Set *s) const { return s ? int(s - sets) : -1; }
     bool usable(int i) const { return i >= 0 && sets[i].used && sets[i].enabled && sets[i].haveParams && !sets[i].bad; }
+    bool allAirDrop() const {
+        for (int i = 0; i < int(kMaxSets); ++i) if (usable(i) && !hasAppleAirDrop(sets[i].data, sets[i].dataLen)) return false;
+        return true;
+    }
     unsigned enabledCount() const { unsigned n = 0; for (int i = 0; i < int(kMaxSets); ++i) n += usable(i); return n; }
 
     void push(uint16_t sent, uint16_t orig, uint8_t kind) {
@@ -363,12 +389,24 @@ struct Core {
         return false;
     }
 
+    bool isAirDrop(int i) const { return usable(i) && hasAppleAirDrop(sets[i].data, sets[i].dataLen); }
+
     void plan() {
         if (rotationDue) {
             rotationDue = false;
+            // AirDrop gets every other turn: after any other set, go back to an AirDrop set.
+            if (!isAirDrop(current))
+                for (int i = 0; i < int(kMaxSets); ++i)
+                    if (isAirDrop(i) && i != current) { target = i; ++st.rotations; ++st.airdropTurns; return; }
+            // Other sets take turns among themselves, continuing after the last one aired.
+            const int from = (isAirDrop(current) && lastOther >= 0) ? lastOther : current;
             for (int k = 1; k <= int(kMaxSets); ++k) {
-                const int i = (current + k + int(kMaxSets)) % int(kMaxSets);
-                if (usable(i)) { target = i; ++st.rotations; return; }
+                const int i = (from + k + int(kMaxSets)) % int(kMaxSets);
+                if (usable(i) && (!isAirDrop(i) || allAirDrop())) {
+                    target = i; ++st.rotations;
+                    if (isAirDrop(i)) ++st.airdropTurns; else lastOther = i;
+                    return;
+                }
             }
         }
         if (usable(current)) { target = current; return; }
@@ -403,7 +441,12 @@ struct Core {
                 break;
             case kParams: {
                 const uint8_t type = legacyType(s->props);
-                uint16_t lo = legacyInterval(s->intervalMin, type), hi = legacyInterval(s->intervalMax, type);
+                uint32_t imin = s->intervalMin, imax = s->intervalMax;
+                if (hasAppleAirDrop(s->data, s->dataLen)) {
+                    if (imin > kAirDropIntervalMax) imin = kAirDropIntervalMax;
+                    if (imax > kAirDropIntervalMax) imax = kAirDropIntervalMax;
+                }
+                uint16_t lo = legacyInterval(imin, type), hi = legacyInterval(imax, type);
                 if (hi < lo) hi = lo;
                 out[0] = 0x06; out[1] = 0x20; out[2] = 15;
                 out[3] = uint8_t(lo); out[4] = uint8_t(lo >> 8); out[5] = uint8_t(hi); out[6] = uint8_t(hi >> 8);
