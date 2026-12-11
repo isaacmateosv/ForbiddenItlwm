@@ -59,6 +59,8 @@ static IwmAwdl::PeerAfKeepalive<4> iwm_awdl_af_keepalive;
 static uint8_t iwm_awdl_ka_buf[IwmAwdl::kAfKeepaliveMaxBytes];
 /* Pending peer ADDBA requests (noted in gate, handled by iwm_awdl_ba_handle on sc_nswq). */
 static ItlAWDL::PendingAddbaRequests iwm_awdl_ba_pending;
+/* Two-channel awdl0 bulk detector (gates active 84/44 quota boost so en0 multipath stays unstarved). */
+static IwmAwdl::AwdlBulkDetector iwm_awdl_bulk{};
 
 /* One AWDL data frame for awdl0, with the four zero bytes after it awdl0 expects (RX is in the gate). */
 static uint8_t iwm_awdl_data_buf[2304 + 4];
@@ -165,6 +167,7 @@ iwm_awdl_attach(struct iwm_softc *sc)
     iwm_awdl_rx_dups.clear();
     iwm_awdl_af_keepalive.clear();
     iwm_awdl_ba_pending.clear();
+    iwm_awdl_bulk.clear();
     sc->sc_awdl_ba_failed_gen = -1;
     /* Two-channel mode: the listener on PHY 1 when the station isn't on an allowed AWDL channel. */
     sc->sc_awdl_multi_enabled = sc->sc_awdl_sta_enabled &&
@@ -571,6 +574,7 @@ iwm_awdl_mac_add(struct iwm_softc *sc)
     sc->sc_awdl_ba_tid_teardown = 0;
     sc->sc_awdl_ba_filter_off = 0;
     sc->sc_awdl_ba_last_us = 0;
+    iwm_awdl_bulk.clear();
     if (getMainWorkLoop() && getMainWorkLoop()->inGate()) {
         iwm_awdl_peer_schedules.clear();
         iwm_awdl_rx_dups.clear();
@@ -608,6 +612,7 @@ fail:
         sc->sc_awdl_multi = 0;
         sc->sc_awdl_quota_boost = 0;
         sc->sc_awdl_last_peer_rx_us = 0;
+        iwm_awdl_bulk.clear();
         sc->sc_awdl_last_op = "quota";
         (void)iwm_update_quotas(sc, in, 1);
     }
@@ -680,12 +685,14 @@ iwm_awdl_mac_remove(struct iwm_softc *sc, const char *why)
         sc->sc_awdl_multi = 0;
         sc->sc_awdl_quota_boost = 0;
         sc->sc_awdl_last_peer_rx_us = 0;
+        iwm_awdl_bulk.clear();
         sc->sc_awdl_ba_peer_added = 0;
         sc->sc_awdl_ba_tids = 0;
         sc->sc_awdl_ba_tid_teardown = 0;
         sc->sc_awdl_ba_filter_off = 0;
         sc->sc_awdl_ba_last_us = 0;
         sc->sc_awdl_active = 0;
+        iwm_awdl_bulk.clear();
         IOLockUnlock(sc->sc_awdl_lock);
         iwm_awdl_publish(sc);
         return;
@@ -704,6 +711,7 @@ iwm_awdl_mac_remove(struct iwm_softc *sc, const char *why)
         sc->sc_awdl_multi = 0;
         sc->sc_awdl_quota_boost = 0;
         sc->sc_awdl_last_peer_rx_us = 0;
+        iwm_awdl_bulk.clear();
         if (gen == sc->sc_generation) {
             sc->sc_awdl_last_op = "quota";
             err = iwm_update_quotas(sc, (struct iwm_node *)sc->sc_ic.ic_bss, 1);
@@ -1023,7 +1031,7 @@ iwm_awdl_note_rx(struct iwm_softc *sc, mbuf_t m, int chanidx, int rssi, uint32_t
             if (sc->sc_awdl_multi && cache.valid && cache.records > 0 &&
                 (!hadCache || cache.sui != prevSui || cache.records != prevRecords)) {
                 sc->sc_awdl_last_peer_svc_us = rxNow;
-                if (sc->sc_awdl_quota_boost < (int)IwmAwdl::kQuotaLevelActive &&
+                if (sc->sc_awdl_quota_boost < (int)IwmAwdl::kQuotaLevelSetup &&
                     !(sc->sc_flags & IWM_FLAG_SHUTDOWN) && sc->sc_awdl_tx_enabled && sc->sc_awdl_sta_active &&
                     !sc->sc_awdl_held && !sc->sc_awdl_latched)
                     iwm_add_task(sc, sc->sc_nswq, &sc->awdl_tx_task);
@@ -1127,8 +1135,12 @@ iwm_awdl_tx_one(struct iwm_softc *sc)
     if (moved == 2)
         sc->sc_awdl_last_data_us = afterPump;
     if (sc->sc_awdl_multi && !(sc->sc_flags & (IWM_FLAG_SCANNING | IWM_FLAG_BGSCAN))) {
-        const uint8_t wantLevel = IwmAwdl::quotaLevelWanted(afterPump, sc->sc_awdl_last_data_us, moved != 0,
-                                                            sc->sc_awdl_last_peer_svc_us, sc->sc_awdl_last_peer_rx_us);
+        const uint32_t totalData = sc->sc_awdl_data_rx + sc->sc_awdl_data_tx;
+        const bool awdlBulk = iwm_awdl_bulk.note(afterPump, totalData);
+        const uint8_t wantLevel = IwmAwdl::quotaLevelWanted(afterPump, awdlBulk,
+                                                            sc->sc_awdl_last_peer_svc_us,
+                                                            sc->sc_awdl_last_peer_rx_us,
+                                                            sc->sc_awdl_last_data_us);
         if ((int)wantLevel != sc->sc_awdl_quota_boost && afterPump >= sc->sc_awdl_quota_retry_us)
             iwm_awdl_set_quota_boost(sc, wantLevel);
     }

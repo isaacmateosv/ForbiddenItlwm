@@ -385,8 +385,10 @@ iwm_rx_mpdu(struct iwm_softc *sc, mbuf_t m, void *pktdata,
             return;
         }
     } else if (len < sizeof(struct ieee80211_frame)) {
-        ic->ic_stats.is_rx_tooshort++;
-        IC2IFP(ic)->netStat->inputErrors++;
+        if (!sc->sc_awdl_active) {
+            ic->ic_stats.is_rx_tooshort++;
+            IC2IFP(ic)->netStat->inputErrors++;
+        }
         mbuf_freem(m);
         return;
     }
@@ -872,8 +874,10 @@ iwm_rx_mpdu_mq(struct iwm_softc *sc, mbuf_t m, void *pktdata,
             return;
         }
     } else if (len < sizeof(struct ieee80211_frame)) {
-        ic->ic_stats.is_rx_tooshort++;
-        IC2IFP(ic)->netStat->inputErrors++;
+        if (!sc->sc_awdl_active) {
+            ic->ic_stats.is_rx_tooshort++;
+            IC2IFP(ic)->netStat->inputErrors++;
+        }
         mbuf_freem(m);
         return;
     }

@@ -392,33 +392,40 @@ int main()
         assert(ps.freshCount(t0) == 0 && ps.minUsUntilPresentAw(t0) == 0);
     }
 
-    // Two-channel 3-tier demand-driven quota split (idle 80/48, peer 64/64, active 44/84).
+    // Two-channel 4-tier demand-driven quota split (idle 96/32, peer/en0-mp 92/36, setup 64/64, active 44/84).
     {
         const QuotaSplit idle = twoChannelQuota(kQuotaLevelIdle);
         const QuotaSplit peer = twoChannelQuota(kQuotaLevelPeer);
+        const QuotaSplit setup = twoChannelQuota(kQuotaLevelSetup);
         const QuotaSplit active = twoChannelQuota(kQuotaLevelActive);
-        assert(idle.station == 80 && idle.listener == 48 && idle.station + idle.listener == kMaxQuota);
-        assert(peer.station == 64 && peer.listener == 64 && peer.station + peer.listener == kMaxQuota);
+        assert(idle.station == 96 && idle.listener == 32 && idle.station + idle.listener == kMaxQuota);
+        assert(peer.station == 92 && peer.listener == 36 && peer.station + peer.listener == kMaxQuota);
+        assert(setup.station == 64 && setup.listener == 64 && setup.station + setup.listener == kMaxQuota);
         assert(active.station == 44 && active.listener == 84 && active.station + active.listener == kMaxQuota);
         assert(twoChannelQuota(false).listener == idle.listener && twoChannelQuota(true).listener == active.listener);
-        assert(active.station > 0 && active.listener > peer.listener && peer.listener > idle.listener);
-        assert(quotaLevelWanted(1000000ULL, 0, false, 0, 0) == kQuotaLevelIdle);
-        assert(quotaLevelWanted(5000000ULL, 0, false, 0, 1000000ULL) == kQuotaLevelPeer);
-        assert(quotaLevelWanted(1000000ULL + kQuotaPeerHoldUS, 0, false, 0, 1000000ULL) == kQuotaLevelIdle);
-        assert(quotaLevelWanted(5000000ULL, 1000000ULL, false, 0, 1000000ULL) == kQuotaLevelActive);
-        assert(quotaLevelWanted(5000000ULL, 0, true, 0, 0) == kQuotaLevelActive);
-        assert(quotaLevelWanted(5000000ULL, 0, false, 4000000ULL, 1000000ULL) == kQuotaLevelActive);
-        assert(!quotaBoostWanted(1000000ULL, 0, false));
-        assert(quotaBoostWanted(1000000ULL, 0, true));
-        assert(quotaBoostWanted(5000000ULL, 1000000ULL, false));
-        assert(!quotaBoostWanted(1000000ULL + kQuotaBoostHoldUS, 1000000ULL, false));
-        // Concurrent RX/TX updating lastDataUS slightly AFTER nowUS must keep boost ON (never thrash OFF!).
-        assert(quotaBoostWanted(1000000ULL, 1000050ULL, false));
+        assert(active.station > 0 && active.listener > setup.listener &&
+               setup.listener > peer.listener && peer.listener > idle.listener);
+        assert(quotaLevelWanted(1000000ULL, false, 0, 0, 0) == kQuotaLevelIdle);
+        assert(quotaLevelWanted(5000000ULL, false, 0, 1000000ULL, 0) == kQuotaLevelPeer);
+        assert(quotaLevelWanted(5000000ULL, false, 0, 0, 1000000ULL) == kQuotaLevelPeer);
+        assert(quotaLevelWanted(1000000ULL + kQuotaPeerHoldUS, false, 0, 1000000ULL, 1000000ULL) == kQuotaLevelIdle);
+        assert(quotaLevelWanted(5000000ULL, false, 4000000ULL, 1000000ULL, 0) == kQuotaLevelSetup);
+        assert(quotaLevelWanted(4000000ULL + kQuotaSetupHoldUS, false, 4000000ULL, 4000000ULL, 0) == kQuotaLevelPeer);
+        assert(quotaLevelWanted(5000000ULL, true, 0, 1000000ULL, 0) == kQuotaLevelActive);
+        // Concurrent RX/TX updating lastDataUS slightly AFTER nowUS stays active at peer tier (never thrashes!).
+        assert(quotaLevelWanted(1000000ULL, false, 0, 0, 1000050ULL) == kQuotaLevelPeer);
         assert(timeWithinUS(1000000ULL, 1000050ULL, kDataActiveMs * 1000ULL));
         assert(!timeWithinUS(1000000ULL, 0, kDataActiveMs * 1000ULL));
-        // Peer TLV 2 service advertisement boosts quota even before any data flows.
-        assert(quotaBoostWanted(5000000ULL, 0, false, 4000000ULL));
-        assert(!quotaBoostWanted(4000000ULL + kQuotaBoostHoldUS, 0, false, 4000000ULL));
+
+        // Bulk awdl0 detector: ignore sparse keepalives/Continuity, boost >= 12 frames/s, exit after 2 quiet s.
+        AwdlBulkDetector bd{};
+        assert(!bd.note(1000000ULL, 10));
+        assert(!bd.note(2000000ULL, 10 + kAwdlBulkEnterFrames - 1));
+        assert(!bd.note(3000000ULL, 25));
+        assert(bd.note(3200000ULL, 25 + kAwdlBulkEnterFrames));
+        assert(bd.note(4200000ULL, 25 + kAwdlBulkEnterFrames + kAwdlBulkKeepFrames));
+        assert(bd.note(5200000ULL, 25 + kAwdlBulkEnterFrames + kAwdlBulkKeepFrames + 2)); // 1 quiet window -> stay
+        assert(!bd.note(6200000ULL, 25 + kAwdlBulkEnterFrames + kAwdlBulkKeepFrames + 4)); // 2 quiet windows -> exit
         // Listener width and RX rate classification helpers.
         assert(listenerWidthMhz(true, 80) == 20);
         assert(listenerWidthMhz(true, 40) == 20);
@@ -594,10 +601,12 @@ int main()
         assert(!addBaTidOk(0, 0x1, 0xff, 0x1, true, 0x8000));
         assert(addBaTidOk(0, 0x8001, 0xff, 0x1, true, 0x8000));
 
-        // Background scan deferral: off when idle or peer-only, on during active AirDrop / discovery.
+        // Background scan deferral: off when idle or peer-only, on during setup/active or multipath data.
         assert(!bgscanDeferWanted(t0, 0, 0, kQuotaLevelIdle));
         assert(!bgscanDeferWanted(t0, 0, 0, kQuotaLevelPeer));
+        assert(bgscanDeferWanted(t0, 0, 0, kQuotaLevelSetup));
         assert(bgscanDeferWanted(t0, 0, 0, kQuotaLevelActive));
+        assert(bgscanDeferWanted(t0, t0 - kBgscanDeferUS + 1000, 0, kQuotaLevelPeer));
         assert(bgscanDeferWanted(t0, t0 - kBgscanDeferUS + 1000, 0, kQuotaLevelIdle));
         assert(bgscanDeferWanted(t0, 0, t0 - kBgscanDeferUS + 1000, kQuotaLevelIdle));
         assert(!bgscanDeferWanted(t0, t0 - kBgscanDeferUS, 0, kQuotaLevelIdle));

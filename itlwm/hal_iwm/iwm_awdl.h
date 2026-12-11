@@ -165,17 +165,24 @@ inline Placement choosePlacement(unsigned station, uint32_t ref6, uint32_t ref44
 
 /* Two bindings share the firmware's session (IWM_MAX_QUOTA fragments), as iwlmvm quota.c does. */
 constexpr unsigned kMaxQuota = 128;
-constexpr unsigned kQuotaIdleAwdl = 48;     /* 37.5% AWDL / 62.5% station while no peer is nearby */
-constexpr unsigned kQuotaPeerAwdl = 64;     /* 50.0% AWDL / 50.0% station while a peer is heard on our channel */
-constexpr unsigned kQuotaBoostAwdl = 84;    /* 65.6% AWDL / 34.4% station while AirDrop is active */
+constexpr unsigned kQuotaIdleAwdl = 32;     /* 25.0% AWDL / 75.0% station while no peer is nearby */
+constexpr unsigned kQuotaPeerAwdl = 36;     /* 28.1% AWDL / 71.9% station while peer nearby or en0 multipath runs */
+constexpr unsigned kQuotaSetupAwdl = 64;    /* 50.0% AWDL / 50.0% station for 3 s during peer service/handshake */
+constexpr unsigned kQuotaBoostAwdl = 84;    /* 65.6% AWDL / 34.4% station only during real bulk awdl0 transfers */
 constexpr uint64_t kQuotaPeerHoldUS = 10000000ULL;   /* hold peer-discovery tier 10 s after last peer action frame */
-constexpr uint64_t kQuotaBoostHoldUS = 10000000ULL;  /* hold active tier 10 s after last data / service frame */
+constexpr uint64_t kQuotaSetupHoldUS = 3000000ULL;   /* hold setup tier 3 s after new/changed peer TLV 2 services */
+constexpr uint64_t kQuotaBoostHoldUS = 10000000ULL;  /* legacy alias kept for bgscan / unit compatibility */
 constexpr uint64_t kQuotaRetryBackoffUS = 250000ULL; /* wait 250 ms after transient ENOSPC before retrying quota */
+constexpr uint64_t kAwdlBulkWindowUS = 1000000ULL;   /* 1 s traffic window for bulk awdl0 transfer detection */
+constexpr uint32_t kAwdlBulkEnterFrames = 12;        /* >= 12 awdl0 data frames/s enters active 84/44 boost */
+constexpr uint32_t kAwdlBulkKeepFrames = 6;          /* < 6 awdl0 data frames/s counts as quiet (e.g. QUIC keepalives) */
+constexpr uint8_t  kAwdlBulkQuietChecks = 2;         /* exit active 84/44 boost after 2 quiet seconds */
 
 enum QuotaLevel : uint8_t {
     kQuotaLevelIdle = 0,
     kQuotaLevelPeer = 1,
-    kQuotaLevelActive = 2,
+    kQuotaLevelSetup = 2,
+    kQuotaLevelActive = 3,
 };
 
 /* Transient host-side command errors where nothing was sent to firmware: never permanently latch AWDL off. */
@@ -213,6 +220,7 @@ struct QuotaSplit { unsigned station, listener; };
 constexpr QuotaSplit twoChannelQuota(uint8_t level)
 {
     const unsigned l = level >= kQuotaLevelActive ? kQuotaBoostAwdl
+                     : level == kQuotaLevelSetup  ? kQuotaSetupAwdl
                      : level == kQuotaLevelPeer   ? kQuotaPeerAwdl
                                                   : kQuotaIdleAwdl;
     return {kMaxQuota - l, l};
@@ -225,7 +233,10 @@ constexpr QuotaSplit twoChannelQuota(bool boost)
 
 constexpr const char *quotaLevelLabel(uint8_t level)
 {
-    return level >= kQuotaLevelActive ? "active" : level == kQuotaLevelPeer ? "peer" : "off";
+    return level >= kQuotaLevelActive ? "active"
+         : level == kQuotaLevelSetup  ? "setup"
+         : level == kQuotaLevelPeer   ? "peer"
+                                      : "off";
 }
 
 /* True if eventUS is within windowUS of nowUS, treating eventUS > nowUS (concurrent RX/TX update) as active. */
@@ -252,28 +263,77 @@ constexpr bool baFilterOffWanted(bool multi, bool baActive, uint64_t nowUS, uint
     return multi && baActive && timeWithinUS(nowUS, baLastUS, kBaFilterIdleUS);
 }
 
-constexpr uint8_t quotaLevelWanted(uint64_t nowUS, uint64_t lastDataUS, bool hasQueuedTx,
-                                   uint64_t lastPeerSvcUS = 0, uint64_t lastPeerRxUS = 0)
+/*
+ * Detects real bulk data flowing on awdl0 (e.g. legacy TCP AirDrop or pre-migration
+ * burst) vs sparse background Continuity / QUIC-over-en0 keepalives (~1-2 frames/s).
+ * Enters bulk immediately once >= kAwdlBulkEnterFrames occur within <= 1 s; exits
+ * after kAwdlBulkQuietChecks consecutive 1 s windows below kAwdlBulkKeepFrames.
+ */
+struct AwdlBulkDetector {
+    uint64_t lastCheckUS;
+    uint32_t lastFrames;
+    uint8_t quietChecks;
+    bool bulk;
+
+    void clear() { lastCheckUS = 0; lastFrames = 0; quietChecks = 0; bulk = false; }
+
+    bool note(uint64_t nowUS, uint32_t frames)
+    {
+        if (!lastCheckUS || nowUS < lastCheckUS) {
+            lastCheckUS = nowUS;
+            lastFrames = frames;
+            return bulk;
+        }
+        const uint32_t delta = frames - lastFrames;
+        if (!bulk) {
+            if (delta >= kAwdlBulkEnterFrames) {
+                bulk = true;
+                quietChecks = 0;
+                lastCheckUS = nowUS;
+                lastFrames = frames;
+                return true;
+            }
+            if (nowUS - lastCheckUS >= kAwdlBulkWindowUS) {
+                lastCheckUS = nowUS;
+                lastFrames = frames;
+            }
+            return false;
+        }
+        if (nowUS - lastCheckUS < kAwdlBulkWindowUS)
+            return true;
+        lastCheckUS = nowUS;
+        lastFrames = frames;
+        if (delta >= kAwdlBulkKeepFrames) {
+            quietChecks = 0;
+            return true;
+        }
+        if (++quietChecks < kAwdlBulkQuietChecks)
+            return true;
+        quietChecks = 0;
+        bulk = false;
+        return false;
+    }
+};
+
+constexpr uint8_t quotaLevelWanted(uint64_t nowUS, bool awdlBulk,
+                                   uint64_t lastPeerSvcUS = 0, uint64_t lastPeerRxUS = 0,
+                                   uint64_t lastDataUS = 0)
 {
-    const uint64_t lastActive = lastPeerSvcUS > lastDataUS ? lastPeerSvcUS : lastDataUS;
-    if (hasQueuedTx || timeWithinUS(nowUS, lastActive, kQuotaBoostHoldUS))
+    if (awdlBulk)
         return kQuotaLevelActive;
-    if (timeWithinUS(nowUS, lastPeerRxUS, kQuotaPeerHoldUS))
+    if (timeWithinUS(nowUS, lastPeerSvcUS, kQuotaSetupHoldUS))
+        return kQuotaLevelSetup;
+    if (timeWithinUS(nowUS, lastPeerRxUS, kQuotaPeerHoldUS) ||
+        timeWithinUS(nowUS, lastDataUS, kQuotaPeerHoldUS))
         return kQuotaLevelPeer;
     return kQuotaLevelIdle;
-}
-
-constexpr bool quotaBoostWanted(uint64_t nowUS, uint64_t lastDataUS, bool hasQueuedTx,
-                                uint64_t lastPeerSvcUS = 0)
-{
-    return quotaLevelWanted(nowUS, lastDataUS, hasQueuedTx, lastPeerSvcUS, 0) >= kQuotaLevelActive;
 }
 
 /* Defer periodic en0 background scans while AirDrop is actively transferring or discovering services. */
 constexpr bool bgscanDeferWanted(uint64_t nowUS, uint64_t lastDataUS, uint64_t lastPeerSvcUS,
                                  uint8_t quotaLevel)
 {
-    return quotaLevel >= kQuotaLevelActive ||
+    return quotaLevel >= kQuotaLevelSetup ||
         timeWithinUS(nowUS, lastDataUS, kBgscanDeferUS) ||
         timeWithinUS(nowUS, lastPeerSvcUS, kBgscanDeferUS);
 }
