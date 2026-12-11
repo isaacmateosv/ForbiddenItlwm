@@ -173,10 +173,13 @@ constexpr uint64_t kQuotaPeerHoldUS = 10000000ULL;   /* hold peer-discovery tier
 constexpr uint64_t kQuotaSetupHoldUS = 3000000ULL;   /* hold setup tier 3 s after new/changed peer TLV 2 services */
 constexpr uint64_t kQuotaBoostHoldUS = 10000000ULL;  /* legacy alias kept for bgscan / unit compatibility */
 constexpr uint64_t kQuotaRetryBackoffUS = 250000ULL; /* wait 250 ms after transient ENOSPC before retrying quota */
-constexpr uint64_t kAwdlBulkWindowUS = 1000000ULL;   /* 1 s traffic window for bulk awdl0 transfer detection */
-constexpr uint32_t kAwdlBulkEnterFrames = 12;        /* >= 12 awdl0 data frames/s enters active 84/44 boost */
-constexpr uint32_t kAwdlBulkKeepFrames = 6;          /* < 6 awdl0 data frames/s counts as quiet (e.g. QUIC keepalives) */
-constexpr uint8_t  kAwdlBulkQuietChecks = 2;         /* exit active 84/44 boost after 2 quiet seconds */
+constexpr uint64_t kAwdlBulkWindowUS = 1000000ULL;    /* 1 s traffic window for bulk awdl0 transfer detection */
+constexpr uint32_t kAwdlBulkEnterFrames = 6;          /* >= 6 awdl0 data frames/s enters active 84/44 when en0 is not dominating */
+constexpr uint32_t kAwdlBulkEnterBusyEn0Frames = 12;  /* >= 12 awdl0 data frames/s enters active 84/44 even while en0 is busy */
+constexpr uint32_t kAwdlBulkKeepFrames = 2;           /* >= 2 awdl0 data frames/s keeps active 84/44 alive during backoff */
+constexpr uint8_t  kAwdlBulkQuietChecks = 8;          /* hold active 84/44 for 8 quiet seconds when en0 is not carrying bulk traffic */
+constexpr uint32_t kAwdlEn0BulkFrames = 40;           /* >= 40 en0 packets/s indicates real en0 bulk flow (e.g. AirDrop multipath) */
+constexpr uint8_t  kAwdlEn0HandoverChecks = 2;        /* exit active 84/44 in 2 s once en0 dominates and awdl0 drops to keepalives */
 
 enum QuotaLevel : uint8_t {
     kQuotaLevelIdle = 0,
@@ -264,38 +267,56 @@ constexpr bool baFilterOffWanted(bool multi, bool baActive, uint64_t nowUS, uint
 }
 
 /*
- * Detects real bulk data flowing on awdl0 (e.g. legacy TCP AirDrop or pre-migration
- * burst) vs sparse background Continuity / QUIC-over-en0 keepalives (~1-2 frames/s).
- * Enters bulk immediately once >= kAwdlBulkEnterFrames occur within <= 1 s; exits
- * after kAwdlBulkQuietChecks consecutive 1 s windows below kAwdlBulkKeepFrames.
+ * Detects real bulk data flowing on awdl0 (e.g. legacy TCP AirDrop, pre-migration
+ * burst, or awdl0-only QUIC fallback) vs sparse background Continuity / QUIC-over-en0
+ * keepalives. Exits active 84/44 quickly (2 s) when en0 is actively dominating, while
+ * holding 84/44 for 8 s when en0 is idle/unreachable so QUIC backoffs don't trap awdl0.
  */
 struct AwdlBulkDetector {
     uint64_t lastCheckUS;
     uint32_t lastFrames;
+    uint32_t lastEn0Frames;
     uint8_t quietChecks;
+    uint8_t en0HandoverChecks;
     bool bulk;
 
-    void clear() { lastCheckUS = 0; lastFrames = 0; quietChecks = 0; bulk = false; }
+    void clear()
+    {
+        lastCheckUS = 0;
+        lastFrames = 0;
+        lastEn0Frames = 0;
+        quietChecks = 0;
+        en0HandoverChecks = 0;
+        bulk = false;
+    }
 
-    bool note(uint64_t nowUS, uint32_t frames)
+    bool note(uint64_t nowUS, uint32_t frames, uint32_t en0Frames = 0)
     {
         if (!lastCheckUS || nowUS < lastCheckUS) {
             lastCheckUS = nowUS;
             lastFrames = frames;
+            lastEn0Frames = en0Frames;
             return bulk;
         }
         const uint32_t delta = frames - lastFrames;
+        const uint32_t en0Delta = en0Frames - lastEn0Frames;
+        const bool en0Dominating =
+            (en0Delta >= kAwdlEn0BulkFrames && uint64_t(en0Delta) >= 4ULL * uint64_t(delta));
         if (!bulk) {
-            if (delta >= kAwdlBulkEnterFrames) {
+            const uint32_t enterThresh = en0Dominating ? kAwdlBulkEnterBusyEn0Frames : kAwdlBulkEnterFrames;
+            if (delta >= enterThresh) {
                 bulk = true;
                 quietChecks = 0;
+                en0HandoverChecks = 0;
                 lastCheckUS = nowUS;
                 lastFrames = frames;
+                lastEn0Frames = en0Frames;
                 return true;
             }
             if (nowUS - lastCheckUS >= kAwdlBulkWindowUS) {
                 lastCheckUS = nowUS;
                 lastFrames = frames;
+                lastEn0Frames = en0Frames;
             }
             return false;
         }
@@ -303,6 +324,17 @@ struct AwdlBulkDetector {
             return true;
         lastCheckUS = nowUS;
         lastFrames = frames;
+        lastEn0Frames = en0Frames;
+        if (en0Dominating && delta < kAwdlBulkEnterFrames) {
+            if (++en0HandoverChecks >= kAwdlEn0HandoverChecks) {
+                quietChecks = 0;
+                en0HandoverChecks = 0;
+                bulk = false;
+                return false;
+            }
+        } else {
+            en0HandoverChecks = 0;
+        }
         if (delta >= kAwdlBulkKeepFrames) {
             quietChecks = 0;
             return true;
@@ -310,6 +342,7 @@ struct AwdlBulkDetector {
         if (++quietChecks < kAwdlBulkQuietChecks)
             return true;
         quietChecks = 0;
+        en0HandoverChecks = 0;
         bulk = false;
         return false;
     }

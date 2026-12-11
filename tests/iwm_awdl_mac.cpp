@@ -417,15 +417,38 @@ int main()
         assert(timeWithinUS(1000000ULL, 1000050ULL, kDataActiveMs * 1000ULL));
         assert(!timeWithinUS(1000000ULL, 0, kDataActiveMs * 1000ULL));
 
-        // Bulk awdl0 detector: ignore sparse keepalives/Continuity, boost >= 12 frames/s, exit after 2 quiet s.
+        // Bulk awdl0 detector:
+        // 1) Sparse Continuity/background (1-5 frames/s) stays non-bulk regardless of en0 activity.
         AwdlBulkDetector bd{};
-        assert(!bd.note(1000000ULL, 10));
-        assert(!bd.note(2000000ULL, 10 + kAwdlBulkEnterFrames - 1));
-        assert(!bd.note(3000000ULL, 25));
-        assert(bd.note(3200000ULL, 25 + kAwdlBulkEnterFrames));
-        assert(bd.note(4200000ULL, 25 + kAwdlBulkEnterFrames + kAwdlBulkKeepFrames));
-        assert(bd.note(5200000ULL, 25 + kAwdlBulkEnterFrames + kAwdlBulkKeepFrames + 2)); // 1 quiet window -> stay
-        assert(!bd.note(6200000ULL, 25 + kAwdlBulkEnterFrames + kAwdlBulkKeepFrames + 4)); // 2 quiet windows -> exit
+        assert(!bd.note(1000000ULL, 10, 100));
+        assert(!bd.note(2000000ULL, 10 + kAwdlBulkEnterFrames - 1, 105));
+        assert(!bd.note(3000000ULL, 18, 200));
+        // 2) awdl0-only fallback with QUIC backoff pause: enters at >= 6 frames/s when en0 is quiet,
+        //    survives 7 quiet 1 s windows, resets streak on >= 2 frames/s, and exits on 8th quiet window.
+        assert(bd.note(3200000ULL, 18 + kAwdlBulkEnterFrames, 205));
+        for (int w = 1; w < kAwdlBulkQuietChecks; w++)
+            assert(bd.note(3200000ULL + uint64_t(w) * kAwdlBulkWindowUS, 18 + kAwdlBulkEnterFrames, 210));
+        // Activity (>= kAwdlBulkKeepFrames) resets the quiet streak cleanly.
+        assert(bd.note(3200000ULL + uint64_t(kAwdlBulkQuietChecks) * kAwdlBulkWindowUS,
+                       18 + kAwdlBulkEnterFrames + kAwdlBulkKeepFrames, 215));
+        for (int w = 1; w < kAwdlBulkQuietChecks; w++)
+            assert(bd.note(3200000ULL + uint64_t(kAwdlBulkQuietChecks + w) * kAwdlBulkWindowUS,
+                           18 + kAwdlBulkEnterFrames + kAwdlBulkKeepFrames, 220));
+        // 8th consecutive quiet window with quiet en0 exits bulk.
+        assert(!bd.note(3200000ULL + uint64_t(2 * kAwdlBulkQuietChecks) * kAwdlBulkWindowUS,
+                        18 + kAwdlBulkEnterFrames + kAwdlBulkKeepFrames, 225));
+        // 3) Fast en0 multipath handover: while in bulk, en0 surging (>= 40 pkt/s and >= 4 * awdlDelta)
+        //    while awdl0 drops to keepalives (< 6 frames/s, even >= 2) stays 1 window and exits in 2 s.
+        bd.clear();
+        assert(!bd.note(1000000ULL, 0, 0));
+        assert(bd.note(1200000ULL, kAwdlBulkEnterFrames, 5));
+        assert(bd.note(2200000ULL, kAwdlBulkEnterFrames + 3, 5 + kAwdlEn0BulkFrames));     // window 1 -> stay
+        assert(!bd.note(3200000ULL, kAwdlBulkEnterFrames + 6, 5 + 2 * kAwdlEn0BulkFrames)); // window 2 -> exit
+        // 4) Busy en0 guard: when en0 dominates, 6..11 awdl frames/s does NOT enter bulk, but >= 12 does.
+        bd.clear();
+        assert(!bd.note(1000000ULL, 0, 0));
+        assert(!bd.note(2000000ULL, kAwdlBulkEnterBusyEn0Frames - 1, 100));
+        assert(bd.note(2500000ULL, (kAwdlBulkEnterBusyEn0Frames - 1) + kAwdlBulkEnterBusyEn0Frames, 200));
         // Listener width and RX rate classification helpers.
         assert(listenerWidthMhz(true, 80) == 20);
         assert(listenerWidthMhz(true, 40) == 20);

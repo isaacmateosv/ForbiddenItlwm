@@ -1136,7 +1136,10 @@ iwm_awdl_tx_one(struct iwm_softc *sc)
         sc->sc_awdl_last_data_us = afterPump;
     if (sc->sc_awdl_multi && !(sc->sc_flags & (IWM_FLAG_SCANNING | IWM_FLAG_BGSCAN))) {
         const uint32_t totalData = sc->sc_awdl_data_rx + sc->sc_awdl_data_tx;
-        const bool awdlBulk = iwm_awdl_bulk.note(afterPump, totalData);
+        struct _ifnet *ifp = &sc->sc_ic.ic_if;
+        const uint32_t en0Frames = (ifp && ifp->netStat) ?
+            (uint32_t)(ifp->netStat->outputPackets + ifp->netStat->inputPackets) : 0;
+        const bool awdlBulk = iwm_awdl_bulk.note(afterPump, totalData, en0Frames);
         const uint8_t wantLevel = IwmAwdl::quotaLevelWanted(afterPump, awdlBulk,
                                                             sc->sc_awdl_last_peer_svc_us,
                                                             sc->sc_awdl_last_peer_rx_us,
