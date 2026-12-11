@@ -1010,7 +1010,7 @@ iwm_awdl_note_rx(struct iwm_softc *sc, mbuf_t m, int chanidx, int rssi, uint32_t
         const uint64_t rxNow = iwm_awdl_uptime_us();
         if (!fromOwn && !(frame[10] & 1)) {
             sc->sc_awdl_last_peer_rx_us = rxNow;
-            if (sc->sc_awdl_multi && sc->sc_awdl_quota_boost < (int)IwmAwdl::kQuotaLevelPeer &&
+            if (sc->sc_awdl_multi && sc->sc_awdl_quota_boost == (int)IwmAwdl::kQuotaLevelIdle &&
                 !(sc->sc_flags & IWM_FLAG_SHUTDOWN) && sc->sc_awdl_tx_enabled && sc->sc_awdl_sta_active &&
                 !sc->sc_awdl_held && !sc->sc_awdl_latched)
                 iwm_add_task(sc, sc->sc_nswq, &sc->awdl_tx_task);
@@ -1143,7 +1143,8 @@ iwm_awdl_tx_one(struct iwm_softc *sc)
         const uint8_t wantLevel = IwmAwdl::quotaLevelWanted(afterPump, awdlBulk,
                                                             sc->sc_awdl_last_peer_svc_us,
                                                             sc->sc_awdl_last_peer_rx_us,
-                                                            sc->sc_awdl_last_data_us);
+                                                            sc->sc_awdl_last_data_us,
+                                                            iwm_awdl_bulk.en0Bulk);
         if ((int)wantLevel != sc->sc_awdl_quota_boost && afterPump >= sc->sc_awdl_quota_retry_us)
             iwm_awdl_set_quota_boost(sc, wantLevel);
     }
@@ -1706,7 +1707,8 @@ iwm_awdl_data_pump_in_gate(struct iwm_softc *sc, bool serviceSkywalk)
         int32_t kaRssi = 0;
         if (iwm_awdl_af_keepalive.takeKeepalive(kaNow, (uint32_t)sc->sc_awdl_channel,
                                                 iwm_awdl_ka_buf, sizeof(iwm_awdl_ka_buf),
-                                                &kaLen, &kaRssi)) {
+                                                &kaLen, &kaRssi,
+                                                sc->sc_awdl_quota_boost == (int)IwmAwdl::kQuotaLevelEn0Bulk)) {
             mbuf_t kam = NULL;
             if (!mbuf_getpacket(MBUF_DONTWAIT, &kam) && kam && mbuf_maxlen(kam) >= kaLen + 4) {
                 memcpy(mbuf_data(kam), iwm_awdl_ka_buf, kaLen);

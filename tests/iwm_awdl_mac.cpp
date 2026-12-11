@@ -392,63 +392,78 @@ int main()
         assert(ps.freshCount(t0) == 0 && ps.minUsUntilPresentAw(t0) == 0);
     }
 
-    // Two-channel 4-tier demand-driven quota split (idle 96/32, peer/en0-mp 92/36, setup 64/64, active 44/84).
+    // Two-channel 5-tier demand-driven quota split (idle 96/32, en0-bulk 108/20, peer 92/36, setup 64/64, active 44/84).
     {
         const QuotaSplit idle = twoChannelQuota(kQuotaLevelIdle);
+        const QuotaSplit en0b = twoChannelQuota(kQuotaLevelEn0Bulk);
         const QuotaSplit peer = twoChannelQuota(kQuotaLevelPeer);
         const QuotaSplit setup = twoChannelQuota(kQuotaLevelSetup);
         const QuotaSplit active = twoChannelQuota(kQuotaLevelActive);
         assert(idle.station == 96 && idle.listener == 32 && idle.station + idle.listener == kMaxQuota);
+        assert(en0b.station == 108 && en0b.listener == 20 && en0b.station + en0b.listener == kMaxQuota);
         assert(peer.station == 92 && peer.listener == 36 && peer.station + peer.listener == kMaxQuota);
         assert(setup.station == 64 && setup.listener == 64 && setup.station + setup.listener == kMaxQuota);
         assert(active.station == 44 && active.listener == 84 && active.station + active.listener == kMaxQuota);
+        assert(strcmp(quotaLevelLabel(kQuotaLevelEn0Bulk), "en0-bulk") == 0);
+        assert(stationLowLatencyQuota(kQuotaLevelEn0Bulk) &&
+               !stationLowLatencyQuota(kQuotaLevelIdle) &&
+               !stationLowLatencyQuota(kQuotaLevelPeer) &&
+               !stationLowLatencyQuota(kQuotaLevelSetup) &&
+               !stationLowLatencyQuota(kQuotaLevelActive));
         assert(twoChannelQuota(false).listener == idle.listener && twoChannelQuota(true).listener == active.listener);
         assert(active.station > 0 && active.listener > setup.listener &&
-               setup.listener > peer.listener && peer.listener > idle.listener);
+               setup.listener > peer.listener && peer.listener > idle.listener &&
+               idle.listener > en0b.listener && en0b.listener >= 20);
         assert(quotaLevelWanted(1000000ULL, false, 0, 0, 0) == kQuotaLevelIdle);
         assert(quotaLevelWanted(5000000ULL, false, 0, 1000000ULL, 0) == kQuotaLevelPeer);
         assert(quotaLevelWanted(5000000ULL, false, 0, 0, 1000000ULL) == kQuotaLevelPeer);
+        assert(quotaLevelWanted(5000000ULL, false, 0, 1000000ULL, 1000000ULL, true) == kQuotaLevelEn0Bulk);
         assert(quotaLevelWanted(1000000ULL + kQuotaPeerHoldUS, false, 0, 1000000ULL, 1000000ULL) == kQuotaLevelIdle);
-        assert(quotaLevelWanted(5000000ULL, false, 4000000ULL, 1000000ULL, 0) == kQuotaLevelSetup);
+        assert(quotaLevelWanted(5000000ULL, false, 4000000ULL, 1000000ULL, 0, true) == kQuotaLevelSetup);
         assert(quotaLevelWanted(4000000ULL + kQuotaSetupHoldUS, false, 4000000ULL, 4000000ULL, 0) == kQuotaLevelPeer);
-        assert(quotaLevelWanted(5000000ULL, true, 0, 1000000ULL, 0) == kQuotaLevelActive);
+        assert(quotaLevelWanted(5000000ULL, true, 0, 1000000ULL, 0, true) == kQuotaLevelActive);
         // Concurrent RX/TX updating lastDataUS slightly AFTER nowUS stays active at peer tier (never thrashes!).
         assert(quotaLevelWanted(1000000ULL, false, 0, 0, 1000050ULL) == kQuotaLevelPeer);
         assert(timeWithinUS(1000000ULL, 1000050ULL, kDataActiveMs * 1000ULL));
         assert(!timeWithinUS(1000000ULL, 0, kDataActiveMs * 1000ULL));
 
-        // Bulk awdl0 detector:
-        // 1) Sparse Continuity/background (1-5 frames/s) stays non-bulk regardless of en0 activity.
+        // Bulk awdl0 + en0 detector:
+        // 1) Sparse Continuity/background (1-5 frames/s) stays non-bulk; en0 dominating immediately sets en0Bulk
+        //    and holds for 2 quiet windows before clearing on the 3rd.
         AwdlBulkDetector bd{};
-        assert(!bd.note(1000000ULL, 10, 100));
-        assert(!bd.note(2000000ULL, 10 + kAwdlBulkEnterFrames - 1, 105));
-        assert(!bd.note(3000000ULL, 18, 200));
-        // 2) awdl0-only fallback with QUIC backoff pause: enters at >= 6 frames/s when en0 is quiet,
+        assert(!bd.note(1000000ULL, 10, 100) && !bd.en0Bulk);
+        assert(!bd.note(2000000ULL, 10 + kAwdlBulkEnterFrames - 1, 105) && !bd.en0Bulk);
+        assert(!bd.note(3000000ULL, 18, 200) && bd.en0Bulk);
+        for (int qw = 1; qw < kAwdlEn0BulkQuietChecks; qw++) {
+            assert(!bd.note(3000000ULL + uint64_t(qw) * kAwdlBulkWindowUS, 18, 205) && bd.en0Bulk);
+        }
+        assert(!bd.note(3000000ULL + uint64_t(kAwdlEn0BulkQuietChecks) * kAwdlBulkWindowUS, 18, 210) && !bd.en0Bulk);
+        // 2) awdl0-only fallback with QUIC backoff pause: enters at >= 6 frames/s when en0 is quiet (clears en0Bulk),
         //    survives 7 quiet 1 s windows, resets streak on >= 2 frames/s, and exits on 8th quiet window.
-        assert(bd.note(3200000ULL, 18 + kAwdlBulkEnterFrames, 205));
+        assert(bd.note(6200000ULL, 18 + kAwdlBulkEnterFrames, 215) && !bd.en0Bulk);
         for (int w = 1; w < kAwdlBulkQuietChecks; w++)
-            assert(bd.note(3200000ULL + uint64_t(w) * kAwdlBulkWindowUS, 18 + kAwdlBulkEnterFrames, 210));
+            assert(bd.note(6200000ULL + uint64_t(w) * kAwdlBulkWindowUS, 18 + kAwdlBulkEnterFrames, 220));
         // Activity (>= kAwdlBulkKeepFrames) resets the quiet streak cleanly.
-        assert(bd.note(3200000ULL + uint64_t(kAwdlBulkQuietChecks) * kAwdlBulkWindowUS,
-                       18 + kAwdlBulkEnterFrames + kAwdlBulkKeepFrames, 215));
+        assert(bd.note(6200000ULL + uint64_t(kAwdlBulkQuietChecks) * kAwdlBulkWindowUS,
+                       18 + kAwdlBulkEnterFrames + kAwdlBulkKeepFrames, 225));
         for (int w = 1; w < kAwdlBulkQuietChecks; w++)
-            assert(bd.note(3200000ULL + uint64_t(kAwdlBulkQuietChecks + w) * kAwdlBulkWindowUS,
-                           18 + kAwdlBulkEnterFrames + kAwdlBulkKeepFrames, 220));
+            assert(bd.note(6200000ULL + uint64_t(kAwdlBulkQuietChecks + w) * kAwdlBulkWindowUS,
+                           18 + kAwdlBulkEnterFrames + kAwdlBulkKeepFrames, 230));
         // 8th consecutive quiet window with quiet en0 exits bulk.
-        assert(!bd.note(3200000ULL + uint64_t(2 * kAwdlBulkQuietChecks) * kAwdlBulkWindowUS,
-                        18 + kAwdlBulkEnterFrames + kAwdlBulkKeepFrames, 225));
+        assert(!bd.note(6200000ULL + uint64_t(2 * kAwdlBulkQuietChecks) * kAwdlBulkWindowUS,
+                        18 + kAwdlBulkEnterFrames + kAwdlBulkKeepFrames, 235) && !bd.en0Bulk);
         // 3) Fast en0 multipath handover: while in bulk, en0 surging (>= 40 pkt/s and >= 4 * awdlDelta)
-        //    while awdl0 drops to keepalives (< 6 frames/s, even >= 2) stays 1 window and exits in 2 s.
+        //    while awdl0 drops to keepalives (< 6 frames/s, even >= 2) stays 1 window and exits in 2 s to en0Bulk=true.
         bd.clear();
         assert(!bd.note(1000000ULL, 0, 0));
         assert(bd.note(1200000ULL, kAwdlBulkEnterFrames, 5));
         assert(bd.note(2200000ULL, kAwdlBulkEnterFrames + 3, 5 + kAwdlEn0BulkFrames));     // window 1 -> stay
-        assert(!bd.note(3200000ULL, kAwdlBulkEnterFrames + 6, 5 + 2 * kAwdlEn0BulkFrames)); // window 2 -> exit
-        // 4) Busy en0 guard: when en0 dominates, 6..11 awdl frames/s does NOT enter bulk, but >= 12 does.
+        assert(!bd.note(3200000ULL, kAwdlBulkEnterFrames + 6, 5 + 2 * kAwdlEn0BulkFrames) && bd.en0Bulk); // window 2 -> handover
+        // 4) Busy en0 guard: when en0 dominates, 6..11 awdl frames/s does NOT enter bulk, but >= 12 does (and clears en0Bulk).
         bd.clear();
         assert(!bd.note(1000000ULL, 0, 0));
-        assert(!bd.note(2000000ULL, kAwdlBulkEnterBusyEn0Frames - 1, 100));
-        assert(bd.note(2500000ULL, (kAwdlBulkEnterBusyEn0Frames - 1) + kAwdlBulkEnterBusyEn0Frames, 200));
+        assert(!bd.note(2000000ULL, kAwdlBulkEnterBusyEn0Frames - 1, 100) && bd.en0Bulk);
+        assert(bd.note(2500000ULL, (kAwdlBulkEnterBusyEn0Frames - 1) + kAwdlBulkEnterBusyEn0Frames, 200) && !bd.en0Bulk);
         // Listener width and RX rate classification helpers.
         assert(listenerWidthMhz(true, 80) == 20);
         assert(listenerWidthMhz(true, 40) == 20);
@@ -624,9 +639,10 @@ int main()
         assert(!addBaTidOk(0, 0x1, 0xff, 0x1, true, 0x8000));
         assert(addBaTidOk(0, 0x8001, 0xff, 0x1, true, 0x8000));
 
-        // Background scan deferral: off when idle or peer-only, on during setup/active or multipath data.
+        // Background scan deferral: off when idle or peer-only, on during en0-bulk/setup/active or multipath data.
         assert(!bgscanDeferWanted(t0, 0, 0, kQuotaLevelIdle));
         assert(!bgscanDeferWanted(t0, 0, 0, kQuotaLevelPeer));
+        assert(bgscanDeferWanted(t0, 0, 0, kQuotaLevelEn0Bulk));
         assert(bgscanDeferWanted(t0, 0, 0, kQuotaLevelSetup));
         assert(bgscanDeferWanted(t0, 0, 0, kQuotaLevelActive));
         assert(bgscanDeferWanted(t0, t0 - kBgscanDeferUS + 1000, 0, kQuotaLevelPeer));
@@ -688,6 +704,12 @@ int main()
         // Stops firing when real AF exceeds kAfKeepaliveMaxAgeUS even with fresh data.
         ka.noteData(peer1, tBase + kAfKeepaliveMaxAgeUS);
         assert(!ka.takeKeepalive(tBase + kAfKeepaliveMaxAgeUS + 1000ULL, 149, kaOut, sizeof(kaOut), &kaLen, &kaRssi));
+        // en0-bulk keepalive bridge: replays at >= kAfKeepaliveSilenceUS with no awdl0 data up to kAfKeepaliveEn0MaxAgeUS (25 s).
+        ka.clear();
+        ka.noteAction(peer1, af, sizeof(af), 149, -50, tBase);
+        assert(!ka.takeKeepalive(tBase + kAfKeepaliveSilenceUS + 1000ULL, 149, kaOut, sizeof(kaOut), &kaLen, &kaRssi, false));
+        assert(ka.takeKeepalive(tBase + kAfKeepaliveSilenceUS + 1000ULL, 149, kaOut, sizeof(kaOut), &kaLen, &kaRssi, true));
+        assert(!ka.takeKeepalive(tBase + kAfKeepaliveEn0MaxAgeUS + 1000ULL, 149, kaOut, sizeof(kaOut), &kaLen, &kaRssi, true));
         // New real noteAction resets rxUS, lastDeliverUS, and replays.
         const uint64_t tReset = tBase + kAfKeepaliveMaxAgeUS + 2000000ULL;
         ka.noteAction(peer1, af, sizeof(af), 149, -45, tReset);

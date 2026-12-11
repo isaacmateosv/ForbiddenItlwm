@@ -2354,12 +2354,16 @@ iwm_update_quotas(struct iwm_softc *sc, struct iwm_node *in, int running)
         
         memset(&cmd_v2, 0, sizeof(cmd_v2));
         for (i = 0; i < IWM_MAX_BINDINGS; i++) {
-            cmd_v2.quotas[i].id_and_color =
-            cmd.quotas[i].id_and_color;
+            cmd_v2.quotas[i].id_and_color = cmd.quotas[i].id_and_color;
             cmd_v2.quotas[i].quota = cmd.quotas[i].quota;
-            cmd_v2.quotas[i].max_duration =
-            cmd.quotas[i].max_duration;
-            cmd_v2.quotas[i].low_latency = htole32(IWM_QUOTA_LOW_LATENCY_NONE);
+            cmd_v2.quotas[i].max_duration = cmd.quotas[i].max_duration;
+            const bool isStation = awdlSplit && in && in->in_phyctxt &&
+                le32toh(cmd.quotas[i].id_and_color) ==
+                    IWM_FW_CMD_ID_AND_COLOR(in->in_phyctxt->id, in->in_phyctxt->color);
+            cmd_v2.quotas[i].low_latency = htole32(
+                (isStation && IwmAwdl::stationLowLatencyQuota((uint8_t)sc->sc_awdl_quota_boost)) ?
+                (IWM_QUOTA_LOW_LATENCY_TX | IWM_QUOTA_LOW_LATENCY_RX) :
+                IWM_QUOTA_LOW_LATENCY_NONE);
         }
         return iwm_send_cmd_pdu(sc, IWM_TIME_QUOTA_CMD, 0,
                                 sizeof(cmd_v2), &cmd_v2);

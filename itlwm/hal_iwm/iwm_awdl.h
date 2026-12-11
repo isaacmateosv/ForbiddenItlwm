@@ -166,7 +166,8 @@ inline Placement choosePlacement(unsigned station, uint32_t ref6, uint32_t ref44
 /* Two bindings share the firmware's session (IWM_MAX_QUOTA fragments), as iwlmvm quota.c does. */
 constexpr unsigned kMaxQuota = 128;
 constexpr unsigned kQuotaIdleAwdl = 32;     /* 25.0% AWDL / 75.0% station while no peer is nearby */
-constexpr unsigned kQuotaPeerAwdl = 36;     /* 28.1% AWDL / 71.9% station while peer nearby or en0 multipath runs */
+constexpr unsigned kQuotaEn0BulkAwdl = 20;  /* 15.6% AWDL (~20 ms, > 1 AW) / 84.4% station during en0 bulk */
+constexpr unsigned kQuotaPeerAwdl = 36;     /* 28.1% AWDL / 71.9% station while peer nearby or idle */
 constexpr unsigned kQuotaSetupAwdl = 64;    /* 50.0% AWDL / 50.0% station for 3 s during peer service/handshake */
 constexpr unsigned kQuotaBoostAwdl = 84;    /* 65.6% AWDL / 34.4% station only during real bulk awdl0 transfers */
 constexpr uint64_t kQuotaPeerHoldUS = 10000000ULL;   /* hold peer-discovery tier 10 s after last peer action frame */
@@ -180,12 +181,14 @@ constexpr uint32_t kAwdlBulkKeepFrames = 2;           /* >= 2 awdl0 data frames/
 constexpr uint8_t  kAwdlBulkQuietChecks = 8;          /* hold active 84/44 for 8 quiet seconds when en0 is not carrying bulk traffic */
 constexpr uint32_t kAwdlEn0BulkFrames = 40;           /* >= 40 en0 packets/s indicates real en0 bulk flow (e.g. AirDrop multipath) */
 constexpr uint8_t  kAwdlEn0HandoverChecks = 2;        /* exit active 84/44 in 2 s once en0 dominates and awdl0 drops to keepalives */
+constexpr uint8_t  kAwdlEn0BulkQuietChecks = 3;       /* hold en0-bulk quota for 3 quiet seconds */
 
 enum QuotaLevel : uint8_t {
     kQuotaLevelIdle = 0,
-    kQuotaLevelPeer = 1,
-    kQuotaLevelSetup = 2,
-    kQuotaLevelActive = 3,
+    kQuotaLevelEn0Bulk = 1,
+    kQuotaLevelPeer = 2,
+    kQuotaLevelSetup = 3,
+    kQuotaLevelActive = 4,
 };
 
 /* Transient host-side command errors where nothing was sent to firmware: never permanently latch AWDL off. */
@@ -225,7 +228,8 @@ constexpr QuotaSplit twoChannelQuota(uint8_t level)
     const unsigned l = level >= kQuotaLevelActive ? kQuotaBoostAwdl
                      : level == kQuotaLevelSetup  ? kQuotaSetupAwdl
                      : level == kQuotaLevelPeer   ? kQuotaPeerAwdl
-                                                  : kQuotaIdleAwdl;
+                     : level == kQuotaLevelEn0Bulk ? kQuotaEn0BulkAwdl
+                                                   : kQuotaIdleAwdl;
     return {kMaxQuota - l, l};
 }
 
@@ -239,7 +243,13 @@ constexpr const char *quotaLevelLabel(uint8_t level)
     return level >= kQuotaLevelActive ? "active"
          : level == kQuotaLevelSetup  ? "setup"
          : level == kQuotaLevelPeer   ? "peer"
-                                      : "off";
+         : level == kQuotaLevelEn0Bulk ? "en0-bulk"
+                                       : "off";
+}
+
+constexpr bool stationLowLatencyQuota(uint8_t level)
+{
+    return level == kQuotaLevelEn0Bulk;
 }
 
 /* True if eventUS is within windowUS of nowUS, treating eventUS > nowUS (concurrent RX/TX update) as active. */
@@ -292,7 +302,9 @@ struct AwdlBulkDetector {
     uint32_t lastEn0Frames;
     uint8_t quietChecks;
     uint8_t en0HandoverChecks;
+    uint8_t en0QuietChecks;
     bool bulk;
+    bool en0Bulk;
 
     void clear()
     {
@@ -301,7 +313,9 @@ struct AwdlBulkDetector {
         lastEn0Frames = 0;
         quietChecks = 0;
         en0HandoverChecks = 0;
+        en0QuietChecks = 0;
         bulk = false;
+        en0Bulk = false;
     }
 
     bool note(uint64_t nowUS, uint32_t frames, uint32_t en0Frames = 0)
@@ -320,6 +334,8 @@ struct AwdlBulkDetector {
             const uint32_t enterThresh = en0Dominating ? kAwdlBulkEnterBusyEn0Frames : kAwdlBulkEnterFrames;
             if (delta >= enterThresh) {
                 bulk = true;
+                en0Bulk = false;
+                en0QuietChecks = 0;
                 quietChecks = 0;
                 en0HandoverChecks = 0;
                 lastCheckUS = nowUS;
@@ -327,7 +343,18 @@ struct AwdlBulkDetector {
                 lastEn0Frames = en0Frames;
                 return true;
             }
+            if (en0Dominating) {
+                en0Bulk = true;
+                en0QuietChecks = 0;
+            }
             if (nowUS - lastCheckUS >= kAwdlBulkWindowUS) {
+                if (en0Dominating) {
+                    en0Bulk = true;
+                    en0QuietChecks = 0;
+                } else if (en0Bulk && ++en0QuietChecks >= kAwdlEn0BulkQuietChecks) {
+                    en0Bulk = false;
+                    en0QuietChecks = 0;
+                }
                 lastCheckUS = nowUS;
                 lastFrames = frames;
                 lastEn0Frames = en0Frames;
@@ -344,6 +371,8 @@ struct AwdlBulkDetector {
                 quietChecks = 0;
                 en0HandoverChecks = 0;
                 bulk = false;
+                en0Bulk = true;
+                en0QuietChecks = 0;
                 return false;
             }
         } else {
@@ -358,18 +387,22 @@ struct AwdlBulkDetector {
         quietChecks = 0;
         en0HandoverChecks = 0;
         bulk = false;
+        en0Bulk = en0Dominating;
+        en0QuietChecks = 0;
         return false;
     }
 };
 
 constexpr uint8_t quotaLevelWanted(uint64_t nowUS, bool awdlBulk,
                                    uint64_t lastPeerSvcUS = 0, uint64_t lastPeerRxUS = 0,
-                                   uint64_t lastDataUS = 0)
+                                   uint64_t lastDataUS = 0, bool en0Bulk = false)
 {
     if (awdlBulk)
         return kQuotaLevelActive;
     if (timeWithinUS(nowUS, lastPeerSvcUS, kQuotaSetupHoldUS))
         return kQuotaLevelSetup;
+    if (en0Bulk)
+        return kQuotaLevelEn0Bulk;
     if (timeWithinUS(nowUS, lastPeerRxUS, kQuotaPeerHoldUS) ||
         timeWithinUS(nowUS, lastDataUS, kQuotaPeerHoldUS))
         return kQuotaLevelPeer;
@@ -380,7 +413,7 @@ constexpr uint8_t quotaLevelWanted(uint64_t nowUS, bool awdlBulk,
 constexpr bool bgscanDeferWanted(uint64_t nowUS, uint64_t lastDataUS, uint64_t lastPeerSvcUS,
                                  uint8_t quotaLevel)
 {
-    return quotaLevel >= kQuotaLevelSetup ||
+    return quotaLevel >= kQuotaLevelSetup || quotaLevel == kQuotaLevelEn0Bulk ||
         timeWithinUS(nowUS, lastDataUS, kBgscanDeferUS) ||
         timeWithinUS(nowUS, lastPeerSvcUS, kBgscanDeferUS);
 }
@@ -659,6 +692,7 @@ constexpr size_t kAfKeepaliveMaxBytes = 1536;
 constexpr uint64_t kAfKeepaliveDataWindowUS = 3500000ULL;
 constexpr uint64_t kAfKeepaliveSilenceUS = 2800000ULL;
 constexpr uint64_t kAfKeepaliveMaxAgeUS = 60000000ULL;
+constexpr uint64_t kAfKeepaliveEn0MaxAgeUS = 25000000ULL;
 
 template <unsigned N>
 struct PeerAfKeepalive {
@@ -730,7 +764,7 @@ struct PeerAfKeepalive {
     }
 
     bool takeKeepalive(uint64_t nowUS, uint32_t activeChannel, uint8_t *outBuf, size_t outCap,
-                       size_t *outLen, int32_t *outRssi)
+                       size_t *outLen, int32_t *outRssi, bool en0Bulk = false)
     {
         if (!outBuf || !outLen || !outRssi)
             return false;
@@ -738,9 +772,10 @@ struct PeerAfKeepalive {
             Entry &e = entries[i];
             if (!e.used || e.len < 40 || e.len > outCap || e.channel != activeChannel)
                 continue;
-            if (!timeWithinUS(nowUS, e.lastDataUS, kAfKeepaliveDataWindowUS))
-                continue;
-            if (!timeWithinUS(nowUS, e.rxUS, kAfKeepaliveMaxAgeUS))
+            const bool awdlOk = timeWithinUS(nowUS, e.lastDataUS, kAfKeepaliveDataWindowUS) &&
+                timeWithinUS(nowUS, e.rxUS, kAfKeepaliveMaxAgeUS);
+            const bool en0Ok = en0Bulk && timeWithinUS(nowUS, e.rxUS, kAfKeepaliveEn0MaxAgeUS);
+            if (!awdlOk && !en0Ok)
                 continue;
             if (nowUS < e.lastDeliverUS || (nowUS - e.lastDeliverUS) < kAfKeepaliveSilenceUS)
                 continue;
