@@ -672,6 +672,7 @@ struct iwm_softc {
     int sc_awdl_want_multi;
     uint64_t sc_awdl_last_sync_us;
     uint32_t sc_awdl_data_rx, sc_awdl_data_rx_bad, sc_awdl_data_tx, sc_awdl_data_tx_err;
+    uint32_t sc_awdl_en0_lan;           /* en0 data frames to/from LAN peers (IwmAwdl::en0LanPeerFrame) */
     uint32_t sc_awdl_quota_sends, sc_awdl_quota_err, sc_awdl_phy_err;
     int sc_awdl_quota_boost;            /* IwmAwdl::QuotaLevel: 0=idle (64/64), 1=peer (88/40), 2=active (104/24) */
     uint32_t sc_awdl_quota_boosts;

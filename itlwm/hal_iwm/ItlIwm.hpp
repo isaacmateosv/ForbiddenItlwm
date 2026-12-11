@@ -403,6 +403,7 @@ public:
     void   iwm_fw_error_capture(struct iwm_softc *);
     void   iwm_fw_error_publish(struct iwm_softc *);
     void   iwm_awdl_note_rx(struct iwm_softc *, mbuf_t, int, int, uint32_t);
+    void   iwm_awdl_note_en0(struct iwm_softc *, mbuf_t, bool, bool);
     int    iwm_awdl_mac_cmd(struct iwm_softc *, uint32_t);
     int    iwm_awdl_binding_cmd(struct iwm_softc *, bool);
     int    iwm_awdl_mac_add(struct iwm_softc *);

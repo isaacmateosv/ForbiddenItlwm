@@ -464,6 +464,42 @@ int main()
         assert(!bd.note(1000000ULL, 0, 0));
         assert(!bd.note(2000000ULL, kAwdlBulkEnterBusyEn0Frames - 1, 100) && bd.en0Bulk);
         assert(bd.note(2500000ULL, (kAwdlBulkEnterBusyEn0Frames - 1) + kAwdlBulkEnterBusyEn0Frames, 200) && !bd.en0Bulk);
+        // 5) v44 en0 LAN-peer classifier: only LAN-local far ends count toward en0-bulk.
+        {
+            auto mk = [](uint8_t *f, bool rx, bool qos, bool prot, bool v6, const uint8_t *peer) -> size_t {
+                memset(f, 0, 160);
+                f[0] = qos ? 0x88 : 0x08;
+                f[1] = (rx ? 0x02 : 0x01) | (prot ? 0x40 : 0);
+                size_t o = qos ? 26 : 24;
+                if (prot) o += 8;
+                const uint8_t llc[6] = {0xaa, 0xaa, 0x03, 0, 0, 0};
+                memcpy(f + o, llc, 6);
+                f[o + 6] = v6 ? 0x86 : 0x08; f[o + 7] = v6 ? 0xdd : 0x00;
+                o += 8;
+                if (v6) { f[o] = 0x60; memcpy(f + o + (rx ? 8 : 24), peer, 16); return o + 40; }
+                f[o] = 0x45; memcpy(f + o + (rx ? 12 : 16), peer, 4); return o + 20;
+            };
+            uint8_t f[160];
+            const uint8_t lan4[4] = {192, 168, 0, 40}, pub4[4] = {160, 79, 104, 10};
+            uint8_t ll6[16] = {0xfe, 0x80}, pub6[16] = {0x26, 0x07};
+            size_t n = mk(f, true, true, true, false, lan4);
+            assert(en0LanPeerFrame(f, n, true, true));           // HW-decrypted QoS RX from LAN AirDrop peer
+            assert(!en0LanPeerFrame(f, n, true, false));          // protected without CCMP-header knowledge: refuse
+            n = mk(f, true, true, true, false, pub4);
+            assert(!en0LanPeerFrame(f, n, true, true));          // internet download (public source) never counts
+            n = mk(f, false, true, false, false, lan4);
+            assert(en0LanPeerFrame(f, n, false, false));         // TX to LAN peer (destination checked)
+            n = mk(f, false, true, false, false, pub4);
+            assert(!en0LanPeerFrame(f, n, false, false));        // TX to internet (our private src ignored)
+            n = mk(f, true, false, false, true, ll6);
+            assert(en0LanPeerFrame(f, n, true, false));          // IPv6 link-local
+            n = mk(f, true, false, false, true, pub6);
+            assert(!en0LanPeerFrame(f, n, true, false));         // IPv6 global
+            n = mk(f, true, true, false, false, lan4);
+            f[1] = 0x00;                                          // AWDL (no DS bits) is never en0
+            assert(!en0LanPeerFrame(f, n, true, false));
+            assert(!en0LanPeerFrame(f, 20, true, false));
+        }
         // Listener width and RX rate classification helpers.
         assert(listenerWidthMhz(true, 80) == 20);
         assert(listenerWidthMhz(true, 40) == 20);

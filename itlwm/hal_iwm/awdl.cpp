@@ -835,6 +835,21 @@ iwm_awdl_task(void *arg)
 }
 
 /* Read-only: counts Apple AWDL action frames delivered to the host, listener or not. */
+/* Count en0 station data frames whose far end is a LAN peer (AirDrop multipath), for the en0-bulk tier. */
+void ItlIwm::
+iwm_awdl_note_en0(struct iwm_softc *sc, mbuf_t m, bool rx, bool ccmpHdr)
+{
+    if (!sc->sc_awdl_active || !sc->sc_awdl_multi || !m)
+        return;
+    uint8_t peek[IwmAwdl::kEn0LanPeekLen];
+    const size_t pkt = mbuf_pkthdr_len(m);
+    const size_t n = pkt < sizeof(peek) ? pkt : sizeof(peek);
+    if (n < 24 || mbuf_copydata(m, 0, n, peek) != 0)
+        return;
+    if (IwmAwdl::en0LanPeerFrame(peek, n, rx, ccmpHdr))
+        sc->sc_awdl_en0_lan++;
+}
+
 void ItlIwm::
 iwm_awdl_note_rx(struct iwm_softc *sc, mbuf_t m, int chanidx, int rssi, uint32_t rate_n_flags)
 {
@@ -1136,9 +1151,8 @@ iwm_awdl_tx_one(struct iwm_softc *sc)
         sc->sc_awdl_last_data_us = afterPump;
     if (sc->sc_awdl_multi && !(sc->sc_flags & (IWM_FLAG_SCANNING | IWM_FLAG_BGSCAN))) {
         const uint32_t totalData = sc->sc_awdl_data_rx + sc->sc_awdl_data_tx;
-        struct _ifnet *ifp = &sc->sc_ic.ic_if;
-        const uint32_t en0Frames = (ifp && ifp->netStat) ?
-            (uint32_t)(ifp->netStat->outputPackets + ifp->netStat->inputPackets) : 0;
+        /* LAN-peer en0 frames only: internet bulk on en0 must not starve awdl0 (v44). */
+        const uint32_t en0Frames = sc->sc_awdl_en0_lan;
         const bool awdlBulk = iwm_awdl_bulk.note(afterPump, totalData, en0Frames);
         const uint8_t wantLevel = IwmAwdl::quotaLevelWanted(afterPump, awdlBulk,
                                                             sc->sc_awdl_last_peer_svc_us,
@@ -2050,10 +2064,10 @@ iwm_awdl_publish(struct iwm_softc *sc)
     }
     const unsigned liveShare = sc->sc_awdl_multi ?
         IwmAwdl::twoChannelQuota((uint8_t)sc->sc_awdl_quota_boost).listener : 0;
-    snprintf(buf, sizeof(buf), "sends %u err %u phy-err %u share %u/%u boost %s (%u) bgscan-def %u",
+    snprintf(buf, sizeof(buf), "sends %u err %u phy-err %u share %u/%u boost %s (%u) bgscan-def %u en0-lan %u",
              sc->sc_awdl_quota_sends, sc->sc_awdl_quota_err, sc->sc_awdl_phy_err, liveShare,
              IwmAwdl::kMaxQuota, IwmAwdl::quotaLevelLabel((uint8_t)sc->sc_awdl_quota_boost),
-             sc->sc_awdl_quota_boosts, sc->sc_awdl_bgscan_deferred);
+             sc->sc_awdl_quota_boosts, sc->sc_awdl_bgscan_deferred, sc->sc_awdl_en0_lan);
     root->setProperty("ITLIwmAwdlQuota", buf);
     snprintf(buf, sizeof(buf), "peer %d tids 0x%02x sess %u ans %u decl %u delba %u filt-off %d fail-gen %d status 0x%x",
              sc->sc_awdl_ba_peer_added, sc->sc_awdl_ba_tids, sc->sc_awdl_ba_sessions, sc->sc_awdl_ba_answers,

@@ -966,6 +966,7 @@ iwm_rx_frame(struct iwm_softc *sc, mbuf_t m, int chanidx,
         ieee80211_release_node(ic, ni);
         return;
     }
+    iwm_awdl_note_en0(sc, m, true, (rxi->rxi_flags & IEEE80211_RXI_HWDEC) != 0);
     
 #if NBPFILTER > 0
     if (sc->sc_drvbpf != NULL) {
@@ -1794,6 +1795,8 @@ iwm_tx(struct iwm_softc *sc, mbuf_t m, struct ieee80211_node *ni, int ac)
     if (sc->sc_awdl_tx_override) {
         qid = IWM_DQA_INJECT_MONITOR_QUEUE;
         tid = IWM_MAX_TID_COUNT;
+    } else {
+        iwm_awdl_note_en0(sc, m, false, false);
     }
     
 #ifdef AIRPORT_VTD

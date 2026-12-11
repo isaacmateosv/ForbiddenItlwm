@@ -393,6 +393,70 @@ struct AwdlBulkDetector {
     }
 };
 
+/*
+ * en0 LAN-peer frame classifier for the en0-bulk tier. AirDrop's multipath en0
+ * path is always LAN-local (RFC1918/169.254 IPv4, IPv6 link-local or ULA), while
+ * internet bulk (browsers, cloud sync, the Claude app) has a public far end. Only
+ * LAN-peer frames may push the listener down to 20/128; otherwise unrelated en0
+ * downloads starve an in-progress awdl0-only transfer into postPeerAbsence.
+ * f/len: start of the 802.11 frame (copied out of the mbuf). RX checks the IP
+ * source (FromDS), TX the destination (ToDS). ccmpHdr: an 8-byte CCMP header
+ * follows the MAC header (hardware-decrypted RX). A-MSDU: first subframe.
+ */
+constexpr bool lanIPv4(const uint8_t *a)
+{
+    return a[0] == 10 || (a[0] == 172 && (a[1] & 0xf0) == 16) ||
+        (a[0] == 192 && a[1] == 168) || (a[0] == 169 && a[1] == 254);
+}
+
+constexpr bool lanIPv6(const uint8_t *a)
+{
+    return (a[0] == 0xfe && (a[1] & 0xc0) == 0x80) || (a[0] & 0xfe) == 0xfc;
+}
+
+inline bool en0LanPeerFrame(const uint8_t *f, size_t len, bool rx, bool ccmpHdr)
+{
+    if (len < 24 || (f[0] & 0x0c) != 0x08 || (f[0] & 0x40))    /* data with payload only */
+        return false;
+    const uint8_t ds = f[1] & 0x03;
+    if (ds != (rx ? 0x02 : 0x01))                             /* station path; AWDL is ds 0 */
+        return false;
+    size_t off = 24;
+    bool amsdu = false;
+    if (f[0] & 0x80) {                                         /* QoS */
+        if (len < 26)
+            return false;
+        amsdu = (f[24] & 0x80) != 0;
+        off = 26;
+        if (f[1] & 0x80)                                       /* +HTC */
+            off += 4;
+    }
+    if (f[1] & 0x40) {
+        if (!ccmpHdr)
+            return false;
+        off += 8;
+    }
+    if (amsdu)
+        off += 14;
+    if (len < off + 8 || f[off] != 0xaa || f[off + 1] != 0xaa || f[off + 2] != 0x03)
+        return false;
+    const uint16_t et = uint16_t(f[off + 6] << 8 | f[off + 7]);
+    off += 8;
+    if (et == 0x0800) {
+        if (len < off + 20 || (f[off] >> 4) != 4)
+            return false;
+        return lanIPv4(f + off + (rx ? 12 : 16));
+    }
+    if (et == 0x86dd) {
+        if (len < off + 40 || (f[off] >> 4) != 6)
+            return false;
+        return lanIPv6(f + off + (rx ? 8 : 24));
+    }
+    return false;
+}
+
+constexpr size_t kEn0LanPeekLen = 24 + 2 + 4 + 8 + 14 + 8 + 40;
+
 constexpr uint8_t quotaLevelWanted(uint64_t nowUS, bool awdlBulk,
                                    uint64_t lastPeerSvcUS = 0, uint64_t lastPeerRxUS = 0,
                                    uint64_t lastDataUS = 0, bool en0Bulk = false)
