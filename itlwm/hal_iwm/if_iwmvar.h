@@ -735,6 +735,13 @@ struct iwm_softc {
     uint8_t sc_awdl_rej_version, sc_awdl_rej_subtype, sc_awdl_rej_flags;
     uint64_t sc_awdl_last_data_us;      /* last AWDL data sent or received (sync pacing) */
     uint64_t sc_awdl_last_uc_us;        /* v49: last unicast AWDL data sent to / received from a peer (quota) */
+    /* v50 station-link guard and telemetry (ITLIwmAwdlInfra) */
+    uint64_t sc_awdl_infra_miss_us;     /* last missed-beacons notification while AWDL is active */
+    uint32_t sc_awdl_infra_bmiss, sc_awdl_infra_bmiss_max, sc_awdl_infra_probes, sc_awdl_infra_guards;
+    uint32_t sc_awdl_infra_drops;       /* station left RUN while AWDL was active */
+    int      sc_awdl_infra_drop_tier, sc_awdl_infra_drop_to;
+    uint32_t sc_awdl_infra_drop_miss_ms; /* ms since the last missed-beacons report at the drop (0xffffffff: none) */
+    uint64_t sc_awdl_infra_drop_us;
     uint64_t sc_awdl_last_peer_svc_us;  /* last peer TLV 2 action frame (two-channel quota boost) */
     /* -itlawdlawsync: wake for peers' Availability Windows on our channel, as iwx. */
     int sc_awdl_awsync;

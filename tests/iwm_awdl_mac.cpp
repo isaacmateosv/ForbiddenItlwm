@@ -431,6 +431,11 @@ int main()
         assert(quotaLevelWanted(5000000ULL, false, 0, 4000000ULL, 4000000ULL, true, 4000000ULL) == kQuotaLevelEn0Bulk);
         assert(quotaLevelWanted(5000000ULL, false, 4500000ULL, 0, 0, false, 4000000ULL) == kQuotaLevelActive);
         assert(quotaLevelWanted(5000000ULL, false, 0, 0, 0, false, 0) == kQuotaLevelIdle);
+        // v50: missed station beacons in the last 3 s force the idle tier, over bulk, unicast and setup.
+        assert(quotaLevelWanted(5000000ULL, true, 4900000ULL, 4900000ULL, 4900000ULL, false, 4900000ULL, 4000000ULL) == kQuotaLevelIdle);
+        assert(quotaLevelWanted(4000000ULL + kQuotaInfraGuardUS - 1, true, 0, 0, 0, false, 0, 4000000ULL) == kQuotaLevelIdle);
+        assert(quotaLevelWanted(4000000ULL + kQuotaInfraGuardUS, true, 0, 0, 0, false, 0, 4000000ULL) == kQuotaLevelActive);
+        assert(quotaLevelWanted(5000000ULL, false, 0, 0, 0, false, 4900000ULL, 0) == kQuotaLevelActive);
         assert(timeWithinUS(1000000ULL, 1000050ULL, kDataActiveMs * 1000ULL));
         assert(!timeWithinUS(1000000ULL, 0, kDataActiveMs * 1000ULL));
 

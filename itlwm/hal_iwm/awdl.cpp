@@ -1169,7 +1169,8 @@ iwm_awdl_tx_one(struct iwm_softc *sc)
                                                             sc->sc_awdl_last_peer_rx_us,
                                                             sc->sc_awdl_last_data_us,
                                                             iwm_awdl_bulk.en0Bulk,
-                                                            sc->sc_awdl_last_uc_us);
+                                                            sc->sc_awdl_last_uc_us,
+                                                            sc->sc_awdl_infra_miss_us);
         if ((int)wantLevel != sc->sc_awdl_quota_boost && afterPump >= sc->sc_awdl_quota_retry_us)
             iwm_awdl_set_quota_boost(sc, wantLevel);
     }
@@ -2085,6 +2086,18 @@ iwm_awdl_publish(struct iwm_softc *sc)
              IwmAwdl::kMaxQuota, IwmAwdl::quotaLevelLabel((uint8_t)sc->sc_awdl_quota_boost),
              sc->sc_awdl_quota_boosts, sc->sc_awdl_bgscan_deferred, sc->sc_awdl_en0_lan);
     root->setProperty("ITLIwmAwdlQuota", buf);
+    {
+        const uint64_t nowUS = iwm_awdl_uptime_us();
+        const auto ago = [nowUS](uint64_t t) -> unsigned {
+            return (t && nowUS >= t) ? (unsigned)((nowUS - t) / 1000) : 0xffffffffu;
+        };
+        snprintf(buf, sizeof(buf), "bmiss %u max %u guards %u probes %u last-miss %ums ago | drops %u last %ums ago tier %s to %d miss-before %ums",
+                 sc->sc_awdl_infra_bmiss, sc->sc_awdl_infra_bmiss_max, sc->sc_awdl_infra_guards,
+                 sc->sc_awdl_infra_probes, ago(sc->sc_awdl_infra_miss_us), sc->sc_awdl_infra_drops,
+                 ago(sc->sc_awdl_infra_drop_us), IwmAwdl::quotaLevelLabel((uint8_t)sc->sc_awdl_infra_drop_tier),
+                 sc->sc_awdl_infra_drop_to, sc->sc_awdl_infra_drop_miss_ms);
+        root->setProperty("ITLIwmAwdlInfra", buf);
+    }
     snprintf(buf, sizeof(buf), "peer %d tids 0x%02x sess %u ans %u decl %u delba %u filt-off %d fail-gen %d status 0x%x",
              sc->sc_awdl_ba_peer_added, sc->sc_awdl_ba_tids, sc->sc_awdl_ba_sessions, sc->sc_awdl_ba_answers,
              sc->sc_awdl_d_tx_addba_decl, sc->sc_awdl_ba_delbas, sc->sc_awdl_ba_filter_off,

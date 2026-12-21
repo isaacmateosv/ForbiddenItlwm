@@ -1614,7 +1614,23 @@ iwm_rx_bmiss(struct iwm_softc *sc, struct iwm_rx_packet *pkt,
     //            sizeof(*mbn), BUS_DMASYNC_POSTREAD);
     
     missed = le32toh(mbn->consec_missed_beacons_since_last_rx);
+    if (sc->sc_awdl_active && missed) {
+        /* v50: hand the radio back to the station (iwm_awdl tick reads this) and count it. */
+        uint64_t ns;
+        absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+        sc->sc_awdl_infra_miss_us = ns / 1000;
+        sc->sc_awdl_infra_bmiss++;
+        if (missed > sc->sc_awdl_infra_bmiss_max)
+            sc->sc_awdl_infra_bmiss_max = missed;
+        if (sc->sc_awdl_multi && sc->sc_awdl_quota_boost > 0)
+            sc->sc_awdl_infra_guards++;
+        if (!(sc->sc_flags & IWM_FLAG_SHUTDOWN) && sc->sc_awdl_tx_enabled && sc->sc_awdl_sta_active &&
+            !sc->sc_awdl_held && !sc->sc_awdl_latched)
+            iwm_add_task(sc, sc->sc_nswq, &sc->awdl_tx_task);
+    }
     if (missed > ic->ic_bmissthres && ic->ic_mgt_timer == 0) {
+        if (sc->sc_awdl_active)
+            sc->sc_awdl_infra_probes++;
         if (ic->ic_if.if_flags & IFF_DEBUG)
             XYLog("%s: receiving no beacons from %s; checking if "
                   "this AP is still responding to probe requests\n",
@@ -3171,6 +3187,17 @@ iwm_newstate_task(void *psc)
      * The AWDL listener leaves the station's binding before anything else in
      * a state change: iwm_run_stop()/iwm_deauth() may remove that binding.
      */
+    if (sc->sc_awdl_active && ostate == IEEE80211_S_RUN && nstate < IEEE80211_S_RUN) {
+        uint64_t ns;
+        absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+        const uint64_t nowUS = ns / 1000;
+        sc->sc_awdl_infra_drops++;
+        sc->sc_awdl_infra_drop_tier = sc->sc_awdl_quota_boost;
+        sc->sc_awdl_infra_drop_to = (int)nstate;
+        sc->sc_awdl_infra_drop_us = nowUS;
+        sc->sc_awdl_infra_drop_miss_ms = (sc->sc_awdl_infra_miss_us && nowUS >= sc->sc_awdl_infra_miss_us) ?
+            (uint32_t)((nowUS - sc->sc_awdl_infra_miss_us) / 1000) : 0xffffffffu;
+    }
     if (sc->sc_awdl_active)
         that->iwm_awdl_mac_remove(sc, "state change");
     

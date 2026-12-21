@@ -176,6 +176,10 @@ constexpr uint64_t kQuotaSetupHoldUS = 3000000ULL;   /* hold setup tier 3 s afte
  * A slow handshake never reaches the 6 frames/s bulk threshold, so it used to sit at the 36/128 peer tier while a
  * sparse peer (iPhone 6s: 3 of 16 entries on 149) overlapped our listener time too rarely to finish it. */
 constexpr uint64_t kQuotaUnicastHoldUS = 2000000ULL;
+/* v50: after the firmware reports missed station beacons, the listener drops to the idle tier (75% station) this long,
+ * so the directed probe net80211 sends on beacon loss is answered while the radio is on the AP's channel. v49's
+ * 84/128 active tier dropped the home network mid-upload (link down 12:36:18) and AWDL stops with the station. */
+constexpr uint64_t kQuotaInfraGuardUS = 3000000ULL;
 constexpr uint64_t kQuotaBoostHoldUS = 10000000ULL;  /* legacy alias kept for bgscan / unit compatibility */
 constexpr uint64_t kQuotaRetryBackoffUS = 250000ULL; /* wait 250 ms after transient ENOSPC before retrying quota */
 constexpr uint64_t kAwdlBulkWindowUS = 1000000ULL;    /* 1 s traffic window for bulk awdl0 transfer detection */
@@ -464,8 +468,11 @@ constexpr size_t kEn0LanPeekLen = 24 + 2 + 4 + 8 + 14 + 8 + 40;
 constexpr uint8_t quotaLevelWanted(uint64_t nowUS, bool awdlBulk,
                                    uint64_t lastPeerSvcUS = 0, uint64_t lastPeerRxUS = 0,
                                    uint64_t lastDataUS = 0, bool en0Bulk = false,
-                                   uint64_t lastUnicastUS = 0)
+                                   uint64_t lastUnicastUS = 0, uint64_t lastInfraMissUS = 0)
 {
+    /* The station link outranks every AWDL tier: losing it stops AWDL too. */
+    if (timeWithinUS(nowUS, lastInfraMissUS, kQuotaInfraGuardUS))
+        return kQuotaLevelIdle;
     if (awdlBulk)
         return kQuotaLevelActive;
     /* Not while AirDrop's LAN (en0) path carries the transfer: v44's en0-bulk split stays. */
