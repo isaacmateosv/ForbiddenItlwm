@@ -53,6 +53,31 @@ int main() {
         assert(!peerSyncFromAction(g, m, &untouched, &badSequence) && badSequence);
     }
 
+    // v48 diagnostics: reason codes and the raw TLV 18 header, without changing the verdict.
+    {
+        SyncParseDiag d{};
+        PeerSyncInfo out{};
+        assert(peerSyncFromAction(f, n, &out, nullptr, &d) && d.why == kSyncParsed && d.syncV27 == 4 && d.awPeriodTU == 16);
+        assert(!peerSyncFromAction(f, 20, &out, nullptr, &d) && d.why == kSyncShort);
+        assert(!peerSyncFromAction(f, n - 1, &out, nullptr, &d) && d.why == kSyncTruncated);
+        uint8_t h[200]; size_t hn = buildFrame(h, 400, 20, 16, seq);
+        h[40 + 36 + 3 + 1] = 0;  // encoding 0 (one byte per channel)
+        assert(!peerSyncFromAction(h, hn, &out, nullptr, &d) && d.why == kSyncSeqHeader &&
+               d.seqHeader[0] == 15 && d.seqHeader[1] == 0 && d.seqHeader[3] == 3 && d.seqLength == 38);
+        hn = buildFrame(h, 400, 20, 16, seq);
+        h[40 + 3 + 27] = 3;      // 3 AWs per extended AW
+        assert(!peerSyncFromAction(h, hn, &out, nullptr, &d) && d.why == kSyncBadSync && d.syncV27 == 3);
+        hn = buildFrame(h, 400, 20, 16, seq);
+        h[40] = 99;              // no sync TLV
+        assert(!peerSyncFromAction(h, hn, &out, nullptr, &d) && d.why == kSyncNoSync);
+        hn = buildFrame(h, 400, 20, 16, seq);
+        h[40 + 36] = 98;         // no sequence TLV
+        assert(!peerSyncFromAction(h, hn, &out, nullptr, &d) && d.why == kSyncNoSeq);
+        hn = buildFrame(h, 400, 20, 16, seq);
+        h[40 + 36 + 3 + 7] = 80;    // op class out of range for ch 149
+        assert(!peerSyncFromAction(h, hn, &out, nullptr, &d) && d.why == kSyncSeqChannel);
+    }
+
     static PeerSchedule s; s.reset();
     const uint64_t t0 = 10000000;
     s.note(info, t0, 149);

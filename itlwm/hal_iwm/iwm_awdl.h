@@ -1341,6 +1341,94 @@ struct PeerSchedules {
     }
 };
 
+/*
+ * v48 diagnostics: per nearby peer, whether its sync/schedule TLVs parse (and if not, why, with the
+ * raw TLV 18 header), the last parsed channel sequence, and how many unicast data frames we sent it
+ * were ACKed. Read-only: nothing here feeds the gate, quota or TX path.
+ */
+template <unsigned N>
+struct PeerDiag {
+    struct Entry {
+        bool used;
+        uint8_t peer[6];
+        uint32_t lastUse;
+        uint32_t syncOk, syncRefused;
+        uint8_t lastWhy;
+        ItlAWDL::SyncParseDiag lastRefused;
+        uint8_t channels[ItlAWDL::kPeerSeqEntries];
+        uint8_t ourChannel;
+        uint16_t awPeriodTU;
+        uint32_t txOk, txNoAck, txOther;
+    };
+    Entry entries[N];
+    uint32_t clock;
+
+    void clear() { memset(this, 0, sizeof(*this)); }
+
+    Entry *find(const uint8_t peer[6])
+    {
+        for (unsigned i = 0; i < N; i++)
+            if (entries[i].used && !memcmp(entries[i].peer, peer, 6))
+                return &entries[i];
+        return nullptr;
+    }
+
+    Entry &forPeer(const uint8_t peer[6])
+    {
+        ++clock;
+        if (Entry *e = find(peer)) {
+            e->lastUse = clock;
+            return *e;
+        }
+        unsigned victim = 0;
+        for (unsigned i = 0; i < N; i++) {
+            if (!entries[i].used) { victim = i; break; }
+            if (entries[i].lastUse < entries[victim].lastUse) victim = i;
+        }
+        Entry &e = entries[victim];
+        memset(&e, 0, sizeof(e));
+        e.used = true;
+        memcpy(e.peer, peer, 6);
+        e.lastUse = clock;
+        return e;
+    }
+
+    void noteSync(const uint8_t peer[6], bool ok, const ItlAWDL::SyncParseDiag &d,
+                  const ItlAWDL::PeerSyncInfo &info, uint8_t ourChannel)
+    {
+        Entry &e = forPeer(peer);
+        e.lastWhy = d.why;
+        if (ok) {
+            e.syncOk++;
+            memcpy(e.channels, info.channels, sizeof(e.channels));
+            e.ourChannel = ourChannel;
+            e.awPeriodTU = info.awPeriodTU;
+        } else {
+            e.syncRefused++;
+            e.lastRefused = d;
+        }
+    }
+
+    /* Counts only for peers already seen in an action frame (no new entries from TX). */
+    void noteTx(const uint8_t peer[6], bool ok, bool noAck)
+    {
+        Entry *e = find(peer);
+        if (!e)
+            return;
+        if (ok) e->txOk++;
+        else if (noAck) e->txNoAck++;
+        else e->txOther++;
+    }
+
+    static unsigned presentOn(const Entry &e)
+    {
+        unsigned n = 0;
+        for (unsigned k = 0; k < ItlAWDL::kPeerSeqEntries; k++)
+            n += e.ourChannel && e.channels[k] == e.ourChannel;
+        return n;
+    }
+};
+
 } // namespace IwmAwdl
 
 #endif /* IWM_AWDL_H */

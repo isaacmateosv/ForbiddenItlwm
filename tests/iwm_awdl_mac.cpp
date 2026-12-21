@@ -772,6 +772,27 @@ int main()
         assert(listenerFilterFlags(true, false, 1, 2, 4) == (1 | 2 | 4));
         assert(listenerFilterFlags(true, true, 1, 2, 4) == (2 | 4));
     }
+    {
+        static PeerDiag<2> pd;
+        pd.clear();
+        const uint8_t a[6] = {1, 2, 3, 4, 5, 6}, b[6] = {1, 2, 3, 4, 5, 7}, c[6] = {9, 9, 9, 9, 9, 9};
+        ItlAWDL::PeerSyncInfo info{};
+        for (unsigned k = 0; k < 16; k++) info.channels[k] = k < 7 ? 149 : 6;
+        info.awPeriodTU = 16;
+        ItlAWDL::SyncParseDiag ok{}, bad{};
+        bad.why = ItlAWDL::kSyncSeqHeader; bad.seqHeader[1] = 0;
+        pd.noteTx(a, true, false);                       /* unknown peer: no entry */
+        assert(!pd.find(a));
+        pd.noteSync(a, true, ok, info, 149);
+        pd.noteSync(a, false, bad, info, 149);
+        pd.noteTx(a, true, false); pd.noteTx(a, false, true); pd.noteTx(a, false, false);
+        auto *e = pd.find(a);
+        assert(e && e->syncOk == 1 && e->syncRefused == 1 && e->lastWhy == ItlAWDL::kSyncSeqHeader);
+        assert(e->txOk == 1 && e->txNoAck == 1 && e->txOther == 1 && PeerDiag<2>::presentOn(*e) == 7);
+        pd.noteSync(b, true, ok, info, 149);
+        pd.noteSync(c, true, ok, info, 149);             /* evicts least recently used (a) */
+        assert(!pd.find(a) && pd.find(b) && pd.find(c));
+    }
     puts("iwm_awdl_mac ok");
     return 0;
 }

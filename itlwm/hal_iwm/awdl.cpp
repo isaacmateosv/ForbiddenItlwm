@@ -52,6 +52,8 @@ static_assert(IwmAwdl::kRateVhtNssPos == RATE_VHT_MCS_NSS_POS, "VHT NSS pos mism
 static IwmAwdl::PeerCaches<32> iwm_awdl_service_caches;
 /* Per-peer AWDL schedules for -itlawdlawsync. All reads, writes and clears run inside the main command gate. */
 static IwmAwdl::PeerSchedules<32> iwm_awdl_peer_schedules;
+/* v48 read-only per-peer schedule/TX diagnostics (ITLIwmAwdlPeerSched); same command-gate rules. */
+static IwmAwdl::PeerDiag<8> iwm_awdl_peer_diag;
 /* Per-peer 802.11 unicast RX duplicate filter (inside main command gate). */
 static IwmAwdl::PeerRxDupFilter<32> iwm_awdl_rx_dups;
 /* Two-channel Action-Frame keepalive cache (inside main command gate). */
@@ -164,6 +166,7 @@ iwm_awdl_attach(struct iwm_softc *sc)
     sc->sc_awdl_awsync = sc->sc_awdl_tx_enabled && PE_parse_boot_argn("-itlawdlawsync", &dummy, sizeof(dummy));
     sc->sc_awdl_gate_enabled = sc->sc_awdl_awsync && !PE_parse_boot_argn("-itlawdlcoexnogate", &dummy, sizeof(dummy));
     iwm_awdl_peer_schedules.clear();
+    iwm_awdl_peer_diag.clear();
     iwm_awdl_rx_dups.clear();
     iwm_awdl_af_keepalive.clear();
     iwm_awdl_ba_pending.clear();
@@ -1029,6 +1032,12 @@ iwm_awdl_note_rx(struct iwm_softc *sc, mbuf_t m, int chanidx, int rssi, uint32_t
                 !(sc->sc_flags & IWM_FLAG_SHUTDOWN) && sc->sc_awdl_tx_enabled && sc->sc_awdl_sta_active &&
                 !sc->sc_awdl_held && !sc->sc_awdl_latched)
                 iwm_add_task(sc, sc->sc_nswq, &sc->awdl_tx_task);
+        }
+        if (!fromOwn && !(frame[10] & 1)) {
+            ItlAWDL::SyncParseDiag pd{};
+            ItlAWDL::PeerSyncInfo pi{};
+            const bool pok = ItlAWDL::peerSyncFromAction(frame, len, &pi, nullptr, &pd);
+            iwm_awdl_peer_diag.noteSync(frame + 10, pok, pd, pi, uint8_t(sc->sc_awdl_channel));
         }
         if (sc->sc_awdl_awsync && !fromOwn && !(frame[10] & 1)) {
             if (iwm_awdl_peer_schedules.noteAction(frame + 10, frame, len, rxNow,
@@ -1952,9 +1961,13 @@ iwm_awdl_tx_done(struct iwm_softc *sc, uint32_t status, int slot, uint8_t retrie
                     iwm_awdl_peer_schedules.noteTxAck(slotPeer, now);
                 if (hasPeer && sc->sc_awdl_ba_peer_added && !memcmp(slotPeer, sc->sc_awdl_ba_peer, IEEE80211_ADDR_LEN))
                     sc->sc_awdl_ba_last_us = now;
-                if (hasPeer)
+                if (hasPeer) {
                     iwm_awdl_af_keepalive.noteData(slotPeer, now);
+                    iwm_awdl_peer_diag.noteTx(slotPeer, true, false);
+                }
             } else {
+                if (hasPeer)
+                    iwm_awdl_peer_diag.noteTx(slotPeer, false, IwmAwdl::txNoAck(status));
                 IwmAwdl::txNoAck(status) ? sc->sc_awdl_d_uc_noack++ : sc->sc_awdl_d_uc_otherfail++;
                 sc->sc_awdl_d_last_uc_fail_status = status & 0xff;
             }
@@ -2146,6 +2159,34 @@ iwm_awdl_publish(struct iwm_softc *sc)
                           sc->sc_awdl_p_peers[i] & 0xff, sc->sc_awdl_p_peer_frames[i], sc->sc_awdl_p_peer_tlv2[i],
                           sc->sc_awdl_p_peer_rej[i]);
         root->setProperty("ITLIwmAwdlPeerFrames", p);
+    }
+    {
+        /* Per peer: sync ok/refused, last refusal reason and raw TLV 18 header, the parsed
+         * sequence (our channel as '#', others as their number), and unicast TX ok/noack/other. */
+        char p[1024];
+        int o = 0;
+        for (unsigned i = 0; i < 8 && o >= 0 && (size_t)o < sizeof(p) - 1; i++) {
+            const auto &e = iwm_awdl_peer_diag.entries[i];
+            if (!e.used)
+                continue;
+            const auto &r = e.lastRefused;
+            o += snprintf(p + o, sizeof(p) - o,
+                          "..:%02x:%02x sync %u/%u why %u hdr %02x%02x%02x%02x%02x%02x len %u v27 %u aw %u "
+                          "on%u %u/16 [",
+                          e.peer[4], e.peer[5], e.syncOk, e.syncRefused, e.lastWhy, r.seqHeader[0], r.seqHeader[1],
+                          r.seqHeader[2], r.seqHeader[3], r.seqHeader[4], r.seqHeader[5], r.seqLength, r.syncV27,
+                          e.awPeriodTU, e.ourChannel, IwmAwdl::PeerDiag<8>::presentOn(e));
+            for (unsigned k = 0; k < ItlAWDL::kPeerSeqEntries && o >= 0 && (size_t)o < sizeof(p) - 1; k++)
+                o += snprintf(p + o, sizeof(p) - o, k ? " %u" : "%u", (unsigned)e.channels[k]);
+            if (o >= 0 && (size_t)o < sizeof(p) - 1)
+                o += snprintf(p + o, sizeof(p) - o, "] tx %u/%u/%u; ", e.txOk, e.txNoAck, e.txOther);
+        }
+        if (o <= 0) {
+            p[0] = '-';
+            p[1] = 0;
+        }
+        p[sizeof(p) - 1] = 0;
+        root->setProperty("ITLIwmAwdlPeerSched", p);
     }
     {
         const uint64_t now = iwm_awdl_uptime_us();

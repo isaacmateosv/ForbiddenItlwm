@@ -35,29 +35,53 @@ struct PeerSyncInfo {
     uint8_t channels[kPeerSeqEntries];
 };
 
+// Why a frame's schedule was refused (diagnostics only; parsing is unchanged by it).
+enum : uint8_t {
+    kSyncParsed = 0, kSyncShort = 1, kSyncTruncated = 2, kSyncSeqHeader = 3, kSyncSeqChannel = 4,
+    kSyncNoSync = 5, kSyncBadSync = 6, kSyncNoSeq = 7,
+};
+struct SyncParseDiag {
+    uint8_t why;
+    uint8_t seqHeader[6];   // TLV 18 bytes 0..5 as received (count, encoding, dup, step, fill)
+    uint16_t seqLength;     // TLV 18 length
+    uint8_t syncV27;        // TLV 4 byte 27 (AWs per extended AW)
+    uint16_t awPeriodTU;
+};
+
 // Reads the AW counter, down counter and period from TLV 4 and the 16 channels from TLV 18.
 // Anything unexpected is refused, and `out` is untouched.
-inline bool peerSyncFromAction(const uint8_t *f, size_t length, PeerSyncInfo *out, bool *badSequence = nullptr) {
+inline bool peerSyncFromAction(const uint8_t *f, size_t length, PeerSyncInfo *out, bool *badSequence = nullptr,
+                               SyncParseDiag *diag = nullptr) {
+    SyncParseDiag dd{};
+    SyncParseDiag &d = diag ? *diag : dd;
+    d = SyncParseDiag{};
     if (badSequence) *badSequence = false;
-    if (!f || !out || length < 40) return false;
+    if (!f || !out || length < 40) { d.why = kSyncShort; return false; }
     PeerSyncInfo info{};
-    bool haveSync = false, haveSeq = false;
+    bool haveSync = false, haveSeq = false, sawSync = false;
     for (size_t i = 40; i + 3 <= length;) {
         const size_t n = size_t(f[i + 1]) | size_t(f[i + 2]) << 8;
         if (f[i] == 18 && badSequence) *badSequence = true;
-        if (i + 3 + n > length) return false;
+        if (i + 3 + n > length) { d.why = kSyncTruncated; return false; }
         const uint8_t *v = f + i + 3;
         if (f[i] == 4 && n >= 31) {
+            sawSync = true;
             info.downCounterTU = uint16_t(v[1] | v[2] << 8);
             info.awPeriodTU = uint16_t(v[5] | v[6] << 8);
             info.awCounter = uint16_t(v[29] | v[30] << 8);
+            d.syncV27 = v[27];
+            d.awPeriodTU = info.awPeriodTU;
             haveSync = v[27] == 4 && info.awPeriodTU >= 8 && info.awPeriodTU <= 64 &&
                        info.downCounterTU <= uint32_t(info.awPeriodTU) * 4;
         } else if (f[i] == 18) {
+            d.seqLength = uint16_t(n);
+            for (unsigned k = 0; k < 6 && k < n; ++k) d.seqHeader[k] = v[k];
             // Accept the two-byte layouts used by the local and captured schedules.
             if (haveSeq || n < 6 + 2 * kPeerSeqEntries || v[0] != kPeerSeqEntries - 1 ||
-                (v[1] != 1 && v[1] != 3) || v[2] != 0 || v[3] != 3 || v[4] != 0xff || v[5] != 0xff)
+                (v[1] != 1 && v[1] != 3) || v[2] != 0 || v[3] != 3 || v[4] != 0xff || v[5] != 0xff) {
+                d.why = kSyncSeqHeader;
                 return false;
+            }
             for (unsigned k = 0; k < kPeerSeqEntries; ++k) {
                 const uint8_t first = v[6 + 2 * k], second = v[7 + 2 * k];
                 if (first == 0xff && second == 0xff) continue;
@@ -65,8 +89,10 @@ inline bool peerSyncFromAction(const uint8_t *f, size_t length, PeerSyncInfo *ou
                 const uint8_t opClass = v[1] == 3 ? second : 0;
                 if (channel && (channel > 177 ||
                     (v[1] == 3 && !(channel <= 14 ? opClass >= 81 && opClass <= 84 :
-                                                     opClass >= 115 && opClass <= 130))))
+                                                     opClass >= 115 && opClass <= 130)))) {
+                    d.why = kSyncSeqChannel;
                     return false;
+                }
                 info.channels[k] = channel;
             }
             haveSeq = true;
@@ -74,8 +100,10 @@ inline bool peerSyncFromAction(const uint8_t *f, size_t length, PeerSyncInfo *ou
         }
         i += 3 + n;
     }
-    if (!haveSync || !haveSeq) return false;
+    if (!haveSync) { d.why = sawSync ? kSyncBadSync : kSyncNoSync; return false; }
+    if (!haveSeq) { d.why = kSyncNoSeq; return false; }
     *out = info;
+    d.why = kSyncParsed;
     return true;
 }
 
