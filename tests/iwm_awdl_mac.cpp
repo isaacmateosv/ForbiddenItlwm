@@ -424,6 +424,13 @@ int main()
         assert(quotaLevelWanted(5000000ULL, true, 0, 1000000ULL, 0, true) == kQuotaLevelActive);
         // Concurrent RX/TX updating lastDataUS slightly AFTER nowUS stays active at peer tier (never thrashes!).
         assert(quotaLevelWanted(1000000ULL, false, 0, 0, 1000050ULL) == kQuotaLevelPeer);
+        // v49: recent unicast data with a peer holds the active tier (2 s), not while en0 carries the transfer.
+        assert(quotaLevelWanted(5000000ULL, false, 0, 4000000ULL, 4000000ULL, false, 4000000ULL) == kQuotaLevelActive);
+        assert(quotaLevelWanted(4000000ULL + kQuotaUnicastHoldUS - 1, false, 0, 4000000ULL, 4000000ULL, false, 4000000ULL) == kQuotaLevelActive);
+        assert(quotaLevelWanted(4000000ULL + kQuotaUnicastHoldUS, false, 0, 4000000ULL, 4000000ULL, false, 4000000ULL) == kQuotaLevelPeer);
+        assert(quotaLevelWanted(5000000ULL, false, 0, 4000000ULL, 4000000ULL, true, 4000000ULL) == kQuotaLevelEn0Bulk);
+        assert(quotaLevelWanted(5000000ULL, false, 4500000ULL, 0, 0, false, 4000000ULL) == kQuotaLevelActive);
+        assert(quotaLevelWanted(5000000ULL, false, 0, 0, 0, false, 0) == kQuotaLevelIdle);
         assert(timeWithinUS(1000000ULL, 1000050ULL, kDataActiveMs * 1000ULL));
         assert(!timeWithinUS(1000000ULL, 0, kDataActiveMs * 1000ULL));
 

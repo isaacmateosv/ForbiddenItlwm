@@ -885,6 +885,7 @@ iwm_awdl_note_rx(struct iwm_softc *sc, mbuf_t m, int chanidx, int rssi, uint32_t
                     }
                     if (sc->sc_awdl_ba_peer_added && !memcmp(frame + 10, sc->sc_awdl_ba_peer, IEEE80211_ADDR_LEN))
                         sc->sc_awdl_ba_last_us = now;
+                    sc->sc_awdl_last_uc_us = now;
                     if (!(frame[10] & 1) && !(sc->sc_awdl_addr_known && !memcmp(frame + 10, sc->sc_awdl_addr, IEEE80211_ADDR_LEN)))
                         iwm_awdl_af_keepalive.noteData(frame + 10, now);
                 } else {
@@ -1167,7 +1168,8 @@ iwm_awdl_tx_one(struct iwm_softc *sc)
                                                             sc->sc_awdl_last_peer_svc_us,
                                                             sc->sc_awdl_last_peer_rx_us,
                                                             sc->sc_awdl_last_data_us,
-                                                            iwm_awdl_bulk.en0Bulk);
+                                                            iwm_awdl_bulk.en0Bulk,
+                                                            sc->sc_awdl_last_uc_us);
         if ((int)wantLevel != sc->sc_awdl_quota_boost && afterPump >= sc->sc_awdl_quota_retry_us)
             iwm_awdl_set_quota_boost(sc, wantLevel);
     }
@@ -1818,6 +1820,7 @@ iwm_awdl_data_pump_in_gate(struct iwm_softc *sc, bool serviceSkywalk)
             sc->sc_awdl_d_last_uc_dst[0] = hdr[8];
             sc->sc_awdl_d_last_uc_dst[1] = hdr[9];
             sc->sc_awdl_d_last_uc_tx_us = txNow;
+            sc->sc_awdl_last_uc_us = txNow;
         }
         struct ieee80211_node *ni = ieee80211_ref_node(ic->ic_bss);
         sc->sc_awdl_tx_override = 1;

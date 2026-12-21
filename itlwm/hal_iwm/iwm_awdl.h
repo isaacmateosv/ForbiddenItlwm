@@ -172,6 +172,10 @@ constexpr unsigned kQuotaSetupAwdl = 64;    /* 50.0% AWDL / 50.0% station for 3 
 constexpr unsigned kQuotaBoostAwdl = 84;    /* 65.6% AWDL / 34.4% station only during real bulk awdl0 transfers */
 constexpr uint64_t kQuotaPeerHoldUS = 10000000ULL;   /* hold peer-discovery tier 10 s after last peer action frame */
 constexpr uint64_t kQuotaSetupHoldUS = 3000000ULL;   /* hold setup tier 3 s after new/changed peer TLV 2 services */
+/* v49: unicast AWDL data with a peer (AirDrop Discover/Ask/Upload, either direction) holds the active tier this long.
+ * A slow handshake never reaches the 6 frames/s bulk threshold, so it used to sit at the 36/128 peer tier while a
+ * sparse peer (iPhone 6s: 3 of 16 entries on 149) overlapped our listener time too rarely to finish it. */
+constexpr uint64_t kQuotaUnicastHoldUS = 2000000ULL;
 constexpr uint64_t kQuotaBoostHoldUS = 10000000ULL;  /* legacy alias kept for bgscan / unit compatibility */
 constexpr uint64_t kQuotaRetryBackoffUS = 250000ULL; /* wait 250 ms after transient ENOSPC before retrying quota */
 constexpr uint64_t kAwdlBulkWindowUS = 1000000ULL;    /* 1 s traffic window for bulk awdl0 transfer detection */
@@ -459,9 +463,13 @@ constexpr size_t kEn0LanPeekLen = 24 + 2 + 4 + 8 + 14 + 8 + 40;
 
 constexpr uint8_t quotaLevelWanted(uint64_t nowUS, bool awdlBulk,
                                    uint64_t lastPeerSvcUS = 0, uint64_t lastPeerRxUS = 0,
-                                   uint64_t lastDataUS = 0, bool en0Bulk = false)
+                                   uint64_t lastDataUS = 0, bool en0Bulk = false,
+                                   uint64_t lastUnicastUS = 0)
 {
     if (awdlBulk)
+        return kQuotaLevelActive;
+    /* Not while AirDrop's LAN (en0) path carries the transfer: v44's en0-bulk split stays. */
+    if (!en0Bulk && timeWithinUS(nowUS, lastUnicastUS, kQuotaUnicastHoldUS))
         return kQuotaLevelActive;
     if (timeWithinUS(nowUS, lastPeerSvcUS, kQuotaSetupHoldUS))
         return kQuotaLevelSetup;

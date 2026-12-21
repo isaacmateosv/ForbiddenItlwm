@@ -734,6 +734,7 @@ struct iwm_softc {
     uint16_t sc_awdl_rej_len;
     uint8_t sc_awdl_rej_version, sc_awdl_rej_subtype, sc_awdl_rej_flags;
     uint64_t sc_awdl_last_data_us;      /* last AWDL data sent or received (sync pacing) */
+    uint64_t sc_awdl_last_uc_us;        /* v49: last unicast AWDL data sent to / received from a peer (quota) */
     uint64_t sc_awdl_last_peer_svc_us;  /* last peer TLV 2 action frame (two-channel quota boost) */
     /* -itlawdlawsync: wake for peers' Availability Windows on our channel, as iwx. */
     int sc_awdl_awsync;
