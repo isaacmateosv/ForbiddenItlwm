@@ -67,6 +67,7 @@ struct Stats {
     uint32_t hostCommands, translated, ownSent, ownDone, nopEvents, rewritten, unmatched;
     uint32_t addrFail, paramFail, dataFail, enableOk, enableFail, disableOk;
     uint32_t rotations, stuck, truncated, connections, supportedPatched, airdropTurns, forgotten;
+    uint32_t controllers, setsLeft;
     uint8_t lastOwnStatus; uint16_t lastOwnOp; uint8_t enabledSets, currentHandle;
 };
 
@@ -144,11 +145,27 @@ struct Core {
 
     void init() { zero(this, sizeof(*this)); current = target = lastOther = -1; }
 
-    // Forgets the controller state (HCI Reset) but keeps the statistics.
+    // Forgets the controller state (HCI Reset) but keeps the statistics and the time: the reset itself is
+    // queued next, and must not look as old as the clock.
     void resetState() {
-        Stats keep = st;
+        const Stats keep = st;
+        const uint64_t time = now;
         init();
         st = keep;
+        now = time;
+    }
+    // Two threads can read the clock in one order and get here in the other. A difference below zero would
+    // look like an answer that is ages overdue, and drop a command that was only just sent.
+    uint64_t since(uint64_t when) const { return now > when ? now - when : 0; }
+
+    // A controller that hasn't been talked to before. Every wake is one: it lost power, so it comes back
+    // empty and its firmware is loaded again. Sets kept from before would send commands into that, and the
+    // load fails: bluetoothd then finds no usable controller, and Bluetooth stays off (docs/iwm-8265/HISTORY.md,
+    // December 23). bluetoothd starts over with an HCI Reset and sets of its own.
+    void newController() {
+        ++st.controllers;
+        if (enabledCount()) ++st.setsLeft;
+        resetState();
     }
 
     Set *find(uint8_t handle) {
@@ -211,14 +228,14 @@ struct Core {
     bool hostTurn() {
         if (inflight) return false;
         for (unsigned i = 0; i < fifoCount; ++i)
-            if (fifo[i].kind == kSilent && now - fifo[i].when < kHostBusyMs) return false;
+            if (fifo[i].kind == kSilent && since(fifo[i].when) < kHostBusyMs) return false;
         hostTurnUntil = now + kHostTurnMs;
         return true;
     }
     // A command sent for bluetoothd in the last kHostBusyMs that hasn't been answered yet.
     bool hostBusy() const {
         for (unsigned i = 0; i < fifoCount; ++i)
-            if (fifo[i].kind != kOwn && now - fifo[i].when < kHostBusyMs) return true;
+            if (fifo[i].kind != kOwn && since(fifo[i].when) < kHostBusyMs) return true;
         return false;
     }
 
@@ -522,12 +539,12 @@ struct Core {
     void tick(uint64_t nowMs) {
         now = nowMs;
         // A lost answer must not be made up for by the next one with the same opcode.
-        while (fifoCount && fifo[0].kind != kOwn && now - fifo[0].when > kForgetMs) {
+        while (fifoCount && fifo[0].kind != kOwn && since(fifo[0].when) > kForgetMs) {
             for (unsigned i = 1; i < fifoCount; ++i) fifo[i - 1] = fifo[i];
             --fifoCount;
             ++st.forgotten;
         }
-        if (inflight && now - inflightSince > kStuckMs) {
+        if (inflight && since(inflightSince) > kStuckMs) {
             ++st.stuck;
             inflight = false;
             dropOwn();
@@ -536,7 +553,7 @@ struct Core {
         }
         st.enabledSets = uint8_t(enabledCount());
         st.currentHandle = current >= 0 ? sets[current].handle : 0xff;
-        if (st.enabledSets > 1 && step == kIdle && !inflight && now - lastRotate >= kRotateMs) {
+        if (st.enabledSets > 1 && step == kIdle && !inflight && since(lastRotate) >= kRotateMs) {
             lastRotate = now;
             rotationDue = true;
             dirty = true;

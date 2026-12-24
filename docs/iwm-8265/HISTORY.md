@@ -36,12 +36,13 @@ source trees were not kept separately, so only the final tree is committed.
 | v48 | `hal_iwm` diagnostics only, no behaviour change: per nearby peer, `ITLIwmAwdlPeerSched` shows whether its sync (TLV 4) and channel sequence (TLV 18) parse, the reason and raw TLV 18 header when refused, the last parsed 16-entry sequence and how many entries are on our channel, and unicast data TX ok/noack/other. A refused schedule leaves the peer without a send gate (frames go out while it may be off our channel), the leading hypothesis for the iPhone 6s's crawling awdl0 upload | Every peer's schedule parsed (`sync N/0`); the 6s (`..:88:eb`) is on 149 in 3 of 16 entries and ACKed 305 of 340 unicast frames. Both sends failed at `Bonjour discovery timed out` (46 s): TCP SYN retransmitted, handshake 2.4 s, RTT 0.5 s, sharingd reconnecting every ~5 s, while the quota stayed at the 36/128 peer tier | ForbiddenItlwm `992d07da5a2c3c8389e0fabce591fd406d7141a9c19e7dc2d1891cf651474c23` (UUID `4CE3E0A4-C166-3BBE-9C3A-0B5263B8B158`) |
 | v49 | `hal_iwm`: unicast AWDL data with a peer (TX to it, or RX addressed to us) within 2 s selects the active two-channel tier (84/128 on the listener), except while AirDrop's en0 LAN path carries the transfer (v44's en0-bulk split stays). A slow handshake with a sparse peer never reached the 6 frames/s bulk threshold, so it sat at 36/128 and overlapped the 6s's 3-of-16 presence too rarely to finish Discover | The 6s now discovers and accepts (Ask 1-3 s) and the upload starts (6s ACKed ~99% of 12,967 frames), but both uploads died after a few seconds with one TCP segment retransmitted 12 times: at 12:36:18.95 the station dropped off the home network (ch 157, involuntary link down) and AWDL stops with the station; the 12:29 stall had no visible trigger | ForbiddenItlwm `4213a737fd5df26866fb3b5ccb022d9179041dc8de81514eec9ecae9dcb0f46c` (UUID `8A1E3587-A3A4-3A03-993D-B96A3E9C0AF5`) |
 | v50 | `hal_iwm`: station-link guard. A firmware missed-beacons report while AWDL is active drops the listener to the idle tier (75% station) for 3 s, over the bulk, unicast and setup tiers, so net80211's directed probe on beacon loss is answered on the AP's channel. New `ITLIwmAwdlInfra`: missed-beacon reports, max consecutive, guard activations, probes, and for each station drop the tier it happened at and how long after the last miss | On ch 149 (`same-channel`) the 6s acknowledged a whole 104.8 MB video in 34.4 s and 61.8 s; on ch 157 (`two-channel`) in about 95 s. A 1.2 MB photo on ch 124 was delivered. The videos were never confirmed (see December 22 and 23 below). The guard was never needed: 0 missed-beacon reports, and the network drops in these tests were voluntary switches | ForbiddenItlwm `ec4c65f405c7de33d191f987fd574ece0c0f57d65464a8583155f59c5a81feea` (UUID `81CA7050-F148-30F7-860B-186EE3A5E85D`) |
-| v51 | BTLEAdvFixup 0.9.4: `bluetoothd` and `BlueTool` survive macOS re-reading a page next to a patched one (`SealHook`, `SealFixed`, `SealRefused` in `BTLEAdvLegacy`); `bluetoothd` keeps looking for the USB controller after a failed start; the translator and `bluetoothd` take turns (see December 22 and 23 below). Wi-Fi kext = v50 | Not tested yet | BTLEAdvFixup `893064af233f65f4da2c0b2595509cd0bdc56cf3dd6c68934dbcc3322a9fb74c` (UUID `49C8E1B0-055E-3C3C-8B7D-F0889BA4EE7D`) |
+| v51 | BTLEAdvFixup 0.9.4: `bluetoothd` and `BlueTool` survive macOS re-reading a page next to a patched one (`SealHook`, `SealFixed`, `SealRefused` in `BTLEAdvLegacy`); `bluetoothd` keeps looking for the USB controller after a failed start; the translator and `bluetoothd` take turns (see December 22 and 23 below). Wi-Fi kext = v50 | Never booted: v52 replaced it on the stick first | BTLEAdvFixup `893064af233f65f4da2c0b2595509cd0bdc56cf3dd6c68934dbcc3322a9fb74c` (UUID `49C8E1B0-055E-3C3C-8B7D-F0889BA4EE7D`) |
+| v52 | BTLEAdvFixup 0.9.5: the legacy translator starts empty with every controller it hasn't talked to before, so after a wake it no longer sends its commands into the firmware load; `Controllers` and `SetsLeft` in `BTLEAdvLegacy` count this. Two clock flaws of 0.9.4 fixed: an HCI Reset, or a command sent while the timer waited for the lock, could be forgotten early. Everything from v51. Wi-Fi kext = v50 | Not tested yet | BTLEAdvFixup `bc38ed09e938da6fb68b80d4f2aeeddc950b51e08ddcd3bc53b746538e228b3a` (UUID `37D64849-4833-396B-9155-894F29C483FB`) |
 
 ## December 22 and 23, 2026: Bluetooth dying, and videos the 6s never confirms
 
-**Bluetooth: three separate causes.** The fixes are in BTLEAdvFixup 0.9.4 and pass the host tests
-(`btleadv_turns`, `btleadv_verify`, `btleadv_legacy`, `btleadv_patterns.py`). They have not run on hardware yet.
+**Bluetooth: four separate causes.** The fixes are in BTLEAdvFixup 0.9.5 and pass the host tests (`btleadv_wake`,
+`btleadv_turns`, `btleadv_verify`, `btleadv_legacy`, `btleadv_patterns.py`). They have not run on hardware yet.
 
 1. *`bluetoothd` crashes.* BlueToolFixup and BTLEAdvFixup patch `bluetoothd`'s pages in memory. The file is compressed on
    the sealed volume and checked in 16 KB blocks, but Intel pages are 4 KB. When macOS drops an unpatched page and reads
@@ -52,12 +53,27 @@ source trees were not kept separately, so only the final tree is committed.
    bytes put back, and the page is accepted only if every block passes. `-btlenosealfix` turns it off.
    The first build hooked `VNOP_VERIFY` and would have done nothing: the kernel's callers have that function compiled
    in. The check is now replaced in the file system's table of vnode operations, where all of them look it up.
-2. *Bluetooth stays off until a reboot.* After one failed start `bluetoothd` sets `bluetoothExternalDongleFailed` in
-   NVRAM, and later starts skip the USB controller. Fix: always look for the controller (26.7.3 only).
-   `-btlekeepdonglefailed` turns it off.
-3. *10-second advertising and scanning stalls.* When `bluetoothd` changes its private address while the legacy
+   On 0.9.3 the crash condition can be made on demand: of 18 pages dropped next to a patched one, 18 could not be
+   read back.
+2. *After a wake the controller's firmware doesn't load.* A wake brings the controller back empty. IntelBluetoothFirmware
+   sends the firmware again while `bluetoothd` waits. The legacy translator still held the advertising sets from before
+   the sleep and went on sending its commands, now in between the loader's. The loader takes the first event as the
+   answer to its command. On December 22 three loads in a row started this way: two hung for 10 s on a bulk read (a
+   clean load takes 1.6 s), and after the third `bluetoothd` found a controller that refused its first command. The
+   commands were the translator's: two control requests timed out 1.09 s apart while only the loader had the device
+   open, and the loader's own timeouts are 2 s and 10 s, the translator's 1 s. The four loads after a wake with no sets
+   left over were clean. Fix: a controller that hasn't been talked to before starts with an empty translator.
+3. *Bluetooth stays off until a reboot.* After one failed start `bluetoothd` sets `bluetoothExternalDongleFailed` in
+   NVRAM, and later starts skip the USB controller. On December 23 it was skipped for hours although a sleep had
+   brought it back in working order. Fix: always look for the controller (26.7.3 only). `-btlekeepdonglefailed` turns
+   it off.
+4. *10-second advertising and scanning stalls.* When `bluetoothd` changes its private address while the legacy
    translator has the same command (0x2005) outstanding, one answer goes missing and `bluetoothd` waits 10 s. 2 of 26
    address changes on December 22 did this, both during AirDrop tests. Fix: the translator and `bluetoothd` take turns.
+
+Open: when `bluetoothd` crashed on December 23, a device was just connecting. The restarted `bluetoothd` sent an HCI
+Reset, and the controller stopped answering altogether, on its control endpoint too. Re-enumerating it over USB did not
+help; the next sleep did. Without the crash this shouldn't come up, and no other trigger is known.
 
 **Videos to the iPhone 6s.** All three 104.8 MB sends delivered the same number of bytes, all acknowledged, with 42 KB
 resent in the first. Then nothing was sent for 20 to 24 s and the 6s closed the connection without an HTTP answer. The

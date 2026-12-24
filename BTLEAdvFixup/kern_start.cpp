@@ -310,14 +310,19 @@ static IOReturn sendReplacement(void *that, IOService *provider, StandardUSB::De
     return result;
 }
 
-// Sends one of the translator's own commands to the controller, the way bluetoothd does.
-static IOReturn sendOwn(const uint8_t *bytes, size_t size) {
+// Sends the next of the translator's own commands, the way bluetoothd does. The command and the controller
+// it is for are taken together: after a wake there is a new one, and a command meant for the old one must
+// not reach it.
+static void legacyWorkFn(thread_call_param_t, thread_call_param_t) {
+    uint8_t out[Legacy::kMaxCommand];
+    size_t n = 0;
     void *device = nullptr;
     IOService *provider = nullptr;
     StandardUSB::DeviceRequest request {};
     {
         Locked l;
-        if (legacyHaveTemplate && legacyDevice && legacyProvider) {
+        if (legacyHaveTemplate && legacyDevice && legacyProvider) n = legacyCore.nextOwn(out);
+        if (n) {
             device = legacyDevice;
             provider = legacyProvider;
             request = legacyTemplate;
@@ -325,26 +330,14 @@ static IOReturn sendOwn(const uint8_t *bytes, size_t size) {
             provider->retain();
         }
     }
-    if (!device) return kIOReturnNotReady;
-    const IOReturn result = sendExtra(device, provider, request, bytes, size, kExtraTimeoutMS);
-    provider->release();
-    static_cast<OSObject *>(device)->release();
-    return result;
-}
-
-static void legacyWorkFn(thread_call_param_t, thread_call_param_t) {
-    uint8_t out[Legacy::kMaxCommand];
-    size_t n = 0;
-    {
-        Locked l;
-        if (legacyHaveTemplate) n = legacyCore.nextOwn(out);
-    }
     if (!n) return;
-    if (sendOwn(out, n) != kIOReturnSuccess) {
+    if (sendExtra(device, provider, request, out, n, kExtraTimeoutMS) != kIOReturnSuccess) {
         ++ownUsbFail;
         Locked l;
-        legacyCore.ownSendFailed();
+        if (device == legacyDevice) legacyCore.ownSendFailed();
     }
+    provider->release();
+    static_cast<OSObject *>(device)->release();
 }
 
 static void setNumber(OSDictionary *d, const char *key, uint64_t value) {
@@ -375,6 +368,9 @@ static void publishStats() {
     // Waits for our own command's answer in 1 ms sleeps, and how often one ran out (HostOverlap).
     // Forgotten: bluetoothd's commands the controller never answered.
     setNumber(d, "TurnWaits", turnWaits); setNumber(d, "HostOverlap", hostOverlap); setNumber(d, "Forgotten", s.forgotten);
+    // Controllers: 1 after a boot, and at least one more for every wake. SetsLeft: how many of those came while
+    // advertising from before was still set up here, which used to break the firmware load.
+    setNumber(d, "Controllers", s.controllers); setNumber(d, "SetsLeft", s.setsLeft);
     // SealHook: 0 for an unknown kernel or switched off, 1 while waiting for bluetoothd, 2 in place.
     // SealFixed: checks of the two programs that would have failed. SealRefused: failed for another reason.
     setNumber(d, "SealHook", seal.table ? 1 + seal.installed : 0); setNumber(d, "SealPages", originals.count); setNumber(d, "SealDropped", originals.dropped);
@@ -393,10 +389,11 @@ static void armTimer() {
 // Every 20 ms: rotation, stuck commands, pending work; statistics every 2 s.
 static void legacyTimerFn(thread_call_param_t, thread_call_param_t) {
     static uint64_t lastPublish;
-    const uint64_t t = nowMs();
+    uint64_t t;
     bool work;
     {
         Locked l;
+        t = legacyCore.now;
         legacyCore.tick(t);
         work = legacyCore.wantsWork();
     }
@@ -434,6 +431,8 @@ static IOReturn legacyDeviceRequest(void *that, IOService *provider, StandardUSB
         {
             Locked l;
             oldProvider = legacyProvider; oldDevice = legacyDevice;
+            // After a wake the first to talk to the controller is its firmware loader, not bluetoothd.
+            if (that != oldDevice) legacyCore.newController();
             legacyProvider = provider; legacyDevice = that;
             legacyTemplate = request;
             legacyHaveTemplate = true;

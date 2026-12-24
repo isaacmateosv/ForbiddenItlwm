@@ -301,6 +301,26 @@ int main() {
         assert(t.nextOwn(o) == 9);
         e = answer(kOpLeSetRandomAddress, {0});
         assert(m && e[3] == 0 && e[4] == 0 && !t.inflight);  // ours, so hidden
+        // An HCI Reset takes a while. It is as old as it is, not as old as the clock.
+        t.tick(50000);
+        send({0x03, 0x0c, 0});
+        assert(t.now == 50000 && t.hostBusy());
+        t.tick(50020);
+        answer(kOpReset, {0});
+        assert(m && t.st.forgotten == 1 && t.st.unmatched == 0);
+        // The timer read the clock just before a command was queued on another thread: nothing is dropped.
+        t.now = 50101;
+        send({0x3b, 0x20, 0});                               // Read Number of Advertising Sets
+        assert(rep && t.fifoCount == 1);
+        t.tick(50100);
+        assert(t.fifoCount == 1 && t.hostBusy());
+        e = answer(kOpLeReadAdvTxPower, {0, 0});
+        assert(m && e[3] == 0x3b && e[4] == 0x20 && t.st.forgotten == 1);
+        t.ctrlEnabled = t.dirty = true;
+        t.now = 50201;
+        assert(t.nextOwn(o) == 4);
+        t.tick(50200);
+        assert(t.inflight && t.st.stuck == 0);
     }
     puts("btleadv_legacy: ok");
     return 0;
