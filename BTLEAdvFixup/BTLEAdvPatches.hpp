@@ -68,6 +68,15 @@ static_assert(sizeof(advertisingFind2673) == sizeof(advertisingReplace2673), "pa
 static_assert(sizeof(scanningFind2673) == sizeof(scanningReplace2673), "patch size");
 static_assert(sizeof(randomAddressFind2673) == sizeof(randomAddressReplace2673), "patch size");
 static_assert(sizeof(extendedConnectionFind2673) == sizeof(extendedConnectionReplace2673), "patch size");
+// After one failed start bluetoothd sets the NVRAM variable bluetoothExternalDongleFailed, and every later
+// start then skips the search for a USB controller ("External Bluetooth dongle was not found"). One start
+// that came too early, such as while the firmware is still loading after a wake, so left Bluetooth off
+// until OpenCore cleared the variable at the next boot. "cmpb $1, (%rax); setne %bl" becomes
+// "cmpb $1, (%rax); movb $1, %bl; nop": the variable is still written, but the search always runs.
+// BlueToolFixup's -btlfxnvramcheck did this for macOS 13.3; its pattern doesn't match 26.7.3.
+static const uint8_t dongleFailedFind2673[] = { 0xe8,0x6a,0xc0,0x6a,0x00,0x80,0x38,0x01,0x0f,0x95,0xc3,0xeb,0x2c };
+static const uint8_t dongleFailedReplace2673[] = { 0xe8,0x6a,0xc0,0x6a,0x00,0x80,0x38,0x01,0xb3,0x01,0x90,0xeb,0x2c };
+static_assert(sizeof(dongleFailedFind2673) == sizeof(dongleFailedReplace2673), "patch size");
 // macOS 26.7.2 (25G332), from the installed system binary (x86_64 slice, SHA-256 verified at
 // runtime). Its advertising, scanning and randomAddress sites are byte-identical to 26.7.3's
 // and are covered by the 26.7.3 set above. Only the extendedConnection site differs: the
@@ -148,9 +157,10 @@ static_assert(sizeof(extendedConnectionFind) == sizeof(extendedConnectionReplace
 // Every patch this build tries, in the order they're applied. scanningOnly ones are skipped with -btlenoscan;
 // with -btleadvlegacy (Bluetooth 4.x) both scanningOnly and connectionOnly ones are, as the controller has
 // neither extended scanning nor extended connections (Amossella/continuity-latitude-5580's legacy mask).
-struct Patch { const uint8_t *find; const uint8_t *replace; size_t size; bool scanningOnly; bool connectionOnly; };
-#define BTLEADV_PATCH(f, r, scan) Patch{f, r, sizeof(f), scan, false}
-#define BTLEADV_CONN_PATCH(f, r) Patch{f, r, sizeof(f), false, true}
+struct Patch { const uint8_t *find; const uint8_t *replace; size_t size; bool scanningOnly; bool connectionOnly; bool dongleOnly; };
+#define BTLEADV_PATCH(f, r, scan) Patch{f, r, sizeof(f), scan, false, false}
+#define BTLEADV_CONN_PATCH(f, r) Patch{f, r, sizeof(f), false, true, false}
+#define BTLEADV_DONGLE_PATCH(f, r) Patch{f, r, sizeof(f), false, false, true}
 static const Patch kPatches[] = {
     BTLEADV_PATCH(advertisingFind, advertisingReplace, false),
     BTLEADV_PATCH(randomAddressFind, randomAddressReplace, false),
@@ -162,8 +172,10 @@ static const Patch kPatches[] = {
     BTLEADV_CONN_PATCH(extendedConnectionFind2673, extendedConnectionReplace2673),
     BTLEADV_PATCH(scanningFind2673, scanningReplace2673, true),
     BTLEADV_CONN_PATCH(extendedConnectionFind2672, extendedConnectionReplace2672),
+    BTLEADV_DONGLE_PATCH(dongleFailedFind2673, dongleFailedReplace2673),
 #endif
 };
 #undef BTLEADV_PATCH
 #undef BTLEADV_CONN_PATCH
+#undef BTLEADV_DONGLE_PATCH
 }

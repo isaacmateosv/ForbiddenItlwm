@@ -250,6 +250,58 @@ int main() {
         // Without an AirDrop set, plain round robin is unchanged.
         r.sets[1].dataLen = 0; r.current = 0; r.rotationDue = true; r.plan(); assert(r.target == 1);
     }
+    // One command at a time: bluetoothd's thread waits for ours, and ours for bluetoothd's.
+    {
+        static Core t;
+        t.init(); t.tick(1000);
+        uint8_t o[kMaxCommand]; bool rep = false, m = false;
+        auto send = [&](Bytes cmd) { return t.onHostCommand(cmd.data(), cmd.size(), o, rep); };
+        auto answer = [&](uint16_t op, Bytes ret) { Bytes e = complete(op, ret); m = false; t.onEvent(e.data(), e.size(), m); return e; };
+        const Bytes address = {0x05, 0x20, 6, 1, 2, 3, 4, 5, 0x46};
+        t.sets[0].used = t.sets[0].enabled = t.sets[0].haveParams = t.sets[0].haveAddr = true; t.sets[0].ownType = 1; t.dirty = true;
+        // Ours is out: not bluetoothd's turn until it is answered.
+        assert(t.nextOwn(o) == 9 && rd16(o) == kOpLeSetRandomAddress && !t.hostTurn());
+        answer(kOpLeSetRandomAddress, {0});
+        assert(m && t.hostTurn());
+        // From here until bluetoothd's command is queued, and then until it is answered, ours wait.
+        assert(t.wantsWork() && t.nextOwn(o) == 0);
+        send(address);
+        assert(!rep && t.hostTurnUntil == 0 && t.nextOwn(o) == 0);
+        Bytes e = answer(kOpLeSetRandomAddress, {0});
+        assert(m && e[3] == 0x05 && e[4] == 0x20);          // its own answer, not hidden
+        assert(t.nextOwn(o) == 18 && rd16(o) == kOpLeSetAdvParams);
+        answer(kOpLeSetAdvParams, {0});
+        // A turn that isn't used runs out.
+        assert(t.hostTurn() && t.nextOwn(o) == 0);
+        t.tick(1000 + kHostTurnMs);
+        assert(t.nextOwn(o) == 35);
+        answer(kOpLeSetAdvData, {0});
+        // A command that failed on USB is forgotten, so ours go on.
+        send(address);
+        assert(t.nextOwn(o) == 0);
+        t.hostSendFailed(kOpLeSetRandomAddress);
+        assert(t.fifoCount == 0 && t.nextOwn(o) == 35);
+        answer(kOpLeSetScanRsp, {0});
+        // Same for the one sent for bluetoothd, which also has to be answered before the next.
+        t.noteSilent(kOpLeSetRandomAddress);
+        assert(!t.hostTurn() && t.nextOwn(o) == 0);
+        t.hostSendFailed(kOpLeSetRandomAddress);
+        assert(t.hostTurn());
+        // Host Number Of Completed Packets is never answered: it must not hold anything up.
+        send({0x35, 0x0c, 5, 1, 0x01, 0x00, 0x01, 0x00});
+        assert(!rep && t.fifoCount == 0 && t.nextOwn(o) == 4 && rd16(o) == kOpLeSetAdvEnable);
+        answer(kOpLeSetAdvEnable, {0});
+        assert(t.ctrlEnabled && t.step == kIdle);
+        // A lost answer: the next one with that opcode belongs to whoever asked then.
+        send(address);
+        t.tick(t.now + kForgetMs); assert(t.fifoCount == 1);
+        t.tick(t.now + 1); assert(t.fifoCount == 0 && t.st.forgotten == 1);
+        t.dirty = true;
+        assert(t.nextOwn(o) == 4); answer(kOpLeSetAdvEnable, {0});
+        assert(t.nextOwn(o) == 9);
+        e = answer(kOpLeSetRandomAddress, {0});
+        assert(m && e[3] == 0 && e[4] == 0 && !t.inflight);  // ours, so hidden
+    }
     puts("btleadv_legacy: ok");
     return 0;
 }

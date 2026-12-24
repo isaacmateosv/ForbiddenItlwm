@@ -61,7 +61,7 @@ if args.set=='2672':
     raise SystemExit
 # With the kext loaded, a read can return pages it already patched, from the page cache.
 # Put those back so the rest of this check always sees the original bytes.
-for name in ('advertising','scanning','randomAddress','extendedConnection'):
+for name in ('advertising','scanning','randomAddress','extendedConnection')+(('dongleFailed',) if suffix=='2673' else ()):
     find,replace=table(name+'Find'),table(name+'Replace')
     if binary.count(find)==0 and binary.count(replace)==1:
         binary=binary.replace(replace,find)
@@ -95,6 +95,15 @@ offset=binary.index(find)
 assert offset//4096==(offset+len(find)-1)//4096,'pattern crosses a page'
 assert len(find)==len(replace) and find[7:]==replace[7:] and binary.count(replace)==0
 assert find[:3]==bytes.fromhex('0fb6bd') and replace[:7]==bytes.fromhex('bf010000009090')
+if suffix=='2673':
+    # Whether to look for a controller after a failed start: only "setne %bl" becomes "movb $1, %bl; nop".
+    find,replace=table('dongleFailedFind'),table('dongleFailedReplace')
+    if binary.count(find)!=1:
+        raise SystemExit('dongleFailed pattern matches %d times'%binary.count(find))
+    offset=binary.index(find)
+    assert offset//4096==(offset+len(find)-1)//4096,'pattern crosses a page'
+    assert len(find)==len(replace) and find[:8]==replace[:8] and find[11:]==replace[11:] and binary.count(replace)==0
+    assert find[8:11]==bytes.fromhex('0f95c3') and replace[8:11]==bytes.fromhex('b30190')
 if args.target=='tahoe':
     # The other Tahoe set must match nothing here, or it could patch the wrong place.
     for name in ('advertising','scanning','randomAddress','extendedConnection'):

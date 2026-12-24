@@ -28,7 +28,7 @@ namespace BTLEAdv {
 namespace Legacy {
 
 enum : uint16_t {
-    kOpNop = 0x0000, kOpReset = 0x0c03, kOpReadSupportedCommands = 0x1002,
+    kOpNop = 0x0000, kOpReset = 0x0c03, kOpHostCompletedPackets = 0x0c35, kOpReadSupportedCommands = 0x1002,
     kOpLeReadBufferSize = 0x2002, kOpLeSetRandomAddress = 0x2005, kOpLeSetAdvParams = 0x2006,
     kOpLeReadAdvTxPower = 0x2007, kOpLeSetAdvData = 0x2008, kOpLeSetScanRsp = 0x2009,
     kOpLeSetAdvEnable = 0x200a,
@@ -43,6 +43,8 @@ static constexpr unsigned kFifo = 32;             // outstanding commands tracke
 static constexpr uint64_t kRotateMs = 250;        // turn length when several sets are enabled
 static constexpr uint64_t kStuckMs = 1000;        // an own command with no answer is dropped
 static constexpr uint64_t kHostBusyMs = 200;      // a host command younger than this is in flight
+static constexpr uint64_t kHostTurnMs = 100;      // how long hostTurn() holds the controller for bluetoothd
+static constexpr uint64_t kForgetMs = 5000;       // an answer that hasn't come by now isn't coming
 static constexpr size_t kMaxCommand = 40;         // longest command built here (0x2008: 35)
 
 struct Set {
@@ -64,7 +66,7 @@ enum Step : uint8_t { kIdle, kDisable, kAddr, kParams, kData, kRsp, kEnable, kDo
 struct Stats {
     uint32_t hostCommands, translated, ownSent, ownDone, nopEvents, rewritten, unmatched;
     uint32_t addrFail, paramFail, dataFail, enableOk, enableFail, disableOk;
-    uint32_t rotations, stuck, truncated, connections, supportedPatched, airdropTurns;
+    uint32_t rotations, stuck, truncated, connections, supportedPatched, airdropTurns, forgotten;
     uint8_t lastOwnStatus; uint16_t lastOwnOp; uint8_t enabledSets, currentHandle;
 };
 
@@ -137,6 +139,7 @@ struct Core {
     int target;                  // the set being programmed
     uint8_t step, ownTypeUsed;
     uint64_t inflightSince, lastRotate, now;
+    uint64_t hostTurnUntil;      // bluetoothd is about to send: nothing of ours goes out before this
     Stats st;
 
     void init() { zero(this, sizeof(*this)); current = target = lastOther = -1; }
@@ -190,10 +193,32 @@ struct Core {
                 return;
             }
     }
-    // A host command sent in the last kHostBusyMs that hasn't been answered yet.
+    // A command sent for bluetoothd failed on USB: no answer will come for it.
+    void hostSendFailed(uint16_t op) {
+        for (unsigned i = fifoCount; i-- > 0;)
+            if (fifo[i].kind != kOwn && fifo[i].sent == op) {
+                for (unsigned j = i + 1; j < fifoCount; ++j) fifo[j - 1] = fifo[j];
+                --fifoCount;
+                return;
+            }
+    }
+    // One command at a time. When one of ours and one of bluetoothd's are out together an answer can go
+    // missing, and with the same opcode (0x2005, at every private address change) the answer that does
+    // come is matched to the wrong one. bluetoothd then waits out its 10 s timeout with advertising and
+    // scanning stopped (docs/iwm-8265/HISTORY.md, December 22).
+    // So bluetoothd's thread asks here first. True when nothing of ours is unanswered; from then on
+    // nothing of ours starts until its command is queued (onHostCommand), or for kHostTurnMs.
+    bool hostTurn() {
+        if (inflight) return false;
+        for (unsigned i = 0; i < fifoCount; ++i)
+            if (fifo[i].kind == kSilent && now - fifo[i].when < kHostBusyMs) return false;
+        hostTurnUntil = now + kHostTurnMs;
+        return true;
+    }
+    // A command sent for bluetoothd in the last kHostBusyMs that hasn't been answered yet.
     bool hostBusy() const {
         for (unsigned i = 0; i < fifoCount; ++i)
-            if ((fifo[i].kind == kPass || fifo[i].kind == kTranslated) && now - fifo[i].when < kHostBusyMs) return true;
+            if (fifo[i].kind != kOwn && now - fifo[i].when < kHostBusyMs) return true;
         return false;
     }
 
@@ -224,11 +249,14 @@ struct Core {
         size_t pl = hci[2];
         if (pl > len - 3) pl = len - 3;
         ++st.hostCommands;
+        hostTurnUntil = 0;                         // queued below, so hostBusy() covers it from here
         uint16_t send = kOpLeReadAdvTxPower;
         switch (op) {
         case kOpReset:
             resetState();
             push(op, op, kPass);
+            return len;
+        case kOpHostCompletedPackets:              // the one command that is never answered
             return len;
         case kOpSetSetRandomAddress:
             if (pl >= 7) if (auto *s = get(p[0])) {
@@ -415,10 +443,11 @@ struct Core {
     }
 
     // The next command to program the controller with, or 0 when there's nothing to send now.
+    // Waits for bluetoothd's command at every step, not only before the first.
     size_t nextOwn(uint8_t *out) {
-        if (inflight) return 0;
+        if (inflight || hostBusy() || now < hostTurnUntil) return 0;
         if (step == kIdle) {
-            if (!dirty || hostBusy()) return 0;
+            if (!dirty) return 0;
             dirty = false;
             plan();
             step = kDisable;
@@ -492,6 +521,12 @@ struct Core {
 
     void tick(uint64_t nowMs) {
         now = nowMs;
+        // A lost answer must not be made up for by the next one with the same opcode.
+        while (fifoCount && fifo[0].kind != kOwn && now - fifo[0].when > kForgetMs) {
+            for (unsigned i = 1; i < fifoCount; ++i) fifo[i - 1] = fifo[i];
+            --fifoCount;
+            ++st.forgotten;
+        }
         if (inflight && now - inflightSince > kStuckMs) {
             ++st.stuck;
             inflight = false;

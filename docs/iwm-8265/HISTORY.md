@@ -35,7 +35,44 @@ source trees were not kept separately, so only the final tree is committed.
 | v47 | BTLEAdvFixup: (1) scan-enable rewrite sent as a copy through the translator's replacement path (same opcode, so its Command Complete still matches); (2) LE Set Scan Parameters with a window under 25% of the interval (bluetoothd's 300 ms / 30 ms) raised to 50%, higher-duty scans untouched (`BTLEAdvScanDutyUp`); (3) the AirDrop advertising set (Apple manufacturer data, Continuity TLV 0x05) gets every other rotation turn and at most a 100 ms legacy interval (`AirDropTurns`), approximating a Bluetooth 5 Mac's concurrent sets on a one-set 4.2 controller. `-btlekeepdupfilter` disables (1) and (2). Wi-Fi kext = v45 | All three counters moved (`BTLEAdvScanDupOff` 188, `BTLEAdvScanDutyUp` 191, `AirDropTurns` 222); sharingd's NearbyInfo now sees many nearby devices per minute. Yoga → iPhone 6s: discovered over AWDL in about 9 s, Ask accepted in 1 s, then the TCP upload over awdl0 crawled (about 3 MB in 47 s, repeated retransmits) until the 6s reset the connection. Bluetooth stayed off after the first dark wake: not BTLEAdvFixup but bluetoothd's USB discovery failing on the fingerprint sensor held exclusively by yogafpd (fixed in yoga-fp) | BTLEAdvFixup `0ce8680d7d77645d534886b31925d4766c534ebd443b53bae71ab4409346d824` |
 | v48 | `hal_iwm` diagnostics only, no behaviour change: per nearby peer, `ITLIwmAwdlPeerSched` shows whether its sync (TLV 4) and channel sequence (TLV 18) parse, the reason and raw TLV 18 header when refused, the last parsed 16-entry sequence and how many entries are on our channel, and unicast data TX ok/noack/other. A refused schedule leaves the peer without a send gate (frames go out while it may be off our channel), the leading hypothesis for the iPhone 6s's crawling awdl0 upload | Every peer's schedule parsed (`sync N/0`); the 6s (`..:88:eb`) is on 149 in 3 of 16 entries and ACKed 305 of 340 unicast frames. Both sends failed at `Bonjour discovery timed out` (46 s): TCP SYN retransmitted, handshake 2.4 s, RTT 0.5 s, sharingd reconnecting every ~5 s, while the quota stayed at the 36/128 peer tier | ForbiddenItlwm `992d07da5a2c3c8389e0fabce591fd406d7141a9c19e7dc2d1891cf651474c23` (UUID `4CE3E0A4-C166-3BBE-9C3A-0B5263B8B158`) |
 | v49 | `hal_iwm`: unicast AWDL data with a peer (TX to it, or RX addressed to us) within 2 s selects the active two-channel tier (84/128 on the listener), except while AirDrop's en0 LAN path carries the transfer (v44's en0-bulk split stays). A slow handshake with a sparse peer never reached the 6 frames/s bulk threshold, so it sat at 36/128 and overlapped the 6s's 3-of-16 presence too rarely to finish Discover | The 6s now discovers and accepts (Ask 1-3 s) and the upload starts (6s ACKed ~99% of 12,967 frames), but both uploads died after a few seconds with one TCP segment retransmitted 12 times: at 12:36:18.95 the station dropped off the home network (ch 157, involuntary link down) and AWDL stops with the station; the 12:29 stall had no visible trigger | ForbiddenItlwm `4213a737fd5df26866fb3b5ccb022d9179041dc8de81514eec9ecae9dcb0f46c` (UUID `8A1E3587-A3A4-3A03-993D-B96A3E9C0AF5`) |
-| v50 | `hal_iwm`: station-link guard. A firmware missed-beacons report while AWDL is active drops the listener to the idle tier (75% station) for 3 s, over the bulk, unicast and setup tiers, so net80211's directed probe on beacon loss is answered on the AP's channel. New `ITLIwmAwdlInfra`: missed-beacon reports, max consecutive, guard activations, probes, and for each station drop the tier it happened at and how long after the last miss | Not tested yet | ForbiddenItlwm `ec4c65f405c7de33d191f987fd574ece0c0f57d65464a8583155f59c5a81feea` (UUID `81CA7050-F148-30F7-860B-186EE3A5E85D`) |
+| v50 | `hal_iwm`: station-link guard. A firmware missed-beacons report while AWDL is active drops the listener to the idle tier (75% station) for 3 s, over the bulk, unicast and setup tiers, so net80211's directed probe on beacon loss is answered on the AP's channel. New `ITLIwmAwdlInfra`: missed-beacon reports, max consecutive, guard activations, probes, and for each station drop the tier it happened at and how long after the last miss | On ch 149 (`same-channel`) the 6s acknowledged a whole 104.8 MB video in 34.4 s and 61.8 s; on ch 157 (`two-channel`) in about 95 s. A 1.2 MB photo on ch 124 was delivered. The videos were never confirmed (see December 22 and 23 below). The guard was never needed: 0 missed-beacon reports, and the network drops in these tests were voluntary switches | ForbiddenItlwm `ec4c65f405c7de33d191f987fd574ece0c0f57d65464a8583155f59c5a81feea` (UUID `81CA7050-F148-30F7-860B-186EE3A5E85D`) |
+| v51 | BTLEAdvFixup 0.9.4: `bluetoothd` and `BlueTool` survive macOS re-reading a page next to a patched one (`SealHook`, `SealFixed`, `SealRefused` in `BTLEAdvLegacy`); `bluetoothd` keeps looking for the USB controller after a failed start; the translator and `bluetoothd` take turns (see December 22 and 23 below). Wi-Fi kext = v50 | Not tested yet | BTLEAdvFixup `893064af233f65f4da2c0b2595509cd0bdc56cf3dd6c68934dbcc3322a9fb74c` (UUID `49C8E1B0-055E-3C3C-8B7D-F0889BA4EE7D`) |
+
+## December 22 and 23, 2026: Bluetooth dying, and videos the 6s never confirms
+
+**Bluetooth: three separate causes.** The fixes are in BTLEAdvFixup 0.9.4 and pass the host tests
+(`btleadv_turns`, `btleadv_verify`, `btleadv_legacy`, `btleadv_patterns.py`). They have not run on hardware yet.
+
+1. *`bluetoothd` crashes.* BlueToolFixup and BTLEAdvFixup patch `bluetoothd`'s pages in memory. The file is compressed on
+   the sealed volume and checked in 16 KB blocks, but Intel pages are 4 KB. When macOS drops an unpatched page and reads
+   it back, it checks the whole block, patched neighbours included, and the check fails with error 94 (`EBADMSG`):
+   SIGBUS. The disk and the file are fine: the hash the kernel logged as expected is that of the block on disk, and the
+   one it got is that of the same block with BlueToolFixup's patch. `BlueTool`, which BlueToolFixup patches too, has the
+   same problem (seen when XProtect read it). Fix: a check that covers a patched page is made on a copy with the original
+   bytes put back, and the page is accepted only if every block passes. `-btlenosealfix` turns it off.
+   The first build hooked `VNOP_VERIFY` and would have done nothing: the kernel's callers have that function compiled
+   in. The check is now replaced in the file system's table of vnode operations, where all of them look it up.
+2. *Bluetooth stays off until a reboot.* After one failed start `bluetoothd` sets `bluetoothExternalDongleFailed` in
+   NVRAM, and later starts skip the USB controller. Fix: always look for the controller (26.7.3 only).
+   `-btlekeepdonglefailed` turns it off.
+3. *10-second advertising and scanning stalls.* When `bluetoothd` changes its private address while the legacy
+   translator has the same command (0x2005) outstanding, one answer goes missing and `bluetoothd` waits 10 s. 2 of 26
+   address changes on December 22 did this, both during AirDrop tests. Fix: the translator and `bluetoothd` take turns.
+
+**Videos to the iPhone 6s.** All three 104.8 MB sends delivered the same number of bytes, all acknowledged, with 42 KB
+resent in the first. Then nothing was sent for 20 to 24 s and the 6s closed the connection without an HTTP answer. The
+Mac's HTTP log has `outbound_duration_ms=-1` for these three: it never recorded the end of the request. Requests that
+merely time out do record it, and so did the photo (931 ms). So the driver carried everything it was given, and the end
+of the upload is what's missing. Why is open. Uploads built from the same Network.framework calls (HTTP/1 messaging, TLS,
+connection reuse, 128 KB and 3 MB sends, slow receivers, up to 104.6 MB, idle timer exceeded) all ended correctly, both
+locally and over the in-process TCP. Without TLS that code does stop partway ("frame is too small to fit chunk header"),
+but AirDrop always uses TLS and that line is not in its logs. Next: a debug-level log of `sharingd` during one send.
+
+**Ch 157 (`two-channel`).** In the stalled upload of 10:50 the 6s had received all 15.5 KB the Mac had sent (its FIN
+acknowledges it), but none of its acknowledgements reached the Mac for 22 s, over three retransmissions. The loss is in
+the direction iPhone → Mac. macOS advertises 8 of its 16 slots on 157 there (7 on 149), and the driver receives AWDL frames only on
+149, so frames the 6s sends in the shared 157 slots cannot arrive. Whether that explains the stall is not proven: it
+needs per-second driver counters from a bad run.
 
 Other inputs: BTLEAdvFixup built from this tree against the Lilu 1.7.2 DEBUG SDK, sha256
 `cda1a4ccfe6d704c9755a5859b7902b4e8ef7b625941c69134bdd8e14dde1412`; MacKernelSDK `3f75008`; firmware

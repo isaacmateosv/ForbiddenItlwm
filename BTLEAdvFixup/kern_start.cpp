@@ -18,6 +18,7 @@
 #include "BTLEAdvPatches.hpp"
 #include "BTLEAdvHci.hpp"
 #include "BTLEAdvLegacy.hpp"
+#include "BTLEAdvVerify.hpp"
 
 // Patches bluetoothd's pages as they're validated, the same way BlueToolFixup does.
 // Lilu's onProcLoad route was tried first and didn't apply to this process.
@@ -31,19 +32,75 @@ static uint32_t scanDutyUp {};
 // extended scanning and extended connection patches stay off.
 static bool legacyMode {};
 static bool patchExtendedConnection {true};
+// Keep looking for the controller after a failed start. Legacy mode only: not tried on other controllers.
+static bool patchDongleFailed {};
+static uint32_t dongleFailedPatched {};
+static uint32_t bumpCounter(uint32_t &counter) { return __atomic_add_fetch(&counter, 1, __ATOMIC_RELAXED); }
+
+static bool patchEnabled(const BTLEAdv::Patch &patch) {
+    return (!patch.scanningOnly || patchScanning) && (!patch.connectionOnly || patchExtendedConnection) &&
+           (!patch.dongleOnly || patchDongleFailed);
+}
+
+// The seal check (BTLEAdvVerify.hpp). originals: the pages this kext and BlueToolFixup patch, before they
+// did. edits: what they change. verifyLock guards verifyScratch, one block for the copy that is checked.
+namespace Verify = BTLEAdv::Verify;
+static Verify::Hook seal {};
+static Verify::Originals originals {};
+static Verify::Edit edits[arrsize(BTLEAdv::kPatches) + arrsize(Verify::kBlueToolFixup)] {};
+static size_t editCount {};
+static IOLock *verifyLock {};
+static uint8_t verifyScratch[Verify::kMaxBlock] {};
+static uint32_t verifyFixed {}, verifyRefused {};
+
+// Not inlined: the path buffer must not stay on the stack below the kernel's own checks.
+static __attribute__((noinline)) uint32_t patchedFile(vnode_t vp) {
+    static constexpr char kDirectory[] = "/usr/sbin/";
+    char path[PATH_MAX];
+    int pathlen = PATH_MAX;
+    if (vn_getpath(vp, path, &pathlen) != 0 || strncmp(path, kDirectory, sizeof(kDirectory) - 1) != 0)
+        return Verify::kNoFile;
+    const char *name = path + sizeof(kDirectory) - 1;
+    return strcmp(name, "bluetoothd") == 0 ? Verify::kBluetoothd : strcmp(name, "BlueTool") == 0 ? Verify::kBlueTool : Verify::kNoFile;
+}
+
+// Every seal check on the file system the two programs are on comes through here.
+static int patched_vnop_verify(Verify::Args *args) {
+    const uint32_t file = seal.file(args->vnode);
+    if (LIKELY(!Verify::needsOriginals(originals, file, *args)))
+        return seal.original(args);
+    IOLockLock(verifyLock);
+    int error = Verify::checkOriginals(originals, file, edits, editCount, *args, seal.original, verifyScratch, sizeof(verifyScratch));
+    IOLockUnlock(verifyLock);
+    if (!error) {
+        bumpCounter(verifyFixed);
+        return 0;
+    }
+    // More than the known edits: checked as it is, like without this hook.
+    error = seal.original(args);
+    if (error)
+        bumpCounter(verifyRefused);
+    return error;
+}
 
 static void patched_cs_validate_page(vnode_t vp, memory_object_t pager, memory_object_offset_t page_offset,
                                      const void *data, int *validated_p, int *tainted_p, int *nx_p) {
-    char path[PATH_MAX];
-    int pathlen = PATH_MAX;
+    const uint32_t file = patchedFile(vp);
+    // Before anything is patched. BlueToolFixup hooks the same function: whichever of the two runs
+    // first, neither has changed the page yet here.
+    if (file && seal.table && data) {
+        seal.see(file, vp, patched_vnop_verify);
+        if (Verify::willBeEdited(static_cast<const uint8_t *>(data), edits, editCount))
+            originals.record(file, page_offset, static_cast<const uint8_t *>(data));
+    }
     FunctionCast(patched_cs_validate_page, orig_cs_validate)(vp, pager, page_offset, data, validated_p, tainted_p, nx_p);
-    if (vn_getpath(vp, path, &pathlen) != 0 || LIKELY(strcmp(path, "/usr/sbin/bluetoothd") != 0))
+    if (LIKELY(file != Verify::kBluetoothd))
         return;
     // Each set only matches its own bluetoothd build; on any other build nothing changes.
     for (const auto &patch : BTLEAdv::kPatches)
-        if ((!patch.scanningOnly || patchScanning) && (!patch.connectionOnly || patchExtendedConnection))
-            KernelPatcher::findAndReplace(const_cast<void *>(data), PAGE_SIZE, patch.find, patch.size,
-                                          patch.replace, patch.size);
+        if (patchEnabled(patch) && KernelPatcher::findAndReplace(const_cast<void *>(data), PAGE_SIZE, patch.find, patch.size,
+                                                                 patch.replace, patch.size) && patch.dongleOnly)
+            bumpCounter(dongleFailedPatched);
 }
 
 // bluetoothd talks to the controller over USB control requests. Commands it doesn't send in
@@ -71,7 +128,6 @@ static void *interruptPipe {};
 static BTLEAdv::DataLengthState lengthState {};
 static IOSimpleLock *lengthLock {};
 static uint32_t lengthRewrites {}, lengthFailures {}, lengthExpiredSeen {}, lengthAbortsSeen {};
-static uint32_t bumpCounter(uint32_t &counter) { return __atomic_add_fetch(&counter, 1, __ATOMIC_RELAXED); }
 static uint64_t nowNanoseconds() {
     uint64_t now = 0;
     absolutetime_to_nanoseconds(mach_absolute_time(), &now);
@@ -149,6 +205,7 @@ static thread_call_t legacyWork {}, legacyTimer {};
 
 static uint32_t ioAsync {}, ioSync {}, ioWrapped {}, poolEmpty {}, eventsMatched {}, eventsChanged {};
 static uint32_t replacedSync {}, replacedAsync {}, ownUsbFail {}, waitedForOwn {}, prepareFail {};
+static uint32_t turnWaits {}, hostOverlap {};
 static bool routedPipeSync {};
 
 static uint64_t nowMs() { return nowNanoseconds() / 1000000ULL; }
@@ -298,7 +355,7 @@ static void setNumber(OSDictionary *d, const char *key, uint64_t value) {
 static void publishStats() {
     Legacy::Stats s;
     { Locked l; s = legacyCore.st; }
-    auto *d = OSDictionary::withCapacity(40);
+    auto *d = OSDictionary::withCapacity(48);
     if (!d) return;
     setNumber(d, "HostCommands", s.hostCommands); setNumber(d, "Translated", s.translated);
     setNumber(d, "Rewritten", s.rewritten); setNumber(d, "Unmatched", s.unmatched);
@@ -315,6 +372,14 @@ static void publishStats() {
     setNumber(d, "OwnUsbFail", ownUsbFail); setNumber(d, "WaitedForOwn", waitedForOwn); setNumber(d, "PrepareFail", prepareFail);
     setNumber(d, "RoutedPipeSync", routedPipeSync); setNumber(d, "HaveTemplate", legacyHaveTemplate);
     setNumber(d, "EventPipeKnown", interruptPipe != nullptr);
+    // Waits for our own command's answer in 1 ms sleeps, and how often one ran out (HostOverlap).
+    // Forgotten: bluetoothd's commands the controller never answered.
+    setNumber(d, "TurnWaits", turnWaits); setNumber(d, "HostOverlap", hostOverlap); setNumber(d, "Forgotten", s.forgotten);
+    // SealHook: 0 for an unknown kernel or switched off, 1 while waiting for bluetoothd, 2 in place.
+    // SealFixed: checks of the two programs that would have failed. SealRefused: failed for another reason.
+    setNumber(d, "SealHook", seal.table ? 1 + seal.installed : 0); setNumber(d, "SealPages", originals.count); setNumber(d, "SealDropped", originals.dropped);
+    setNumber(d, "SealFixed", verifyFixed); setNumber(d, "SealRefused", verifyRefused);
+    setNumber(d, "DongleFailedPatched", dongleFailedPatched);
     IORegistryEntry::getRegistryRoot()->setProperty("BTLEAdvLegacy", d);
     d->release();
 }
@@ -343,7 +408,19 @@ static void legacyTimerFn(thread_call_param_t, thread_call_param_t) {
     armTimer();
 }
 
-static bool legacyInflight() { Locked l; return legacyCore.inflight; }
+// Commands go to the controller one at a time. Waits for the answer to the translator's own command and
+// then holds the next one back until bluetoothd's is queued. Bounded: a controller that stopped
+// answering must not hold bluetoothd's thread.
+static constexpr uint32_t kMaxTurnWaits = 200;
+static void waitForTurn() {
+    for (uint32_t i = 0;; ++i) {
+        { Locked l; if (legacyCore.hostTurn()) return; }
+        if (i == 0) bumpCounter(waitedForOwn);
+        if (i == kMaxTurnWaits) { bumpCounter(hostOverlap); return; }
+        bumpCounter(turnWaits);
+        IOSleep(1);
+    }
+}
 
 static IOReturn legacyDeviceRequest(void *that, IOService *provider, StandardUSB::DeviceRequest &request, void *data,
                                     IOMemoryDescriptor *descriptor, unsigned int &length, IOUSBHostCompletion *completion,
@@ -364,8 +441,7 @@ static IOReturn legacyDeviceRequest(void *that, IOService *provider, StandardUSB
         if (oldProvider) oldProvider->release();
         if (oldDevice) static_cast<OSObject *>(oldDevice)->release();
     }
-    // Intel controllers take one command at a time: let the translator's own command finish.
-    for (int i = 0; i < 30 && legacyInflight(); ++i) { if (i == 0) ++waitedForOwn; IOSleep(1); }
+    waitForTurn();
     bool legacyScanAddress = false;
     IOLockLock(hciLock);
     if (hciOwner != that) { hciState = BTLEAdv::State{}; hciOwner = that; }
@@ -377,7 +453,11 @@ static IOReturn legacyDeviceRequest(void *that, IOService *provider, StandardUSB
         uint8_t fixed[9] = {0x05, 0x20, 0x06};
         lilu_os_memcpy(fixed + 3, BTLEAdv::kFixedPatcherAddress, 6);
         { Locked l; legacyCore.noteSilent(Legacy::kOpLeSetRandomAddress); }
-        sendExtra(that, provider, request, fixed, sizeof(fixed), timeout);
+        if (sendExtra(that, provider, request, fixed, sizeof(fixed), timeout) != kIOReturnSuccess) {
+            Locked l;
+            legacyCore.hostSendFailed(Legacy::kOpLeSetRandomAddress);
+        }
+        waitForTurn();
     }
     uint8_t out[Legacy::kMaxCommand];
     bool replaced = false, work = false;
@@ -408,6 +488,10 @@ static IOReturn legacyDeviceRequest(void *that, IOService *provider, StandardUSB
         result = sendReplacement(that, provider, request, out, n, length, completion, timeout);
     else
         result = FunctionCast(patched_device_request, orig_device_request)(that, provider, request, data, descriptor, length, completion, timeout);
+    if (result != kIOReturnSuccess) {
+        Locked l;
+        legacyCore.hostSendFailed(Legacy::rd16(replaced ? out : hci));
+    }
     if (dupOff && result == kIOReturnSuccess)
         noteHook("BTLEAdvScanDupOff", bumpCounter(scanDupOff));
     if (dutyUp && result == kIOReturnSuccess)
@@ -747,7 +831,29 @@ PluginConfiguration ADDPR(config) {
         // nor extended connections: only the advertising and random address patches.
         patchScanning = !legacyMode && !checkKernelArgument("-btlenoscan");
         patchExtendedConnection = !legacyMode;
+        patchDongleFailed = legacyMode && !checkKernelArgument("-btlekeepdonglefailed");
+        for (const auto &patch : BTLEAdv::kPatches)
+            if (patchEnabled(patch)) edits[editCount++] = {patch.find, patch.replace, patch.size};
+        for (const auto &edit : Verify::kBlueToolFixup)
+            edits[editCount++] = edit;
+#if !defined(BTLEADV_SEQUOIA) && !defined(BTLEADV_SONOMA)
+        // Tahoe only: the seal check was only looked at in that kernel.
+        if (!checkKernelArgument("-btlenosealfix"))
+            verifyLock = IOLockAlloc();
+#endif
         lilu.onPatcherLoadForce([](void *, KernelPatcher &patcher) {
+            // First, so that no page is patched before its original can be kept.
+            if (verifyLock) {
+                const auto code = patcher.solveSymbol(KernelPatcher::KernelID, "_VNOP_VERIFY");
+                const auto description = patcher.solveSymbol(KernelPatcher::KernelID, "_vnop_verify_desc");
+                patcher.clearError();
+                if (code && description) {
+                    seal.entry = reinterpret_cast<const int32_t *>(description);
+                    seal.table = Verify::vnodeTableOffset(reinterpret_cast<const uint8_t *>(code), code, description);
+                }
+                if (!seal.table)
+                    SYSLOG("btleadv", "unknown seal check in this kernel, leaving it alone");
+            }
             KernelPatcher::RouteRequest route("_cs_validate_page", patched_cs_validate_page, orig_cs_validate);
             if (!patcher.routeMultipleLong(KernelPatcher::KernelID, &route, 1))
                 SYSLOG("btleadv", "failed to route cs validation");
