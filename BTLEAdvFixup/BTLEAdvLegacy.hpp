@@ -45,6 +45,7 @@ static constexpr uint64_t kStuckMs = 1000;        // an own command with no answ
 static constexpr uint64_t kHostBusyMs = 200;      // a host command younger than this is in flight
 static constexpr uint64_t kHostTurnMs = 100;      // how long hostTurn() holds the controller for bluetoothd
 static constexpr uint64_t kForgetMs = 5000;       // an answer that hasn't come by now isn't coming
+static constexpr unsigned kMaxSendFailures = 5;   // in a row, 20 ms apart. Then ours wait for bluetoothd
 static constexpr size_t kMaxCommand = 40;         // longest command built here (0x2008: 35)
 
 struct Set {
@@ -67,7 +68,7 @@ struct Stats {
     uint32_t hostCommands, translated, ownSent, ownDone, nopEvents, rewritten, unmatched;
     uint32_t addrFail, paramFail, dataFail, enableOk, enableFail, disableOk;
     uint32_t rotations, stuck, truncated, connections, supportedPatched, airdropTurns, forgotten;
-    uint32_t controllers, setsLeft;
+    uint32_t controllers, setsLeft, gaveUp;
     uint8_t lastOwnStatus; uint16_t lastOwnOp; uint8_t enabledSets, currentHandle;
 };
 
@@ -138,7 +139,7 @@ struct Core {
     int current;                 // index into sets, -1 for none
     int lastOther;               // last non-AirDrop set on air (AirDrop priority round robin)
     int target;                  // the set being programmed
-    uint8_t step, ownTypeUsed;
+    uint8_t step, ownTypeUsed, sendFailures;
     uint64_t inflightSince, lastRotate, now;
     uint64_t hostTurnUntil;      // bluetoothd is about to send: nothing of ours goes out before this
     Stats st;
@@ -267,6 +268,7 @@ struct Core {
         if (pl > len - 3) pl = len - 3;
         ++st.hostCommands;
         hostTurnUntil = 0;                         // queued below, so hostBusy() covers it from here
+        sendFailures = 0;
         uint16_t send = kOpLeReadAdvTxPower;
         switch (op) {
         case kOpReset:
@@ -339,6 +341,7 @@ struct Core {
 
     void ownComplete(uint8_t status) {
         inflight = false;
+        sendFailures = 0;
         ++st.ownDone;
         st.lastOwnStatus = status;
         switch (step) {
@@ -462,7 +465,7 @@ struct Core {
     // The next command to program the controller with, or 0 when there's nothing to send now.
     // Waits for bluetoothd's command at every step, not only before the first.
     size_t nextOwn(uint8_t *out) {
-        if (inflight || hostBusy() || now < hostTurnUntil) return 0;
+        if (inflight || gaveUp() || hostBusy() || now < hostTurnUntil) return 0;
         if (step == kIdle) {
             if (!dirty) return 0;
             dirty = false;
@@ -528,13 +531,17 @@ struct Core {
         }
     }
 
-    // The send of the command nextOwn returned failed on USB.
+    // The send of the command nextOwn returned failed on USB. It is tried again, but only a few times. Ours go
+    // out through bluetoothd's connection to the controller, so when bluetoothd is gone every one of them
+    // fails: 50 times a second on December 23. The next command from outside starts them again (onHostCommand).
     void ownSendFailed() {
         inflight = false;
         dropOwn();
         step = kIdle;
         dirty = true;
+        if (!gaveUp() && ++sendFailures == kMaxSendFailures) ++st.gaveUp;
     }
+    bool gaveUp() const { return sendFailures >= kMaxSendFailures; }
 
     void tick(uint64_t nowMs) {
         now = nowMs;
@@ -559,7 +566,7 @@ struct Core {
             dirty = true;
         }
     }
-    bool wantsWork() const { return !inflight && (dirty || step != kIdle); }
+    bool wantsWork() const { return !inflight && !gaveUp() && (dirty || step != kIdle); }
 };
 
 } // namespace Legacy

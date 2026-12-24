@@ -37,12 +37,14 @@ source trees were not kept separately, so only the final tree is committed.
 | v49 | `hal_iwm`: unicast AWDL data with a peer (TX to it, or RX addressed to us) within 2 s selects the active two-channel tier (84/128 on the listener), except while AirDrop's en0 LAN path carries the transfer (v44's en0-bulk split stays). A slow handshake with a sparse peer never reached the 6 frames/s bulk threshold, so it sat at 36/128 and overlapped the 6s's 3-of-16 presence too rarely to finish Discover | The 6s now discovers and accepts (Ask 1-3 s) and the upload starts (6s ACKed ~99% of 12,967 frames), but both uploads died after a few seconds with one TCP segment retransmitted 12 times: at 12:36:18.95 the station dropped off the home network (ch 157, involuntary link down) and AWDL stops with the station; the 12:29 stall had no visible trigger | ForbiddenItlwm `4213a737fd5df26866fb3b5ccb022d9179041dc8de81514eec9ecae9dcb0f46c` (UUID `8A1E3587-A3A4-3A03-993D-B96A3E9C0AF5`) |
 | v50 | `hal_iwm`: station-link guard. A firmware missed-beacons report while AWDL is active drops the listener to the idle tier (75% station) for 3 s, over the bulk, unicast and setup tiers, so net80211's directed probe on beacon loss is answered on the AP's channel. New `ITLIwmAwdlInfra`: missed-beacon reports, max consecutive, guard activations, probes, and for each station drop the tier it happened at and how long after the last miss | On ch 149 (`same-channel`) the 6s acknowledged a whole 104.8 MB video in 34.4 s and 61.8 s; on ch 157 (`two-channel`) in about 95 s. A 1.2 MB photo on ch 124 was delivered. The videos were never confirmed (see December 22 and 23 below). The guard was never needed: 0 missed-beacon reports, and the network drops in these tests were voluntary switches | ForbiddenItlwm `ec4c65f405c7de33d191f987fd574ece0c0f57d65464a8583155f59c5a81feea` (UUID `81CA7050-F148-30F7-860B-186EE3A5E85D`) |
 | v51 | BTLEAdvFixup 0.9.4: `bluetoothd` and `BlueTool` survive macOS re-reading a page next to a patched one (`SealHook`, `SealFixed`, `SealRefused` in `BTLEAdvLegacy`); `bluetoothd` keeps looking for the USB controller after a failed start; the translator and `bluetoothd` take turns (see December 22 and 23 below). Wi-Fi kext = v50 | Never booted: v52 replaced it on the stick first | BTLEAdvFixup `893064af233f65f4da2c0b2595509cd0bdc56cf3dd6c68934dbcc3322a9fb74c` (UUID `49C8E1B0-055E-3C3C-8B7D-F0889BA4EE7D`) |
-| v52 | BTLEAdvFixup 0.9.5: the legacy translator starts empty with every controller it hasn't talked to before, so after a wake it no longer sends its commands into the firmware load; `Controllers` and `SetsLeft` in `BTLEAdvLegacy` count this. Two clock flaws of 0.9.4 fixed: an HCI Reset, or a command sent while the timer waited for the lock, could be forgotten early. Everything from v51. Wi-Fi kext = v50 | Not tested yet | BTLEAdvFixup `bc38ed09e938da6fb68b80d4f2aeeddc950b51e08ddcd3bc53b746538e228b3a` (UUID `37D64849-4833-396B-9155-894F29C483FB`) |
+| v52 | BTLEAdvFixup 0.9.5: the legacy translator starts empty with every controller it hasn't talked to before, so after a wake it no longer sends its commands into the firmware load; `Controllers` and `SetsLeft` in `BTLEAdvLegacy` count this. Two clock flaws of 0.9.4 fixed: an HCI Reset, or a command sent while the timer waited for the lock, could be forgotten early. Everything from v51. Wi-Fi kext = v50 | Booted on December 23. Pages next to a patched one can be read again: `BlueTool` 3 of 3, `bluetoothd` 63 of 63 (`SealFixed` 66, no error 94). But that same test then got `bluetoothd` killed five times and `BlueTool` once, over their code signatures, and Bluetooth stayed off (second half of cause 1 below). A wake was not tried | BTLEAdvFixup `bc38ed09e938da6fb68b80d4f2aeeddc950b51e08ddcd3bc53b746538e228b3a` (UUID `37D64849-4833-396B-9155-894F29C483FB`) |
+| v53 | BTLEAdvFixup 0.9.6: when the kernel checks the code signature of a patched page again, it gets the page's original, so nobody is killed over it (`SignFixed`, `SignRefused` in `BTLEAdvLegacy`). The legacy translator stops after five failed sends in a row and waits for the next command, instead of trying 50 times a second while `bluetoothd` is gone (`OwnGaveUp`). Everything from v52. Wi-Fi kext = v50 | Not tested on hardware yet. The finished kexts' own hooks, run outside the kernel on the real programs: 0.9.3 couldn't read 21 of 21 pages again, 0.9.5 got the program killed 24 of 24 times, 0.9.6 neither | BTLEAdvFixup `faa5f441b4283935ec50bbb83ce2ff41d3e185b59d10a9942d6ea3d3c9e9d57c` (UUID `0CF76EF8-3769-3278-B063-3165413B9F6E`) |
 
 ## December 22 and 23, 2026: Bluetooth dying, and videos the 6s never confirms
 
-**Bluetooth: four separate causes.** The fixes are in BTLEAdvFixup 0.9.5 and pass the host tests (`btleadv_wake`,
-`btleadv_turns`, `btleadv_verify`, `btleadv_legacy`, `btleadv_patterns.py`). They have not run on hardware yet.
+**Bluetooth: four separate causes.** The fixes are in BTLEAdvFixup 0.9.6 and pass the host tests (`btleadv_wake`,
+`btleadv_turns`, `btleadv_verify`, `btleadv_legacy`, `btleadv_patterns.py`). On hardware, 0.9.5 showed that the first
+half of cause 1 is fixed. The second half, and a wake from sleep, have not been tried there yet.
 
 1. *`bluetoothd` crashes.* BlueToolFixup and BTLEAdvFixup patch `bluetoothd`'s pages in memory. The file is compressed on
    the sealed volume and checked in 16 KB blocks, but Intel pages are 4 KB. When macOS drops an unpatched page and reads
@@ -54,7 +56,19 @@ source trees were not kept separately, so only the final tree is committed.
    The first build hooked `VNOP_VERIFY` and would have done nothing: the kernel's callers have that function compiled
    in. The check is now replaced in the file system's table of vnode operations, where all of them look it up.
    On 0.9.3 the crash condition can be made on demand: of 18 pages dropped next to a patched one, 18 could not be
-   read back.
+   read back. On 0.9.5, 66 of 66 were.
+
+   *The second half (0.9.6).* On 0.9.5 the programs were then killed instead ("CODE SIGNING: ... rejecting invalid
+   page"). When a page that was read back is handed over, the kernel (`upl_commit_range`) forgets that it had validated
+   the code signatures of the other pages in the block, and checks each one again when it is next used. A patched page
+   doesn't match its signature. It is marked as tainted, is never checked again, and whoever uses it is killed. After a
+   kill the kernel throws away the page that was being executed, so `bluetoothd` lost one patched page per kill and came
+   back. `BlueTool`'s patched page holds a path, which is data: it stays, and `BlueTool` dies at every start.
+   `bluetoothd` needs `BlueTool` to start the controller, so Bluetooth can't be turned on until a reboot. The crash test
+   did this on December 23, but macOS running short of memory would do the same. Fix: when a patched page is checked
+   again, the kernel gets a copy of its original, and the page is accepted only if that passes and the page is its
+   original plus the known edits. To recover on 0.9.4 or 0.9.5 without a reboot, drop the page's whole 16 KB block from
+   memory (`msync` with `MS_INVALIDATE` on a mapping of the file): it comes back clean.
 2. *After a wake the controller's firmware doesn't load.* A wake brings the controller back empty. IntelBluetoothFirmware
    sends the firmware again while `bluetoothd` waits. The legacy translator still held the advertising sets from before
    the sleep and went on sending its commands, now in between the loader's. The loader takes the first event as the
@@ -70,6 +84,9 @@ source trees were not kept separately, so only the final tree is committed.
 4. *10-second advertising and scanning stalls.* When `bluetoothd` changes its private address while the legacy
    translator has the same command (0x2005) outstanding, one answer goes missing and `bluetoothd` waits 10 s. 2 of 26
    address changes on December 22 did this, both during AirDrop tests. Fix: the translator and `bluetoothd` take turns.
+
+Also fixed in 0.9.6: while `bluetoothd` is gone the translator can't send, but it went on trying every 20 ms (69,243
+failed sends in 24 minutes on December 23). It now stops after five in a row, until the next command arrives.
 
 Open: when `bluetoothd` crashed on December 23, a device was just connecting. The restarted `bluetoothd` sent an HCI
 Reset, and the controller stopped answering altogether, on its control endpoint too. Re-enumerating it over USB did not

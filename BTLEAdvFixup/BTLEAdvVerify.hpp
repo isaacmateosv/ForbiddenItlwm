@@ -13,7 +13,14 @@
 // still decides. A page counts as patched only when it is its original plus the known edits and nothing
 // else; a page that differs in any other way is checked, and rejected, as before.
 //
-// The check is an entry in the file system's table of vnode operations, which is where it is hooked:
+// Passing that check is not enough. When the page that was read back is handed over (upl_commit_range), the
+// kernel forgets that it had validated the code signature of the others in the block, and checks each one
+// again the next time it is used. A patched page fails that: it is marked as tainted and whoever uses it is
+// killed ("CODE SIGNING: ... rejecting invalid page"). A tainted page of code is thrown away after the kill,
+// but BlueTool's patched page is data and stays, so BlueTool dies at every start and Bluetooth can't be
+// turned on until a reboot. That check gets the page's original too, under the same condition.
+//
+// The seal check is an entry in the file system's table of vnode operations, which is where it is hooked:
 // decmpfs calls it from there. VNOP_VERIFY, the function around it, is compiled into its callers, so
 // hooking that one does nothing.
 //
@@ -211,6 +218,14 @@ struct Hook {
 inline bool needsOriginals(const Originals &originals, uint32_t file, const Args &a) {
     return file && a.bytes && a.size && a.blockSize && *a.blockSize && !a.hashes && !a.flags && !a.kind && a.offset >= 0 &&
            originals.changed(file, uint64_t(a.offset), a.bytes, a.size);
+}
+
+// For a signature check: the original of this page, when the page is that original plus known edits and
+// nothing else. nullptr when it isn't, or isn't patched: then the page is checked as it is.
+inline const uint8_t *originalOf(const Originals &originals, uint32_t file, uint64_t offset, const uint8_t *live,
+                                 const Edit *edits, size_t editCount) {
+    const uint8_t *original = originals.find(file, offset);
+    return original && memcmp(live, original, kPage) != 0 && onlyEdits(original, live, edits, editCount) ? original : nullptr;
 }
 
 // Makes the check block by block, on a copy with the originals in place of the patched pages. Returns 0

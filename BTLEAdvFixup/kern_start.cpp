@@ -42,8 +42,10 @@ static bool patchEnabled(const BTLEAdv::Patch &patch) {
            (!patch.dongleOnly || patchDongleFailed);
 }
 
-// The seal check (BTLEAdvVerify.hpp). originals: the pages this kext and BlueToolFixup patch, before they
-// did. edits: what they change. verifyLock guards verifyScratch, one block for the copy that is checked.
+// The seal and signature checks (BTLEAdvVerify.hpp). originals: the pages this kext and BlueToolFixup patch,
+// before they did. edits: what they change. verifyLock guards verifyScratch, one block for the copy whose
+// seal is checked, and pageLock guards pageScratch, one page for the copy whose signature is checked. Two
+// locks, because a seal check can wait for the disk and a signature check runs inside a page fault.
 namespace Verify = BTLEAdv::Verify;
 static Verify::Hook seal {};
 static Verify::Originals originals {};
@@ -52,6 +54,9 @@ static size_t editCount {};
 static IOLock *verifyLock {};
 static uint8_t verifyScratch[Verify::kMaxBlock] {};
 static uint32_t verifyFixed {}, verifyRefused {};
+static IOLock *pageLock {};
+static uint8_t pageScratch[Verify::kPage] {};
+static uint32_t signFixed {}, signRefused {};
 
 // Not inlined: the path buffer must not stay on the stack below the kernel's own checks.
 static __attribute__((noinline)) uint32_t patchedFile(vnode_t vp) {
@@ -86,14 +91,27 @@ static int patched_vnop_verify(Verify::Args *args) {
 static void patched_cs_validate_page(vnode_t vp, memory_object_t pager, memory_object_offset_t page_offset,
                                      const void *data, int *validated_p, int *tainted_p, int *nx_p) {
     const uint32_t file = patchedFile(vp);
-    // Before anything is patched. BlueToolFixup hooks the same function: whichever of the two runs
-    // first, neither has changed the page yet here.
+    const uint8_t *original = nullptr;
+    // A page fresh from the file hasn't been changed by anyone yet, whichever of this and BlueToolFixup's
+    // hook of the same function runs first. A page that is checked again may be patched already.
     if (file && seal.table && data) {
+        const auto *page = static_cast<const uint8_t *>(data);
         seal.see(file, vp, patched_vnop_verify);
-        if (Verify::willBeEdited(static_cast<const uint8_t *>(data), edits, editCount))
-            originals.record(file, page_offset, static_cast<const uint8_t *>(data));
+        original = Verify::originalOf(originals, file, page_offset, page, edits, editCount);
+        if (!original && Verify::willBeEdited(page, edits, editCount))
+            originals.record(file, page_offset, page);
     }
-    FunctionCast(patched_cs_validate_page, orig_cs_validate)(vp, pager, page_offset, data, validated_p, tainted_p, nx_p);
+    if (LIKELY(!original)) {
+        FunctionCast(patched_cs_validate_page, orig_cs_validate)(vp, pager, page_offset, data, validated_p, tainted_p, nx_p);
+    } else {
+        // The kernel still decides, on the original. A copy of it, thrown away afterwards: BlueToolFixup
+        // patches whatever page it's given. The real one stays as it is, patched.
+        IOLockLock(pageLock);
+        lilu_os_memcpy(pageScratch, original, sizeof(pageScratch));
+        FunctionCast(patched_cs_validate_page, orig_cs_validate)(vp, pager, page_offset, pageScratch, validated_p, tainted_p, nx_p);
+        IOLockUnlock(pageLock);
+        bumpCounter(*validated_p && !*tainted_p ? signFixed : signRefused);
+    }
     if (LIKELY(file != Verify::kBluetoothd))
         return;
     // Each set only matches its own bluetoothd build; on any other build nothing changes.
@@ -362,7 +380,8 @@ static void publishStats() {
     setNumber(d, "IoAsync", ioAsync); setNumber(d, "IoSync", ioSync); setNumber(d, "IoWrapped", ioWrapped);
     setNumber(d, "PoolEmpty", poolEmpty); setNumber(d, "EventsMatched", eventsMatched); setNumber(d, "EventsChanged", eventsChanged);
     setNumber(d, "ReplacedSync", replacedSync); setNumber(d, "ReplacedAsync", replacedAsync);
-    setNumber(d, "OwnUsbFail", ownUsbFail); setNumber(d, "WaitedForOwn", waitedForOwn); setNumber(d, "PrepareFail", prepareFail);
+    // OwnGaveUp: how often our own commands stopped after failing on USB, until bluetoothd's next one.
+    setNumber(d, "OwnUsbFail", ownUsbFail); setNumber(d, "OwnGaveUp", s.gaveUp); setNumber(d, "WaitedForOwn", waitedForOwn); setNumber(d, "PrepareFail", prepareFail);
     setNumber(d, "RoutedPipeSync", routedPipeSync); setNumber(d, "HaveTemplate", legacyHaveTemplate);
     setNumber(d, "EventPipeKnown", interruptPipe != nullptr);
     // Waits for our own command's answer in 1 ms sleeps, and how often one ran out (HostOverlap).
@@ -373,8 +392,10 @@ static void publishStats() {
     setNumber(d, "Controllers", s.controllers); setNumber(d, "SetsLeft", s.setsLeft);
     // SealHook: 0 for an unknown kernel or switched off, 1 while waiting for bluetoothd, 2 in place.
     // SealFixed: checks of the two programs that would have failed. SealRefused: failed for another reason.
+    // SignFixed, SignRefused: the same for the signature checks of patched pages that follow.
     setNumber(d, "SealHook", seal.table ? 1 + seal.installed : 0); setNumber(d, "SealPages", originals.count); setNumber(d, "SealDropped", originals.dropped);
     setNumber(d, "SealFixed", verifyFixed); setNumber(d, "SealRefused", verifyRefused);
+    setNumber(d, "SignFixed", signFixed); setNumber(d, "SignRefused", signRefused);
     setNumber(d, "DongleFailedPatched", dongleFailedPatched);
     IORegistryEntry::getRegistryRoot()->setProperty("BTLEAdvLegacy", d);
     d->release();
@@ -837,12 +858,14 @@ PluginConfiguration ADDPR(config) {
             edits[editCount++] = edit;
 #if !defined(BTLEADV_SEQUOIA) && !defined(BTLEADV_SONOMA)
         // Tahoe only: the seal check was only looked at in that kernel.
-        if (!checkKernelArgument("-btlenosealfix"))
+        if (!checkKernelArgument("-btlenosealfix")) {
             verifyLock = IOLockAlloc();
+            pageLock = IOLockAlloc();
+        }
 #endif
         lilu.onPatcherLoadForce([](void *, KernelPatcher &patcher) {
             // First, so that no page is patched before its original can be kept.
-            if (verifyLock) {
+            if (verifyLock && pageLock) {
                 const auto code = patcher.solveSymbol(KernelPatcher::KernelID, "_VNOP_VERIFY");
                 const auto description = patcher.solveSymbol(KernelPatcher::KernelID, "_vnop_verify_desc");
                 patcher.clearError();

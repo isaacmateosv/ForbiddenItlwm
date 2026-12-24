@@ -322,6 +322,61 @@ int main() {
         t.tick(50200);
         assert(t.inflight && t.st.stuck == 0);
     }
+    // A send that fails on USB is tried again. When bluetoothd is gone they all fail, so after a few in a row
+    // ours wait for the next command. Two sets are on: a rotation is due every 250 ms all along.
+    {
+        static Core f;
+        f.init();
+        uint8_t o[kMaxCommand]; bool rep = false;
+        uint64_t now = 1000;
+        unsigned sent = 0, failed = 0;
+        for (unsigned i = 0; i < 2; ++i) { f.sets[i].used = f.sets[i].enabled = f.sets[i].haveParams = true; f.sets[i].handle = uint8_t(i); }
+        f.dirty = true;
+        const auto answer = [&](uint16_t op) { Bytes e = complete(op, {0}); bool m = false; f.onEvent(e.data(), e.size(), m); assert(m); };
+        // The 20 ms timer for a while. works() says whether a send goes through; it is then answered at once.
+        const auto run = [&](uint64_t ms, auto works) {
+            for (const uint64_t end = now + ms; now < end; now += 20) {
+                f.tick(now);
+                while (f.wantsWork() && f.nextOwn(o)) {
+                    if (!works()) { ++failed; f.ownSendFailed(); break; }
+                    ++sent; answer(rd16(o));
+                }
+            }
+        };
+        const auto up = [] { return true; };
+        const auto down = [] { return false; };
+        run(3000, up);
+        assert(sent > 20 && f.st.enableOk > 5 && f.st.rotations > 5 && !failed);
+        // Ten minutes without bluetoothd.
+        run(600000, down);
+        assert(failed == kMaxSendFailures && f.st.gaveUp == 1 && !f.wantsWork() && !f.nextOwn(o) && f.fifoCount == 0);
+        // It's back, with a command that says nothing about advertising: ours go on once that is answered.
+        const Bytes readAddress = {0x09, 0x10, 0};
+        unsigned was = f.st.enableOk, sends = sent;
+        f.onHostCommand(readAddress.data(), readAddress.size(), o, rep);
+        run(100, up);
+        assert(sent == sends);
+        answer(0x1009);
+        run(3000, up);
+        assert(f.st.enableOk > was + 5 && failed == kMaxSendFailures && f.st.gaveUp == 1);
+        // Still gone: the same few tries again, once for each command that comes.
+        for (unsigned i = 2; i < 5; ++i) {
+            f.onHostCommand(readAddress.data(), readAddress.size(), o, rep);
+            answer(0x1009);
+            run(60000, down);
+            assert(failed == i * kMaxSendFailures && f.st.gaveUp == i);
+        }
+        f.onHostCommand(readAddress.data(), readAddress.size(), o, rep);
+        answer(0x1009);
+        // Failures that pass by themselves never add up: one short of the limit, then one that works.
+        was = f.st.gaveUp; sends = sent;
+        unsigned n = 0;
+        run(60000, [&n] { return ++n % kMaxSendFailures == 0; });
+        assert(f.st.gaveUp == was && sent > sends + 100);
+        was = f.st.enableOk;
+        run(3000, up);
+        assert(f.st.enableOk > was + 5);
+    }
     puts("btleadv_legacy: ok");
     return 0;
 }

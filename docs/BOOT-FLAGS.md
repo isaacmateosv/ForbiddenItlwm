@@ -76,7 +76,7 @@ Not needed for AirDrop. Listed so you know what they do if you find them in a gu
 | `-itlawdldatacopy` | Publishes `ItlwmAWDLDataCopyAttempts`/`Success`, a receive-copy probe from the bring-up. Diagnostic only |
 | `-itlawdlpoolprobe` | Probes the `awdl0` packet pools once at start and publishes the result. Diagnostic only |
 | `-btlenoscan` | BTLEAdvFixup: advertising fixes only, without the scanning changes. For comparison |
-| `-btlenosealfix` | BTLEAdvFixup 0.9.4: turns off the fix that stops `bluetoothd` and `BlueTool` from crashing when macOS re-reads a page next to a patched one. For comparison |
+| `-btlenosealfix` | BTLEAdvFixup 0.9.4 and later: turns off the fix that stops `bluetoothd` and `BlueTool` from crashing, or being killed, after macOS re-reads a page next to a patched one. For comparison |
 | `-btlekeepdonglefailed` | BTLEAdvFixup 0.9.4, with `-btleadvlegacy` on 26.7.3: keeps macOS's behaviour of ignoring the USB Bluetooth controller until a reboot after one failed start |
 | `-btleadvdbg`, `-btleadvbeta` | Lilu's standard debug and beta switches for BTLEAdvFixup |
 | `itlwm_he=1` | Wi-Fi 6 (802.11ax), from the upstream driver. Not tested here. One tester ran all their AirDrop tests with it without problems (#58); on another's AX201, Wi-Fi dropped as soon as an AirDrop started, and AirDrop worked once it was removed (#83). Leave it off if you use AirDrop |

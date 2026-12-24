@@ -1,4 +1,4 @@
-// Host tests for the seal check of bluetoothd and BlueTool (BTLEAdvVerify.hpp).
+// Host tests for the seal and signature checks of bluetoothd and BlueTool (BTLEAdvVerify.hpp).
 // With arguments, also runs against copies of the sealed programs: a plain read of the installed files
 // can return the patched pages, so they must be the decompressed originals. bluetoothd first, then BlueTool.
 #include <BTLEAdvPatches.hpp>
@@ -58,9 +58,12 @@ struct Kext {
     std::vector<Edit> edits = allEdits();
     std::unique_ptr<Originals> originals {new Originals()};
     Hook hook {nullptr, &description.entry, kTable, 0, {}};
-    unsigned fixed = 0, refused = 0;
+    unsigned fixed = 0, refused = 0, signFixed = 0, signRefused = 0;
 };
 static Kext *kext;
+static bool oursFirst = true;                        // which of the two kexts' hooks of cs_validate_page runs first
+enum Fix { kNone, kSealOnly, kBoth };                // kSealOnly: 0.9.4 and 0.9.5
+static constexpr int kKilled = 9;                    // SIGKILL: a page that doesn't match its signature was used
 static int hooked(Args *a) {
     const uint32_t file = kext->hook.file(a->vnode);
     if (!needsOriginals(*kext->originals, file, *a)) return kext->hook.original(a);
@@ -76,13 +79,13 @@ static int hooked(Args *a) {
 struct Program {
     const Bytes sealed;
     Bytes cache;
-    std::vector<bool> resident, validated;           // a whole block is read in, each page is validated when it's used
+    std::vector<bool> resident, validated, tainted;  // a whole block is read in, each page is validated when it's used
     Vnode vnode {};
     const uint32_t file;
-    const bool withFix;
+    const Fix fix;
     unsigned patchedPages = 0;
-    Program(Bytes bytes, uint32_t which, Op *table, bool fix = true)
-        : sealed(std::move(bytes)), cache(sealed.size()), resident(sealed.size() / kPage), validated(resident), file(which), withFix(fix) {
+    Program(Bytes bytes, uint32_t which, Op *table, Fix f = kBoth)
+        : sealed(std::move(bytes)), cache(sealed.size()), resident(sealed.size() / kPage), validated(resident), tainted(resident), file(which), fix(f) {
         vnode.operations = table; vnode.sealed = &sealed;
     }
     int check(size_t offset, const uint8_t *bytes, size_t size) {     // as decmpfs calls it
@@ -92,22 +95,51 @@ struct Program {
         assert(block == kBlock);
         return error;
     }
-    void validate(size_t page) {                     // both kexts' hooks of cs_validate_page
-        uint8_t *bytes = cache.data() + page * kPage;
-        if (withFix) {
-            kext->hook.see(file, &vnode, hooked);
-            if (willBeEdited(bytes, kext->edits.data(), kext->edits.size())) kext->originals->record(file, page * kPage, bytes);
-        }
-        bool any = false;
-        for (const auto &e : kext->edits) any |= apply(bytes, e);
-        patchedPages += any;
+    // cs_validate_page. True when the bytes aren't the signed ones. Both kexts hook it, let the kernel check
+    // first, and then patch the page they were given.
+    bool validate(size_t page) {
+        uint8_t *live = cache.data() + page * kPage;
+        const Bytes before(live, live + kPage);
+        const uint8_t *original = nullptr;
+        const auto kernel = [&](uint8_t *bytes) { return memcmp(bytes, &sealed[page * kPage], kPage) != 0; };
+        const auto blueToolFixup = [&](uint8_t *bytes, auto next) {
+            const bool bad = next(bytes);
+            for (const auto &e : kBlueToolFixup) apply(bytes, e);
+            return bad;
+        };
+        const auto ours = [&](uint8_t *bytes, auto next) {
+            const auto &edits = kext->edits;
+            bool bad;
+            if (fix != kNone) {
+                kext->hook.see(file, &vnode, hooked);
+                if (fix == kBoth) original = originalOf(*kext->originals, file, page * kPage, bytes, edits.data(), edits.size());
+                if (!original && willBeEdited(bytes, edits.data(), edits.size())) kext->originals->record(file, page * kPage, bytes);
+            }
+            if (!original) {
+                bad = next(bytes);
+            } else {
+                static uint8_t scratch[kPage];
+                memcpy(scratch, original, kPage);
+                bad = next(scratch);
+                ++(bad ? kext->signRefused : kext->signFixed);
+            }
+            for (const auto &e : edits) apply(bytes, e);
+            return bad;
+        };
+        const bool bad = oursFirst ? ours(live, [&](uint8_t *b) { return blueToolFixup(b, kernel); })
+                                   : blueToolFixup(live, [&](uint8_t *b) { return ours(b, kernel); });
+        const bool changed = memcmp(before.data(), live, kPage) != 0;
+        assert(!original || !changed);               // checked again: it stays exactly as it was
+        patchedPages += changed;
+        return bad;
     }
-    int touch(size_t page) {                         // a page fault. An error here is the SIGBUS
+    // A page fault. An error here is the SIGBUS, and kKilled the SIGKILL. A page once found bad stays so.
+    int touch(size_t page) {
         if (!resident[page]) if (const int error = readIn(page)) return error;
-        if (!validated[page]) { validate(page); validated[page] = true; }
-        return 0;
+        if (!validated[page] && !tainted[page]) { tainted[page] = validate(page); validated[page] = true; }
+        return tainted[page] ? kKilled : 0;
     }
-    void drop(size_t page) { resident[page] = validated[page] = false; }
+    void drop(size_t page) { resident[page] = validated[page] = tainted[page] = false; }
     int readIn(size_t page) {
         const size_t first = page * kPage / kBlock * kBlock, last = std::min(first + kBlock, cache.size());
         std::vector<size_t> absent;
@@ -118,6 +150,8 @@ struct Program {
         assert(memcmp(before.data(), &cache[first], last - first) == 0);   // live pages are never written
         if (error) return error;
         for (size_t p : absent) resident[p] = true;
+        // upl_commit_range: every page of the block has to be validated again when it's next used.
+        for (size_t at = first; at < last; at += kPage) if (!tainted[at / kPage]) validated[at / kPage] = false;
         return 0;
     }
     int touchAll() { for (size_t p = 0; p < resident.size(); ++p) if (const int e = touch(p)) return e; return 0; }
@@ -155,7 +189,7 @@ static void readBack() {
     // Without the fix: the page beside a patched one can't be read again, and the volume is reported.
     fresh();
     auto plain = table();
-    Program before(sample(), kBluetoothd, plain.data(), false);
+    Program before(sample(), kBluetoothd, plain.data(), kNone);
     assert(before.touchAll() == 0 && before.patchedPages == 5 && reports == 0);
     before.drop(1);
     assert(before.touch(1) == kMismatch && reports == 1);
@@ -175,6 +209,57 @@ static void readBack() {
     std::mt19937 g(5);
     for (unsigned i = 0; i < 20000; ++i) { const size_t page = g() % p.resident.size(); if (g() & 1) p.drop(page); else assert(p.touch(page) == 0); }
     assert(reports == 0 && kext->refused == 0 && kext->fixed > 100 && kext->originals->count == 5);
+    assert(kext->signRefused == 0 && kext->signFixed > 100);
+}
+
+// Once a page is read back, the others in its block are checked against the signature again when they're used.
+static void signatures() {
+    // Without that part of the fix, as in 0.9.5: the page beside the patched one comes back, and then the
+    // patched one kills whoever uses it. Every time, for a page that stays in memory: BlueTool never starts again.
+    fresh();
+    auto old = table();
+    Program before(sample(), kBlueTool, old.data(), kSealOnly);
+    assert(before.touchAll() == 0);
+    before.drop(1);
+    assert(before.touch(1) == 0 && kext->fixed == 1 && reports == 0);
+    for (int start = 0; start < 3; ++start) assert(before.touch(0) == kKilled);
+    assert(before.touch(1) == 0 && before.touch(5) == 0);      // the pages that aren't patched, or not in that block
+    // With it: accepted, still patched, and the original that is kept hasn't changed.
+    fresh();
+    auto operations = table();
+    Program p(sample(), kBluetoothd, operations.data());
+    assert(p.touchAll() == 0 && kext->signFixed == 0);         // the first time it is the page itself that is checked
+    const Bytes patched = p.cache;
+    const auto again = [&](size_t page) { p.validated[page] = p.tainted[page] = false; return p.touch(page); };
+    p.drop(1);
+    assert(p.touch(1) == 0 && !p.validated[0] && p.touch(0) == 0 && p.touch(0) == 0 && kext->signFixed == 1);
+    p.drop(4);                                                 // two patched pages in this block
+    assert(p.touch(4) == 0 && p.touch(5) == 0 && p.touch(7) == 0 && kext->signFixed == 3 && p.cache == patched);
+    assert(memcmp(kext->originals->find(kBluetoothd, 0), &p.sealed[0], kPage) == 0);
+    // Anything else in a patched page is refused as before: next to the edit, inside it, or another edit's
+    // bytes where the original has no such edit...
+    for (size_t at : {size_t(0), size_t(0x0d1d), size_t(0x0d1e), size_t(0x0d1e + 6), size_t(0x0d1e + 7), size_t(kPage - 1)}) {
+        p.cache[at] ^= 1; assert(again(0) == kKilled); p.cache[at] ^= 1; assert(again(0) == 0);
+    }
+    memcpy(&p.cache[0x200], btfNops, sizeof(btfNops));
+    assert(again(0) == kKilled);
+    p.cache = patched;
+    // ...and so is a change in a page that isn't patched, or a patched page's bytes at another place.
+    p.cache[kPage + 7] ^= 1; assert(again(1) == kKilled);
+    memcpy(&p.cache[kPage], &patched[0], kPage); assert(again(1) == kKilled);
+    p.cache = patched;
+    assert(again(1) == 0 && again(0) == 0 && kext->signRefused == 0);
+    // An original that isn't what was signed: the kernel still decides, and refuses it.
+    fresh();
+    auto lateTable = table();
+    Program late(sample(), kBluetoothd, lateTable.data());
+    Bytes damaged(late.sealed.begin(), late.sealed.begin() + long(kPage));
+    damaged[0x100] ^= 1;
+    kext->originals->record(kBluetoothd, 0, damaged.data());
+    for (const auto &e : kext->edits) apply(damaged.data(), e);
+    memcpy(late.cache.data(), damaged.data(), kPage);
+    late.resident[0] = true;
+    assert(late.touch(0) == kKilled && kext->signRefused == 1 && kext->signFixed == 0);
 }
 
 static void refusals() {
@@ -208,7 +293,7 @@ static void refusals() {
     assert(p.check(0, other.data(), kBlock) == 0 && whole(0, kBlock) == kMismatch);
     p.vnode.sealed = &p.sealed;
     // Other vnodes, size queries and calls that involve hashes, flags or a kind go straight through.
-    Program stranger(sample(), kBluetoothd, operations.data(), false);
+    Program stranger(sample(), kBluetoothd, operations.data(), kNone);
     stranger.cache = p.cache;
     unsigned fixed = kext->fixed;
     assert(stranger.check(0, stranger.cache.data(), kBlock) == kMismatch);
@@ -227,7 +312,7 @@ static void refusals() {
     // A page patched without its original being kept fails as it always did.
     fresh();
     auto lateTable = table();
-    Program late(sample(), kBluetoothd, lateTable.data(), false);
+    Program late(sample(), kBluetoothd, lateTable.data(), kNone);
     assert(late.touchAll() == 0);
     kext->hook.see(kBluetoothd, &late.vnode, hooked);
     assert(late.check(0, late.cache.data(), kBlock) == kMismatch && kext->fixed == 0);
@@ -283,7 +368,7 @@ static void installing() {
         fresh();
         auto operations = table();
         const Bytes file = noise(kBlock, round);
-        Program p(file, kBluetoothd, operations.data(), false);
+        Program p(file, kBluetoothd, operations.data(), kNone);
         std::vector<std::thread> threads;
         for (unsigned i = 0; i < 4; ++i) threads.emplace_back([&] {
             kext->hook.see(kBluetoothd, &p.vnode, hooked);
@@ -371,7 +456,8 @@ static Bytes load(const char *path) {
     file.resize((file.size() + kBlock - 1) / kBlock * kBlock);
     return file;
 }
-// Every page beside a patched one is dropped and read again, first without the fix, then with it.
+// Every page beside a patched one is dropped and read again, and then the patched one is used: without any
+// fix, with the one for the seal alone, and with both.
 static void sealedFile(const char *path, uint32_t which) {
     const Bytes file = load(path);
     // Only the x86_64 slice is ever validated on an Intel Mac.
@@ -379,30 +465,45 @@ static void sealedFile(const char *path, uint32_t which) {
     const auto big = [&](size_t at) { return size_t(file[at]) << 24 | size_t(file[at + 1]) << 16 | size_t(file[at + 2]) << 8 | file[at + 3]; };
     for (size_t i = 0; i < big(4); ++i) if (big(8 + 20 * i) == 0x1000007) { from = big(16 + 20 * i); to = from + big(20 + 20 * i); }
     assert(to > from);
-    unsigned pages[2] {}, failed[2] {}, tried[2] {};
-    for (const bool fix : {false, true}) {
+    unsigned pages[3] {}, tried[3] {}, failed[3] {}, killed[3] {};
+    Kext *const kept = kext;                         // the originals of both programs, for main()
+    for (const Fix fix : {kNone, kSealOnly, kBoth}) {
+        std::unique_ptr<Kext> alone(fix == kBoth ? nullptr : new Kext());
+        kext = alone ? alone.get() : kept;
+        const unsigned already = kext->originals->count;
         auto operations = table();
         Program p(file, which, operations.data(), fix);
         reports = 0;
-        const unsigned kept = kext->originals->count;
         for (size_t page = from / kPage; page < (to + kPage - 1) / kPage; ++page) assert(p.touch(page) == 0);
+        pages[fix] = p.patchedPages;
         for (size_t page = from / kPage; page < (to + kPage - 1) / kPage; ++page) {
             if (memcmp(&p.cache[page * kPage], &p.sealed[page * kPage], kPage) == 0) continue;
-            for (size_t beside : p.neighbours(page)) { ++tried[fix]; p.drop(beside); if (p.touch(beside)) { ++failed[fix]; memcpy(&p.cache[beside * kPage], &p.sealed[beside * kPage], kPage); p.resident[beside] = p.validated[beside] = true; } }
+            for (size_t beside : p.neighbours(page)) {
+                ++tried[fix];
+                p.drop(beside);
+                if (p.touch(beside)) { ++failed[fix]; memcpy(&p.cache[beside * kPage], &p.sealed[beside * kPage], kPage); p.resident[beside] = p.validated[beside] = true; }
+                else if (p.touch(page)) { ++killed[fix]; p.drop(page); assert(p.touch(page) == 0); }
+            }
         }
-        pages[fix] = p.patchedPages;
-        if (fix) assert(kext->originals->count - kept == p.patchedPages && kext->originals->dropped == 0 && reports == 0);
+        if (fix == kBoth) assert(kext->originals->count - already == p.patchedPages && kext->originals->dropped == 0 && reports == 0);
     }
-    printf("%s: %u pages patched; read again beside them: %u of %u fail without the fix, %u of %u with it\n", path, pages[1], failed[0], tried[0], failed[1], tried[1]);
-    assert(pages[0] == pages[1] && tried[0] && failed[0] == tried[0] && tried[1] == tried[0] && failed[1] == 0);
+    kext = kept;
+    printf("%s: %u pages patched, %u beside them read again\n", path, pages[kBoth], tried[kBoth]);
+    printf("  without the fix %u can't be read; with the seal fix alone %u kill afterwards; with both %u and %u\n", failed[kNone], killed[kSealOnly], failed[kBoth], killed[kBoth]);
+    assert(pages[kNone] == pages[kBoth] && pages[kSealOnly] == pages[kBoth] && tried[kNone] && tried[kSealOnly] == tried[kNone] && tried[kBoth] == tried[kNone]);
+    assert(failed[kNone] == tried[kNone] && !failed[kSealOnly] && killed[kSealOnly] == tried[kNone] && !failed[kBoth] && !killed[kBoth]);
 }
 
 int main(int argc, char **argv) {
     kernelCode();
-    readBack();
-    refusals();
-    bothPrograms();
-    installing();
+    for (const bool first : {false, true}) {
+        oursFirst = first;
+        readBack();
+        signatures();
+        refusals();
+        bothPrograms();
+        installing();
+    }
     printf("seal check: made-up programs passed\n");
     fresh();
     for (int i = 1; i < argc && i < int(kFiles); ++i) { kext->hook.installed = 0; kext->hook.original = nullptr; sealedFile(argv[i], uint32_t(i)); }
