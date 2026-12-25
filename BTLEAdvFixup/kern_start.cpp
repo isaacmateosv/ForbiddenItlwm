@@ -35,11 +35,14 @@ static bool patchExtendedConnection {true};
 // Keep looking for the controller after a failed start. Legacy mode only: not tried on other controllers.
 static bool patchDongleFailed {};
 static uint32_t dongleFailedPatched {};
+// Start bluetoothd again when the controller it has open is gone, as after a wake. Legacy mode only, too.
+static bool patchRemoved {};
+static uint32_t removedPatched {};
 static uint32_t bumpCounter(uint32_t &counter) { return __atomic_add_fetch(&counter, 1, __ATOMIC_RELAXED); }
 
 static bool patchEnabled(const BTLEAdv::Patch &patch) {
     return (!patch.scanningOnly || patchScanning) && (!patch.connectionOnly || patchExtendedConnection) &&
-           (!patch.dongleOnly || patchDongleFailed);
+           (!patch.dongleOnly || patchDongleFailed) && (!patch.removedOnly || patchRemoved);
 }
 
 // The seal and signature checks (BTLEAdvVerify.hpp). originals: the pages this kext and BlueToolFixup patch,
@@ -115,10 +118,15 @@ static void patched_cs_validate_page(vnode_t vp, memory_object_t pager, memory_o
     if (LIKELY(file != Verify::kBluetoothd))
         return;
     // Each set only matches its own bluetoothd build; on any other build nothing changes.
-    for (const auto &patch : BTLEAdv::kPatches)
-        if (patchEnabled(patch) && KernelPatcher::findAndReplace(const_cast<void *>(data), PAGE_SIZE, patch.find, patch.size,
-                                                                 patch.replace, patch.size) && patch.dongleOnly)
+    for (const auto &patch : BTLEAdv::kPatches) {
+        if (!patchEnabled(patch) || !KernelPatcher::findAndReplace(const_cast<void *>(data), PAGE_SIZE, patch.find, patch.size,
+                                                                   patch.replace, patch.size))
+            continue;
+        if (patch.dongleOnly)
             bumpCounter(dongleFailedPatched);
+        if (patch.removedOnly)
+            bumpCounter(removedPatched);
+    }
 }
 
 // bluetoothd talks to the controller over USB control requests. Commands it doesn't send in
@@ -396,7 +404,8 @@ static void publishStats() {
     setNumber(d, "SealHook", seal.table ? 1 + seal.installed : 0); setNumber(d, "SealPages", originals.count); setNumber(d, "SealDropped", originals.dropped);
     setNumber(d, "SealFixed", verifyFixed); setNumber(d, "SealRefused", verifyRefused);
     setNumber(d, "SignFixed", signFixed); setNumber(d, "SignRefused", signRefused);
-    setNumber(d, "DongleFailedPatched", dongleFailedPatched);
+    // How often a page with these two patches was read in and patched: 0 when it's off or an unknown bluetoothd.
+    setNumber(d, "DongleFailedPatched", dongleFailedPatched); setNumber(d, "RemovedPatched", removedPatched);
     IORegistryEntry::getRegistryRoot()->setProperty("BTLEAdvLegacy", d);
     d->release();
 }
@@ -852,6 +861,7 @@ PluginConfiguration ADDPR(config) {
         patchScanning = !legacyMode && !checkKernelArgument("-btlenoscan");
         patchExtendedConnection = !legacyMode;
         patchDongleFailed = legacyMode && !checkKernelArgument("-btlekeepdonglefailed");
+        patchRemoved = legacyMode && !checkKernelArgument("-btlenorestart");
         for (const auto &patch : BTLEAdv::kPatches)
             if (patchEnabled(patch)) edits[editCount++] = {patch.find, patch.replace, patch.size};
         for (const auto &edit : Verify::kBlueToolFixup)

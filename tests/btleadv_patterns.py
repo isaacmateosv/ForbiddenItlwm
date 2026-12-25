@@ -61,7 +61,7 @@ if args.set=='2672':
     raise SystemExit
 # With the kext loaded, a read can return pages it already patched, from the page cache.
 # Put those back so the rest of this check always sees the original bytes.
-for name in ('advertising','scanning','randomAddress','extendedConnection')+(('dongleFailed',) if suffix=='2673' else ()):
+for name in ('advertising','scanning','randomAddress','extendedConnection')+(('dongleFailed','removed') if suffix=='2673' else ()):
     find,replace=table(name+'Find'),table(name+'Replace')
     if binary.count(find)==0 and binary.count(replace)==1:
         binary=binary.replace(replace,find)
@@ -104,6 +104,17 @@ if suffix=='2673':
     assert offset//4096==(offset+len(find)-1)//4096,'pattern crosses a page'
     assert len(find)==len(replace) and find[:8]==replace[:8] and find[11:]==replace[11:] and binary.count(replace)==0
     assert find[8:11]==bytes.fromhex('0f95c3') and replace[8:11]==bytes.fromhex('b30190')
+    # What happens when the open controller is gone: only "movq $0, open(%rip)" becomes _exit(1). The comparison
+    # before it has to be with that same variable. tests/btleadv_removed.cpp runs this code.
+    find,replace=table('removedFind'),table('removedReplace')
+    if binary.count(find)!=1:
+        raise SystemExit('removed pattern matches %d times'%binary.count(find))
+    offset=binary.index(find)
+    assert offset//4096==(offset+len(find)-1)//4096,'pattern crosses a page'
+    assert len(find)==len(replace) and find[:23]==replace[:23] and find[34:]==replace[34:] and binary.count(replace)==0
+    assert find[:3]==bytes.fromhex('483b1d') and find[23:26]==bytes.fromhex('48c705') and find[30:34]==bytes(4)
+    assert 7+int.from_bytes(find[3:7],'little')==34+int.from_bytes(find[26:30],'little')
+    assert replace[23:34]==bytes.fromhex('31ffffc7b8010000020f05')
 if args.target=='tahoe':
     # The other Tahoe set must match nothing here, or it could patch the wrong place.
     for name in ('advertising','scanning','randomAddress','extendedConnection'):

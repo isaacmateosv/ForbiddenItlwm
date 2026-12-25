@@ -7,7 +7,7 @@ import tempfile
 
 root = Path(__file__).resolve().parents[1]
 with tempfile.TemporaryDirectory(prefix="forbiddenitlwm-tests-") as directory:
-    for name in ("awdl_requested_configuration", "awdl_protocol", "awdl_frame_builder", "awdl_sync_prefix", "awdl_local_schedule", "awdl_probe_policy", "awdl_data_payload", "awdl_data_frame", "awdl_observation", "awdl_regulatory", "awdl_tx_burst", "awdl_peer_schedule", "awdl_build_guard", "btleadv_hci", "eapol_key_length", "ptk_derive", "wcl_transition", "counted_copy", "scan_cursor", "iwm_lar_gate", "iwm_awdl_mac", "btleadv_legacy", "btleadv_turns", "btleadv_wake", "btleadv_verify"):
+    for name in ("awdl_requested_configuration", "awdl_protocol", "awdl_frame_builder", "awdl_sync_prefix", "awdl_local_schedule", "awdl_probe_policy", "awdl_data_payload", "awdl_data_frame", "awdl_observation", "awdl_regulatory", "awdl_tx_burst", "awdl_peer_schedule", "awdl_build_guard", "btleadv_hci", "eapol_key_length", "ptk_derive", "wcl_transition", "counted_copy", "scan_cursor", "iwm_lar_gate", "iwm_awdl_mac", "btleadv_legacy", "btleadv_turns", "btleadv_wake", "btleadv_removed", "btleadv_verify"):
         output = Path(directory) / name
         subprocess.run([
             "xcrun", "clang++", "-std=c++14",
@@ -15,7 +15,9 @@ with tempfile.TemporaryDirectory(prefix="forbiddenitlwm-tests-") as directory:
             "-fsanitize=address,undefined", str(root / "tests" / (name + ".cpp")),
             "-o", str(output),
         ], check=True)
-        subprocess.run([str(output)], check=True)
+        # Given an unpatched 26.7.3 bluetoothd, this one runs bluetoothd's own code.
+        real = os.environ.get("FORBIDDEN_2673_BLUETOOTHD") if name == "btleadv_removed" else None
+        subprocess.run([str(output)] + ([real] if real else []), check=True)
     # The build check again, as the Sonoma kext compiles it.
     output = Path(directory) / "awdl_build_guard_sonoma"
     subprocess.run(["xcrun", "clang++", "-std=c++14", "-D__MAC_14_4=140400", "-D__IO80211_TARGET=140400",

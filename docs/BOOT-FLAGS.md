@@ -78,6 +78,7 @@ Not needed for AirDrop. Listed so you know what they do if you find them in a gu
 | `-btlenoscan` | BTLEAdvFixup: advertising fixes only, without the scanning changes. For comparison |
 | `-btlenosealfix` | BTLEAdvFixup 0.9.4 and later: turns off the fix that stops `bluetoothd` and `BlueTool` from crashing, or being killed, after macOS re-reads a page next to a patched one. For comparison |
 | `-btlekeepdonglefailed` | BTLEAdvFixup 0.9.4, with `-btleadvlegacy` on 26.7.3: keeps macOS's behaviour of ignoring the USB Bluetooth controller until a reboot after one failed start |
+| `-btlenorestart` | BTLEAdvFixup 0.9.7, with `-btleadvlegacy` on 26.7.3: keeps macOS's behaviour when the Bluetooth controller disappears while it is in use, as it does at every wake on PCs that cut its power in sleep. `bluetoothd` then only starts again if it gets a USB error. After some wakes it doesn't, and goes on without a controller. For comparison |
 | `-btleadvdbg`, `-btleadvbeta` | Lilu's standard debug and beta switches for BTLEAdvFixup |
 | `itlwm_he=1` | Wi-Fi 6 (802.11ax), from the upstream driver. Not tested here. One tester ran all their AirDrop tests with it without problems (#58); on another's AX201, Wi-Fi dropped as soon as an AirDrop started, and AirDrop worked once it was removed (#83). Leave it off if you use AirDrop |
 | `-novht`, `-noht40` | Upstream: no 802.11ac, or no 40 MHz on the Mac's own Wi-Fi |

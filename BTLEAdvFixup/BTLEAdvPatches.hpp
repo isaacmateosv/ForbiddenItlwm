@@ -77,6 +77,24 @@ static_assert(sizeof(extendedConnectionFind2673) == sizeof(extendedConnectionRep
 static const uint8_t dongleFailedFind2673[] = { 0xe8,0x6a,0xc0,0x6a,0x00,0x80,0x38,0x01,0x0f,0x95,0xc3,0xeb,0x2c };
 static const uint8_t dongleFailedReplace2673[] = { 0xe8,0x6a,0xc0,0x6a,0x00,0x80,0x38,0x01,0xb3,0x01,0x90,0xeb,0x2c };
 static_assert(sizeof(dongleFailedFind2673) == sizeof(dongleFailedReplace2673), "patch size");
+// The controller disappears while bluetoothd has it open. A PC that cuts its power in sleep does that at every
+// wake. bluetoothd closes it and goes on. The controller is back milliseconds later, but nothing opens it
+// again: every command fails, and Bluetooth is gone until a watchdog ends the process. macOS relies on
+// another way out: bluetoothd exits when a USB transfer fails, such as one of the two reads it always keeps
+// waiting. launchd starts it again, and the new one waits until the firmware is loaded. But the reads only
+// fail with a USB error if they are running again before the kernel notices that the controller is gone. If
+// it notices first, as after some faster wakes, they are only cancelled, and bluetoothd ignores that.
+// Now it always exits: "movq $0, <the open controller>", which is only reached when that one is gone, becomes
+// _exit(1): "xorl %edi, %edi; incl %edi; movl $0x2000001, %eax; syscall". Not 0, because after that launchd
+// waits until another program asks for bluetoothd. Not a crash either: launchd counts those, and from the
+// eleventh in 24 hours on it waits longer every time before it starts bluetoothd again, up to 20 minutes.
+static const uint8_t removedFind2673[] = {
+    0x48,0x3b,0x1d,0x15,0x48,0xa3,0x00, 0x75,0x19, 0x48,0x8d,0x3d,0x1f,0xe0,0x81,0x00, 0x31,0xc0, 0xe8,0xa0,0x0b,0x16,0x00,
+    0x48,0xc7,0x05,0xfa,0x47,0xa3,0x00,0x00,0x00,0x00,0x00, 0x48,0x89,0xdf };
+static const uint8_t removedReplace2673[] = {
+    0x48,0x3b,0x1d,0x15,0x48,0xa3,0x00, 0x75,0x19, 0x48,0x8d,0x3d,0x1f,0xe0,0x81,0x00, 0x31,0xc0, 0xe8,0xa0,0x0b,0x16,0x00,
+    0x31,0xff,0xff,0xc7, 0xb8,0x01,0x00,0x00,0x02, 0x0f,0x05, 0x48,0x89,0xdf };
+static_assert(sizeof(removedFind2673) == sizeof(removedReplace2673), "patch size");
 // macOS 26.7.2 (25G332), from the installed system binary (x86_64 slice, SHA-256 verified at
 // runtime). Its advertising, scanning and randomAddress sites are byte-identical to 26.7.3's
 // and are covered by the 26.7.3 set above. Only the extendedConnection site differs: the
@@ -157,10 +175,11 @@ static_assert(sizeof(extendedConnectionFind) == sizeof(extendedConnectionReplace
 // Every patch this build tries, in the order they're applied. scanningOnly ones are skipped with -btlenoscan;
 // with -btleadvlegacy (Bluetooth 4.x) both scanningOnly and connectionOnly ones are, as the controller has
 // neither extended scanning nor extended connections (Amossella/continuity-latitude-5580's legacy mask).
-struct Patch { const uint8_t *find; const uint8_t *replace; size_t size; bool scanningOnly; bool connectionOnly; bool dongleOnly; };
-#define BTLEADV_PATCH(f, r, scan) Patch{f, r, sizeof(f), scan, false, false}
-#define BTLEADV_CONN_PATCH(f, r) Patch{f, r, sizeof(f), false, true, false}
-#define BTLEADV_DONGLE_PATCH(f, r) Patch{f, r, sizeof(f), false, false, true}
+struct Patch { const uint8_t *find; const uint8_t *replace; size_t size; bool scanningOnly; bool connectionOnly; bool dongleOnly; bool removedOnly; };
+#define BTLEADV_PATCH(f, r, scan) Patch{f, r, sizeof(f), scan, false, false, false}
+#define BTLEADV_CONN_PATCH(f, r) Patch{f, r, sizeof(f), false, true, false, false}
+#define BTLEADV_DONGLE_PATCH(f, r) Patch{f, r, sizeof(f), false, false, true, false}
+#define BTLEADV_REMOVED_PATCH(f, r) Patch{f, r, sizeof(f), false, false, false, true}
 static const Patch kPatches[] = {
     BTLEADV_PATCH(advertisingFind, advertisingReplace, false),
     BTLEADV_PATCH(randomAddressFind, randomAddressReplace, false),
@@ -173,9 +192,11 @@ static const Patch kPatches[] = {
     BTLEADV_PATCH(scanningFind2673, scanningReplace2673, true),
     BTLEADV_CONN_PATCH(extendedConnectionFind2672, extendedConnectionReplace2672),
     BTLEADV_DONGLE_PATCH(dongleFailedFind2673, dongleFailedReplace2673),
+    BTLEADV_REMOVED_PATCH(removedFind2673, removedReplace2673),
 #endif
 };
 #undef BTLEADV_PATCH
 #undef BTLEADV_CONN_PATCH
 #undef BTLEADV_DONGLE_PATCH
+#undef BTLEADV_REMOVED_PATCH
 }

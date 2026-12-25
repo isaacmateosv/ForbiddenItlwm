@@ -35,7 +35,7 @@ namespace Verify {
 
 static constexpr size_t kPage = 4096;
 static constexpr size_t kMaxBlock = 32 * 1024;     // macOS uses 16 KB
-static constexpr unsigned kMaxPages = 16;          // on 26.7.3: 8 of bluetoothd's and 2 of BlueTool's
+static constexpr unsigned kMaxPages = 16;          // on 26.7.3: 9 of bluetoothd's and 2 of BlueTool's
 static constexpr int kMismatch = 94;               // EBADMSG: the bytes don't match the seal
 
 enum File : uint32_t { kNoFile, kBluetoothd, kBlueTool, kFiles };
