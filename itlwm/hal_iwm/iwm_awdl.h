@@ -190,6 +190,9 @@ constexpr uint8_t  kAwdlBulkQuietChecks = 8;          /* hold active 84/44 for 8
 constexpr uint32_t kAwdlEn0BulkFrames = 40;           /* >= 40 en0 packets/s indicates real en0 bulk flow (e.g. AirDrop multipath) */
 constexpr uint8_t  kAwdlEn0HandoverChecks = 2;        /* exit active 84/44 in 2 s once en0 dominates and awdl0 drops to keepalives */
 constexpr uint8_t  kAwdlEn0BulkQuietChecks = 3;       /* hold en0-bulk quota for 3 quiet seconds */
+/* v54: >= 400 LAN frames in a second is a transfer over the home network; 40 is only devices talking to each other. */
+constexpr uint32_t kAwdlEn0HeavyFrames = 400;
+constexpr uint64_t kAwdlEn0HeavyHoldUS = 3000000ULL;
 
 enum QuotaLevel : uint8_t {
     kQuotaLevelIdle = 0,
@@ -198,6 +201,13 @@ enum QuotaLevel : uint8_t {
     kQuotaLevelSetup = 3,
     kQuotaLevelActive = 4,
 };
+
+/*
+ * iwm_send_cmd() returns ENOSPC while the command ring's slot is busy; nothing was sent. v54 waits up to 100 ms for it, not
+ * 20: visits take the listener out more often, and a removal that gives up latches it off until the next boot.
+ */
+constexpr int kCmdTries = 50;               /* 2 ms apart */
+constexpr unsigned kAddRetryMs = 100;       /* v54: an add that sent nothing is tried again */
 
 /* Transient host-side command errors where nothing was sent to firmware: never permanently latch AWDL off. */
 constexpr bool isTransientCmdErr(int err, int enospc, int ebusy, int ecanceled, int enxio)
@@ -313,9 +323,16 @@ struct AwdlBulkDetector {
     uint8_t en0QuietChecks;
     bool bulk;
     bool en0Bulk;
+    uint64_t en0HeavyUS;    /* v54: last time a window had kAwdlEn0HeavyFrames */
+
+    bool en0Heavy(uint64_t nowUS) const
+    {
+        return en0HeavyUS != 0 && (nowUS < en0HeavyUS || nowUS - en0HeavyUS < kAwdlEn0HeavyHoldUS);
+    }
 
     void clear()
     {
+        en0HeavyUS = 0;
         lastCheckUS = 0;
         lastFrames = 0;
         lastEn0Frames = 0;
@@ -338,6 +355,9 @@ struct AwdlBulkDetector {
         const uint32_t en0Delta = en0Frames - lastEn0Frames;
         const bool en0Dominating =
             (en0Delta >= kAwdlEn0BulkFrames && uint64_t(en0Delta) >= 4ULL * uint64_t(delta));
+        /* Not over a longer gap (the listener was away): that says nothing about the rate. */
+        if (en0Delta >= kAwdlEn0HeavyFrames && nowUS - lastCheckUS <= kAwdlBulkWindowUS + kAwdlBulkWindowUS / 2)
+            en0HeavyUS = nowUS;
         if (!bulk) {
             const uint32_t enterThresh = en0Dominating ? kAwdlBulkEnterBusyEn0Frames : kAwdlBulkEnterFrames;
             if (delta >= enterThresh) {
@@ -468,7 +488,8 @@ constexpr size_t kEn0LanPeekLen = 24 + 2 + 4 + 8 + 14 + 8 + 40;
 constexpr uint8_t quotaLevelWanted(uint64_t nowUS, bool awdlBulk,
                                    uint64_t lastPeerSvcUS = 0, uint64_t lastPeerRxUS = 0,
                                    uint64_t lastDataUS = 0, bool en0Bulk = false,
-                                   uint64_t lastUnicastUS = 0, uint64_t lastInfraMissUS = 0)
+                                   uint64_t lastUnicastUS = 0, uint64_t lastInfraMissUS = 0,
+                                   uint8_t searchFloor = kQuotaLevelIdle)
 {
     /* The station link outranks every AWDL tier: losing it stops AWDL too. */
     if (timeWithinUS(nowUS, lastInfraMissUS, kQuotaInfraGuardUS))
@@ -478,7 +499,10 @@ constexpr uint8_t quotaLevelWanted(uint64_t nowUS, bool awdlBulk,
     /* Not while AirDrop's LAN (en0) path carries the transfer: v44's en0-bulk split stays. */
     if (!en0Bulk && timeWithinUS(nowUS, lastUnicastUS, kQuotaUnicastHoldUS))
         return kQuotaLevelActive;
-    if (timeWithinUS(nowUS, lastPeerSvcUS, kQuotaSetupHoldUS))
+    /* v54: ChannelSearch::searchFloor(). */
+    if (searchFloor >= kQuotaLevelActive)
+        return kQuotaLevelActive;
+    if (searchFloor >= kQuotaLevelSetup || timeWithinUS(nowUS, lastPeerSvcUS, kQuotaSetupHoldUS))
         return kQuotaLevelSetup;
     if (en0Bulk)
         return kQuotaLevelEn0Bulk;
@@ -486,6 +510,222 @@ constexpr uint8_t quotaLevelWanted(uint64_t nowUS, bool awdlBulk,
         timeWithinUS(nowUS, lastDataUS, kQuotaPeerHoldUS))
         return kQuotaLevelPeer;
     return kQuotaLevelIdle;
+}
+
+/*
+ * v54: contactUS below is the last time a peer really talked to this Mac: unicast from it, or one of ours acknowledged.
+ * Sending alone is no contact: macOS goes on for a while with a device that has left.
+ *
+ * Searching. macOS looks for someone over AWDL, or announces this Mac to someone: it sent multicast on awdl0 (mDNS
+ * asks at 0, 1, 4, 13 and 40 s). Until someone answers, the listener needs time most. On December 24 it had the least
+ * instead, 20/128: the Mac was also talking to devices on the home network, and that counted as en0 bulk. It still
+ * counts once a peer has answered (AirDrop's own LAN path) or when it is a real transfer.
+ */
+constexpr uint64_t kSearchMulticastUS = 30000000ULL;
+constexpr uint64_t kSearchAnsweredUS = 120000000ULL;
+
+constexpr bool searching(uint64_t nowUS, uint64_t lastMulticastUS, uint64_t contactUS, bool en0Bulk, bool en0Heavy)
+{
+    return timeWithinUS(nowUS, lastMulticastUS, kSearchMulticastUS) && !en0Heavy &&
+        !(en0Bulk && timeWithinUS(nowUS, contactUS, kSearchAnsweredUS));
+}
+
+/*
+ * v54: visits to channel 6. The listener stays on one channel, 149 beside a home network elsewhere, and finds only
+ * devices that come there. A native Mac doesn't: beside a home network on 161 macOS asks for the sequence
+ *     149 149 149 149 149 149 161 161 6 149 149 149 149 149 161 161     (December 24, IO80211Family's log)
+ * and calls 6 and 149 its social channels. Every AWDL device is on 6 for that one slot in sixteen, whatever its region or
+ * home network, and sends its full announcement there. Following it slot by slot would mean moving the listener twice a
+ * second. So while a search has no answer the listener goes there a few times, for two AWDL periods each, announcing this
+ * Mac on channel 6 meanwhile.
+ *   - A nearby device there has the main channel in its schedule too: the largest share after the return, to meet it.
+ *   - It hasn't: stay a while, and for as long as it sends data. That is the only place where it can be reached.
+ *   - macOS has unicast for a device that was on the main channel a moment ago: back at once (holdFor).
+ * No visit without a search, nor while data flows with a peer. Someone else nearby on the main channel makes the visits
+ * rarer but doesn't stop them: it may not be the one looked for. The move is the one made when the home network changes
+ * channel: the listener is taken out of the firmware and put back on the other channel. It hasn't failed since v16, but
+ * there were at most four in one boot, and a firmware error keeps AWDL off until the next one. So visits are few, and fewer
+ * still while they find nobody who is only there. -iwmawdlnovisit turns them off.
+ */
+constexpr unsigned kVisitChannel = 6;
+constexpr int kNearbyDbm = -72;                     /* the same room; most of the neighbours' devices are weaker */
+constexpr uint64_t kVisitUS = 2300000ULL;           /* 2 x 1024 TU, and the move */
+constexpr uint64_t kVisitEveryUS = 5000000ULL;      /* time on the main channel before a visit */
+constexpr uint64_t kVisitEveryNearbyUS = 10000000ULL; /* the same while someone nearby is heard there */
+constexpr uint64_t kVisitEveryLaterUS = 15000000ULL;  /* the same after the first kVisitsAtFirst */
+constexpr uint32_t kVisitsAtFirst = 3;
+constexpr uint32_t kVisitsPerSearch = 4;            /* the last one 37 s into a search; AirDrop gives up at 45 s */
+constexpr uint32_t kVisitsInVain = 8;               /* so many in a row that found nobody who is only there: ... */
+constexpr uint32_t kVisitsPerSearchLater = 2;       /* ... this many per search, until one does */
+constexpr uint64_t kVisitStayUS = 5000000ULL;       /* after a frame of a device that is only there */
+constexpr uint64_t kVisitStayMaxUS = 15000000ULL;   /* without data from it; it may be somebody else's */
+constexpr uint64_t kVisitContactUS = 10000000ULL;   /* contact this recently: no visit */
+constexpr uint64_t kOnMainUS = 15000000ULL;         /* heard on the main channel this recently: it is there */
+
+inline bool scheduleHas(const uint8_t *channels, size_t count, unsigned channel)
+{
+    for (size_t i = 0; i < count; i++)
+        if (channel && channels[i] == channel)
+            return true;
+    return false;
+}
+
+struct ChannelSearch {
+    unsigned visitChannel;      /* 0: none under way */
+    uint64_t visitStartUS, visitUntilUS;
+    uint64_t sinceUS;           /* on this channel, and searching, since */
+    uint64_t nearbyUS;          /* last frame of a nearby device on the main channel */
+    uint64_t metUS;             /* last frame, on a visit, of one that has the main channel in its schedule */
+    bool staying;               /* for `only`, which hasn't */
+    uint8_t only[6];
+    bool isSearching;           /* as of the last tick */
+    uint32_t visitsThisSearch;
+    uint32_t inVain;            /* visits since the last frame of a device that was only there */
+    uint32_t searches, visits, nearbyFrames, metFrames, onlyFrames, sentBack;
+
+    void clear() { memset(this, 0, sizeof(*this)); }
+
+    /* The listener has started on a channel. */
+    void arrived(uint64_t nowUS) { sinceUS = nowUS; }
+
+    /* An action frame from a peer, in dBm. namesMain: its schedule has the main channel in it. */
+    void heard(uint64_t nowUS, unsigned channel, const uint8_t peer[6], int dbm, bool scheduleKnown, bool namesMain)
+    {
+        if (dbm < kNearbyDbm)
+            return;
+        nearbyFrames++;
+        if (!visitChannel || channel != visitChannel) {
+            nearbyUS = nowUS;
+            return;
+        }
+        if (!scheduleKnown)
+            return;
+        if (namesMain) {
+            metFrames++;
+            metUS = nowUS;
+            return;
+        }
+        onlyFrames++;
+        inVain = 0;
+        if (!staying) {
+            staying = true;
+            memcpy(only, peer, sizeof(only));
+        }
+        if (memcmp(only, peer, sizeof(only)))
+            return;
+        const uint64_t limit = visitStartUS + kVisitStayMaxUS;
+        stayUntil(nowUS + kVisitStayUS < limit ? nowUS + kVisitStayUS : limit);
+    }
+
+    /* Unicast data from a peer to this Mac: the visit lasts while the device it stays for sends some. */
+    void dataFrom(uint64_t nowUS, unsigned channel, const uint8_t peer[6])
+    {
+        if (visitChannel && channel == visitChannel && staying && !memcmp(only, peer, sizeof(only)))
+            stayUntil(nowUS + kVisitStayUS);
+    }
+
+    /*
+     * Before unicast to a device goes out; onMainUS: when it was last heard on the main channel. True: the frame waits,
+     * and the listener goes back there now.
+     */
+    bool holdFor(uint64_t nowUS, unsigned channel, const uint8_t target[6], uint64_t onMainUS)
+    {
+        if (!visitChannel || channel != visitChannel || !timeWithinUS(nowUS, onMainUS, kOnMainUS) ||
+            (staying && !memcmp(only, target, sizeof(only))))
+            return false;
+        if (nowUS < visitUntilUS) {
+            visitUntilUS = nowUS;
+            sentBack++;
+        }
+        return true;
+    }
+
+    /* Where the listener should be when the placement says `main`. Ends by itself when the visit's time is over. */
+    unsigned channelFor(uint64_t nowUS, unsigned main, bool multi, bool visitAllowed) const
+    {
+        return multi && visitAllowed && visitChannel && visitChannel != main && nowUS < visitUntilUS ?
+            visitChannel : main;
+    }
+
+    /* Each tick. True when a visit starts now. */
+    bool tick(uint64_t nowUS, bool searchingNow, bool contact, bool mayVisit, unsigned channel)
+    {
+        if (visitChannel && nowUS >= visitUntilUS) {
+            visitChannel = 0;
+            staying = false;
+        }
+        if (searchingNow && !isSearching) {
+            searches++;
+            visitsThisSearch = 0;
+            sinceUS = nowUS;
+        }
+        isSearching = searchingNow;
+        if (!searchingNow || contact || !mayVisit || visitChannel || channel == kVisitChannel ||
+            visitsThisSearch >= (inVain >= kVisitsInVain ? kVisitsPerSearchLater : kVisitsPerSearch))
+            return false;
+        const uint64_t every = visitsThisSearch >= kVisitsAtFirst ? kVisitEveryLaterUS :
+            timeWithinUS(nowUS, nearbyUS, kVisitEveryUS) ? kVisitEveryNearbyUS : kVisitEveryUS;
+        if (timeWithinUS(nowUS, sinceUS, every))
+            return false;
+        visitsThisSearch++;
+        visits++;
+        inVain++;
+        visitChannel = kVisitChannel;
+        staying = false;
+        visitStartUS = nowUS;
+        visitUntilUS = nowUS + kVisitUS;
+        return true;
+    }
+
+    /* The least time share for this phase (quotaLevelWanted). Visits are short, so they get the largest one. */
+    uint8_t searchFloor(uint64_t nowUS) const
+    {
+        if ((visitChannel && nowUS < visitUntilUS) || (isSearching && timeWithinUS(nowUS, metUS, kVisitEveryUS)))
+            return kQuotaLevelActive;
+        return isSearching ? kQuotaLevelSetup : kQuotaLevelIdle;
+    }
+
+private:
+    void stayUntil(uint64_t untilUS)
+    {
+        if (visitUntilUS < untilUS)
+            visitUntilUS = untilUS;
+    }
+};
+
+/*
+ * v54: fewer TIME_QUOTA commands. Each one makes the firmware set up its schedule again; Linux sends one only when a
+ * share moves by more than 4 of 128. On December 24 there were 42 in 50 minutes, almost all back and forth. Now a
+ * larger share comes at once and a smaller one after it has been wanted for 3 s without a break. Not delayed: the
+ * station guard, and giving way to a real transfer over the home network.
+ */
+constexpr uint64_t kQuotaLowerUS = 3000000ULL;
+constexpr unsigned kQuotaMinChange = 4;
+
+struct QuotaSettle {
+    uint64_t lowerSinceUS;
+
+    void clear() { lowerSinceUS = 0; }
+    uint8_t settle(uint64_t nowUS, uint8_t current, uint8_t wanted, bool atOnce)
+    {
+        if (atOnce || twoChannelQuota(wanted).listener >= twoChannelQuota(current).listener) {
+            lowerSinceUS = 0;
+            return wanted;
+        }
+        if (!lowerSinceUS || nowUS < lowerSinceUS)
+            lowerSinceUS = nowUS;
+        if (nowUS - lowerSinceUS < kQuotaLowerUS)
+            return current;
+        lowerSinceUS = 0;
+        return wanted;
+    }
+};
+
+constexpr bool quotaWorthSending(uint8_t sent, uint8_t wanted)
+{
+    const unsigned a = twoChannelQuota(sent).listener, b = twoChannelQuota(wanted).listener;
+    return (a > b ? a - b : b - a) > kQuotaMinChange ||
+        stationLowLatencyQuota(sent) != stationLowLatencyQuota(wanted);
 }
 
 /* Defer periodic en0 background scans while AirDrop is actively transferring or discovering services. */
@@ -1359,7 +1599,8 @@ struct PeerSchedules {
 /*
  * v48 diagnostics: per nearby peer, whether its sync/schedule TLVs parse (and if not, why, with the
  * raw TLV 18 header), the last parsed channel sequence, and how many unicast data frames we sent it
- * were ACKed. Read-only: nothing here feeds the gate, quota or TX path.
+ * were ACKed. Read-only but for onMainUS, which ChannelSearch::holdFor() goes by (v54). Never cleared while the driver
+ * runs, so it outlives the listener's moves.
  */
 template <unsigned N>
 struct PeerDiag {
@@ -1374,6 +1615,12 @@ struct PeerDiag {
         uint8_t ourChannel;
         uint16_t awPeriodTU;
         uint32_t txOk, txNoAck, txOther;
+        /* v54: when, how loud and where it was heard: "was that device here during the attempt?" */
+        uint64_t firstUS, lastUS;
+        uint64_t onMainUS;      /* last time on the listener's main channel */
+        int8_t bestDbm, lastDbm;
+        uint8_t lastChannel;
+        uint32_t onVisitChannel;
     };
     Entry entries[N];
     uint32_t clock;
@@ -1422,6 +1669,28 @@ struct PeerDiag {
             e.syncRefused++;
             e.lastRefused = d;
         }
+    }
+
+    /* After noteSync(), which makes the entry. */
+    void noteHeard(const uint8_t peer[6], uint64_t nowUS, int dbm, uint8_t channel, bool main)
+    {
+        Entry *e = find(peer);
+        if (!e)
+            return;
+        const int8_t d = int8_t(dbm < -127 ? -127 : dbm > 0 ? 0 : dbm);
+        if (!e->firstUS) {
+            e->firstUS = nowUS;
+            e->bestDbm = d;
+        }
+        if (d > e->bestDbm)
+            e->bestDbm = d;
+        e->lastUS = nowUS;
+        e->lastDbm = d;
+        e->lastChannel = channel;
+        if (main)
+            e->onMainUS = nowUS;
+        if (channel == kVisitChannel)
+            e->onVisitChannel++;
     }
 
     /* Counts only for peers already seen in an action frame (no new entries from TX). */

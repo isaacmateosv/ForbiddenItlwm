@@ -41,6 +41,7 @@ Intel Dual Band Wireless-AC 8265 (`8086:24fd`) with the stock, signed `iwlwifi-8
 | `-iwmawdlsta` | Its station and queue (3b). Implied by `-iwmawdltx`. |
 | `-iwmawdltx` | macOS's AWDL sync and data frames sent from the listener (3c/3d). |
 | `-iwmawdlmulti` | Two-channel mode when the station isn't on an allowed AWDL channel. |
+| `-iwmawdlnovisit` | From v54: no visits to channel 6 in two-channel mode. Without it, the listener goes there for 2.3 s at a time, at most four times, while macOS looks for a device and nobody has answered. After eight visits in a row that found no device there, at most twice. |
 
 Minimal production boot-args for Intel AC 8265 (no dead `hal_iwx`-only flags, plus OpenCore `Kernel > Quirks > PowerTimeoutKernelPanic = false` on Tahoe 26.x so `net.link.generic.system.enable_netagent = 1`):
 
@@ -54,6 +55,8 @@ Minimal production boot-args for Intel AC 8265 (no dead `hal_iwx`-only flags, pl
 
 `ioreg -l -w0 -d1 | grep ITLIwm`: `ITLIwmLar*` (map mode, flags, gate verdicts), `ITLIwmAwdl*` (listener state,
 TX/RX counters, per-frame ACK diagnostics, quota, service merge), `ITLIwmFw*` (present only after a firmware error).
+From v54, `ITLIwmAwdlPeerHeard` says when, how loud and on which channel each AWDL device nearby was heard, and
+`ITLIwmAwdlSearch` what the listener did while macOS was looking for one.
 [`tools/collect-lar.sh`](tools/collect-lar.sh) writes a report; the test reports are in [`logs/`](logs/), redacted.
 
 ## Build

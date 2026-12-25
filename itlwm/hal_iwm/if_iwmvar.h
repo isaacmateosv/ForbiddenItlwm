@@ -735,6 +735,11 @@ struct iwm_softc {
     uint8_t sc_awdl_rej_version, sc_awdl_rej_subtype, sc_awdl_rej_flags;
     uint64_t sc_awdl_last_data_us;      /* last AWDL data sent or received (sync pacing) */
     uint64_t sc_awdl_last_uc_us;        /* v49: last unicast AWDL data sent to / received from a peer (quota) */
+    uint64_t sc_awdl_last_mc_us;        /* v54: last multicast AWDL data sent: macOS is searching (IwmAwdl::searching) */
+    uint64_t sc_awdl_contact_us;        /* v54: last unicast from a peer, or to one and acknowledged */
+    unsigned sc_awdl_main_ch;           /* v54: the listener's channel without a visit (iwm_awdl_place) */
+    int sc_awdl_visits_enabled;         /* v54: visits to channel 6, off with -iwmawdlnovisit */
+    uint32_t sc_awdl_add_retries;       /* v54: adds tried again after a busy command ring */
     /* v50 station-link guard and telemetry (ITLIwmAwdlInfra) */
     uint64_t sc_awdl_infra_miss_us;     /* last missed-beacons notification while AWDL is active */
     uint32_t sc_awdl_infra_bmiss, sc_awdl_infra_bmiss_max, sc_awdl_infra_probes, sc_awdl_infra_guards;

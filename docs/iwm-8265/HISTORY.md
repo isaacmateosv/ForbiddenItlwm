@@ -38,13 +38,15 @@ source trees were not kept separately, so only the final tree is committed.
 | v50 | `hal_iwm`: station-link guard. A firmware missed-beacons report while AWDL is active drops the listener to the idle tier (75% station) for 3 s, over the bulk, unicast and setup tiers, so net80211's directed probe on beacon loss is answered on the AP's channel. New `ITLIwmAwdlInfra`: missed-beacon reports, max consecutive, guard activations, probes, and for each station drop the tier it happened at and how long after the last miss | On ch 149 (`same-channel`) the 6s acknowledged a whole 104.8 MB video in 34.4 s and 61.8 s; on ch 157 (`two-channel`) in about 95 s. A 1.2 MB photo on ch 124 was delivered. The videos were never confirmed (see December 22 and 23 below). The guard was never needed: 0 missed-beacon reports, and the network drops in these tests were voluntary switches | ForbiddenItlwm `ec4c65f405c7de33d191f987fd574ece0c0f57d65464a8583155f59c5a81feea` (UUID `81CA7050-F148-30F7-860B-186EE3A5E85D`) |
 | v51 | BTLEAdvFixup 0.9.4: `bluetoothd` and `BlueTool` survive macOS re-reading a page next to a patched one (`SealHook`, `SealFixed`, `SealRefused` in `BTLEAdvLegacy`); `bluetoothd` keeps looking for the USB controller after a failed start; the translator and `bluetoothd` take turns (see December 22 and 23 below). Wi-Fi kext = v50 | Never booted: v52 replaced it on the stick first | BTLEAdvFixup `893064af233f65f4da2c0b2595509cd0bdc56cf3dd6c68934dbcc3322a9fb74c` (UUID `49C8E1B0-055E-3C3C-8B7D-F0889BA4EE7D`) |
 | v52 | BTLEAdvFixup 0.9.5: the legacy translator starts empty with every controller it hasn't talked to before, so after a wake it no longer sends its commands into the firmware load; `Controllers` and `SetsLeft` in `BTLEAdvLegacy` count this. Two clock flaws of 0.9.4 fixed: an HCI Reset, or a command sent while the timer waited for the lock, could be forgotten early. Everything from v51. Wi-Fi kext = v50 | Booted on December 23. Pages next to a patched one can be read again: `BlueTool` 3 of 3, `bluetoothd` 63 of 63 (`SealFixed` 66, no error 94). But that same test then got `bluetoothd` killed five times and `BlueTool` once, over their code signatures, and Bluetooth stayed off (second half of cause 1 below). A wake was not tried | BTLEAdvFixup `bc38ed09e938da6fb68b80d4f2aeeddc950b51e08ddcd3bc53b746538e228b3a` (UUID `37D64849-4833-396B-9155-894F29C483FB`) |
-| v53 | BTLEAdvFixup 0.9.6: when the kernel checks the code signature of a patched page again, it gets the page's original, so nobody is killed over it (`SignFixed`, `SignRefused` in `BTLEAdvLegacy`). The legacy translator stops after five failed sends in a row and waits for the next command, instead of trying 50 times a second while `bluetoothd` is gone (`OwnGaveUp`). Everything from v52. Wi-Fi kext = v50 | Cold boot on December 24: Bluetooth on, no crash. Crash test passed: 24 pages next to a patched one dropped and read again (`BlueTool` 3, `bluetoothd` 21), `SealFixed` 24, `SignFixed` 24, none refused, nothing killed, `bluetoothd` still the same process. A wake from sleep and the sends to the 6s are still to be tested. The finished kexts' own hooks, run outside the kernel on the real programs: 0.9.3 couldn't read 21 of 21 pages again, 0.9.5 got the program killed 24 of 24 times, 0.9.6 neither | BTLEAdvFixup `faa5f441b4283935ec50bbb83ce2ff41d3e185b59d10a9942d6ea3d3c9e9d57c` (UUID `0CF76EF8-3769-3278-B063-3165413B9F6E`) |
+| v53 | BTLEAdvFixup 0.9.6: when the kernel checks the code signature of a patched page again, it gets the page's original, so nobody is killed over it (`SignFixed`, `SignRefused` in `BTLEAdvLegacy`). The legacy translator stops after five failed sends in a row and waits for the next command, instead of trying 50 times a second while `bluetoothd` is gone (`OwnGaveUp`). Everything from v52. Wi-Fi kext = v50 | Cold boot on December 24: Bluetooth on, no crash. Crash test passed: 24 pages next to a patched one dropped and read again (`BlueTool` 3, `bluetoothd` 21), `SealFixed` 24, `SignFixed` 24, none refused, nothing killed, `bluetoothd` still the same process. First sleep, December 24, 01:33: the firmware loaded cleanly after the wake, but Bluetooth was off for 2 min 7 s (cause 5 below). The sends to the 6s are still open. The finished kexts' own hooks, run outside the kernel on the real programs: 0.9.3 couldn't read 21 of 21 pages again, 0.9.5 got the program killed 24 of 24 times, 0.9.6 neither | BTLEAdvFixup `faa5f441b4283935ec50bbb83ce2ff41d3e185b59d10a9942d6ea3d3c9e9d57c` (UUID `0CF76EF8-3769-3278-B063-3165413B9F6E`) |
+| v54 | BTLEAdvFixup 0.9.7: `bluetoothd` always ends itself when the controller it has open disappears, as at every wake here, and launchd starts a new one, which finds it again. Before, that took a USB error, which doesn't come after some wakes (cause 5 below; `RemovedPatched` in `BTLEAdvLegacy`, `-btlenorestart`). Everything from v53. ForbiddenItlwm, `hal_iwm` (December 24 below): while macOS looks for a device over AWDL (it sends multicast on `awdl0`), the listener gets 64 of 128 instead of 20 or 32. In two-channel mode, if nobody answers, it also visits channel 6 for 2.3 s at a time, at most four times per search (twice after eight visits in vain), and stays for a nearby device that isn't on the main channel. A smaller share is sent only after 3 s, and a step of up to 4 of 128 not at all. A listener add that fails because the command ring is busy is tried again. `ITLIwmAwdlPeerHeard`, `ITLIwmAwdlSearch`, `-iwmawdlnovisit` | Not booted yet. Wi-Fi: host tests only (`iwm_awdl_mac`). Bluetooth: `bluetoothd`'s own code for a controller that disappears, run outside the system: without the patch it goes on, and the next command returns 1205; with it the process ends with status 1. When another controller disappears, nothing is open, some other message comes or Bluetooth is turned off, it does the same as before | ForbiddenItlwm `34c81afa3bbe9e3a518ee2eaf1174c9fec8ce314425a289a93ef1ae8471d2885` (UUID `8A6EA373-2B6F-3090-83A1-8C956BB4B09B`), BTLEAdvFixup `76cb883a13dbc73a2fceaa0c3d2fc616d18a9b1e9e9c28916e2cb296071b77a4` (UUID `E6FD96F0-A3A9-34A5-B74A-02BD842F221A`) |
 
 ## December 22 and 23, 2026: Bluetooth dying, and videos the 6s never confirms
 
-**Bluetooth: four separate causes.** The fixes are in BTLEAdvFixup 0.9.6 and pass the host tests (`btleadv_wake`,
-`btleadv_turns`, `btleadv_verify`, `btleadv_legacy`, `btleadv_patterns.py`). On hardware both halves of cause 1 are
-fixed (December 24). A wake from sleep has not been tried there yet.
+**Bluetooth: five separate causes.** The fixes are in BTLEAdvFixup 0.9.7 and pass the host tests (`btleadv_wake`,
+`btleadv_turns`, `btleadv_verify`, `btleadv_removed`, `btleadv_legacy`, `btleadv_patterns.py`). On hardware both halves
+of cause 1 are fixed (December 24). Cause 2 did not come up in the first sleep after that, but cause 5 did. Its fix has
+not been on hardware yet.
 
 1. *`bluetoothd` crashes.* BlueToolFixup and BTLEAdvFixup patch `bluetoothd`'s pages in memory. The file is compressed on
    the sealed volume and checked in 16 KB blocks, but Intel pages are 4 KB. When macOS drops an unpatched page and reads
@@ -85,6 +87,38 @@ fixed (December 24). A wake from sleep has not been tried there yet.
 4. *10-second advertising and scanning stalls.* When `bluetoothd` changes its private address while the legacy
    translator has the same command (0x2005) outstanding, one answer goes missing and `bluetoothd` waits 10 s. 2 of 26
    address changes on December 22 did this, both during AirDrop tests. Fix: the translator and `bluetoothd` take turns.
+5. *Bluetooth stays off after a wake although the controller is fine* (December 24, fixed in 0.9.7). The Yoga cuts the
+   controller's power in sleep. 0.45 s after the wake it disappeared from USB, 5 ms later it was back, and 1.4 s after
+   that its firmware was loaded. `bluetoothd` closed the old one (`BTDeviceDestroy`), noticed the new one
+   (`DeviceFoundCB`) and never opened it: it only does that when it starts. Every command failed with status 1205,
+   32,696 times in the first 42 s. After the next wake a watchdog ended the process, and the new one had the controller
+   open 0.15 s after its start. Fix: it always ends itself when the controller it has open is gone (26.7.3 only).
+   launchd starts a new one at once, which waits until the firmware is loaded. `-btlenorestart` turns it off. Both failed
+   sends with the 6s that night came after the restart, with Bluetooth working, so this cause doesn't explain them.
+
+   *Why it isn't every wake.* macOS counts on `bluetoothd` ending itself after a USB error. It always keeps two reads
+   waiting, and when one of them or a command fails with a transaction error (0xe00002ed), it exits with status 0. A
+   cancelled read (0xe00002eb) it ignores. The error comes from the USB hardware, so it only comes if the reads are
+   running again before the kernel notices that the controller is gone. If the kernel notices first, it only cancels
+   them, and `resumePipes` fails with 0xe00002c2. All wakes from December 22 to 24 with a controller open:
+
+   | Wake | Setup | First USB port handled after | What ended `bluetoothd` |
+   |---|---|---|---|
+   | December 24, 18:00 to 21:07, seven wakes | internal drive, none of our kexts | 569 to 579 ms | the errors of both reads, every time; controller open again 1.6 to 3.3 s after it was gone |
+   | December 22, 16:58 | USB stick | 275 ms | a command that happened to fail |
+   | December 24, 01:34 | USB stick | 375 ms | nothing |
+
+   What makes a wake faster is not known. So far only the stick's setup had such wakes: 3 of 7 on December 22 and 24,
+   one of them with no controller open. Neither the reason for the wake nor the power supply decides it, and nothing
+   points to BTLEAdvFixup: that night none of its commands failed, was lost or overlapped with one of `bluetoothd`'s.
+
+   *Why exit status 1.* After status 0 launchd waits until another program asks for `bluetoothd`. In the seven wakes
+   above one did within 43 ms, but nothing guarantees it. Crashes launchd counts: from the eleventh in 24 hours on,
+   `bluetoothd` has to have run for 20 s, 40 s and so on up to 20 minutes, sleep not included, before it is started
+   again without a delay. Status 1 isn't counted. Tried on 26.7.3 with two test jobs that have this rule from the fourth
+   crash on: 24 ends with the patch's own bytes were all followed by a new start at once, nine aborts by delays that grew
+   to 15 s. What remains is launchd's 10 s rule: if the controller disappears twice within 10 s of use, the second start
+   waits for the rest of them.
 
 Also fixed in 0.9.6: while `bluetoothd` is gone the translator can't send, but it went on trying every 20 ms (69,243
 failed sends in 24 minutes on December 23). It now stops after five in a row, until the next command arrives.
@@ -112,8 +146,33 @@ Other inputs: BTLEAdvFixup built from this tree against the Lilu 1.7.2 DEBUG SDK
 `cda1a4ccfe6d704c9755a5859b7902b4e8ef7b625941c69134bdd8e14dde1412`; MacKernelSDK `3f75008`; firmware
 `iwm-8265-36` sha256 `d7d84c9b6a3b1976acb97a2bec7102e24a6b5d794110c0dcbd107ab5d9877e5f`.
 
+## December 24, 2026: the iPhone 6s isn't heard on 149
+
+After the first sleep with v53, the 6s didn't list the Yoga, and a send from the Yoga to it ended with "Bonjour discovery
+timed out" after 45 s. Home network on 161, listener on 149 (`two-channel`).
+
+- **Both stopped at the same step: no AWDL contact.** The Yoga received about 25 AWDL frames a minute on 149, all from one
+  device at -80 dBm, and none from the 6s next to it. 191 received, 191 handed to `awdl0`, none refused. A phone that close,
+  on 149 in 2 or 3 of 16 slots, should have added 75 to 110 in those three minutes.
+- **It wasn't the wake.** The radio changed between the two channels as before the sleep, and `bluetoothd` was back 19 s
+  before the first attempt. The 6s had Wi-Fi on and was connected to the Yoga over the home network.
+- **Open: why the 6s sent nothing on 149.** Its AWDL was off, or it was on other channels only. Its own log can tell
+  (`log collect --device`, soon, as most entries expire quickly). If AWDL was off, no change here can help.
+- **What was missing here either way.** Beside 161, macOS plans
+  `[149 149 149 149 149 149 161 161 6 149 149 149 149 149 161 161]` for this Mac, and other devices keep a slot on channel 6
+  as well. The driver only ever listened on 149. During both attempts it also had its smallest share, 20 of 128, because
+  small talk with devices on the home network counted as a transfer. v54 changes both.
+- **Calculated for v54, not measured:** a phone on 149 in 2 of 16 slots is heard within 3 s in 95% of cases, instead of 13 s.
+  One that is only on channel 6 is heard within 13 s, instead of never.
+- **The risk** is up to 8 channel changes per search, 4 once eight visits in a row have found nobody. Four in one boot are
+  the most on record (December 2), without a firmware error since v16. After a firmware error AWDL stays off until the next boot;
+  `-iwmawdlnovisit` is the way back.
+
 ## Findings worth keeping
 
+- A small macOS update fails while `bluetoothd` is patched in memory, because it checks the old file first
+  (`MSU_ERR_FILESYSTEM_DOESNT_VERIFY`, "'./usr/sbin/bluetoothd' does not verify"). BlueToolFixup alone is enough for that. The
+  file on the disk is fine. After the failure macOS offers the full version, which doesn't check old files.
 - The 8265-36 firmware has no `DYNAMIC_QUOTA` (capability 44), so two channels need host `TIME_QUOTA` splits.
 - A `LISTENER` MAC can share a binding with a `BSS_STA`, and transmit through its own general-purpose station on queue 2,
   on this firmware without asserting (v4–v10). Linux never runs this combination.

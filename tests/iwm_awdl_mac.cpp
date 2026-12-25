@@ -436,6 +436,14 @@ int main()
         assert(quotaLevelWanted(4000000ULL + kQuotaInfraGuardUS - 1, true, 0, 0, 0, false, 0, 4000000ULL) == kQuotaLevelIdle);
         assert(quotaLevelWanted(4000000ULL + kQuotaInfraGuardUS, true, 0, 0, 0, false, 0, 4000000ULL) == kQuotaLevelActive);
         assert(quotaLevelWanted(5000000ULL, false, 0, 0, 0, false, 4900000ULL, 0) == kQuotaLevelActive);
+        // v54: a search holds half the session. Over en0 bulk and the peer tier, never over the station guard, nor
+        // under a transfer.
+        assert(quotaLevelWanted(5000000ULL, false, 0, 0, 0, false, 0, 0, kQuotaLevelSetup) == kQuotaLevelSetup);
+        assert(quotaLevelWanted(5000000ULL, false, 0, 4900000ULL, 4900000ULL, true, 0, 0, kQuotaLevelSetup) == kQuotaLevelSetup);
+        assert(quotaLevelWanted(5000000ULL, false, 0, 0, 0, true, 0, 0, kQuotaLevelActive) == kQuotaLevelActive);
+        assert(quotaLevelWanted(5000000ULL, true, 0, 0, 0, false, 0, 0, kQuotaLevelSetup) == kQuotaLevelActive);
+        assert(quotaLevelWanted(5000000ULL, false, 0, 0, 0, false, 0, 4000000ULL, kQuotaLevelActive) == kQuotaLevelIdle);
+        assert(quotaLevelWanted(5000000ULL, false, 0, 0, 0, true, 0, 0, kQuotaLevelIdle) == kQuotaLevelEn0Bulk);
         assert(timeWithinUS(1000000ULL, 1000050ULL, kDataActiveMs * 1000ULL));
         assert(!timeWithinUS(1000000ULL, 0, kDataActiveMs * 1000ULL));
 
@@ -805,6 +813,246 @@ int main()
         pd.noteSync(c, true, ok, info, 149);             /* evicts least recently used (a) */
         assert(!pd.find(a) && pd.find(b) && pd.find(c));
     }
+    // v54: when, how loud and where a device was heard. onMainUS is what holdFor goes by.
+    {
+        const uint8_t phone[6] = {2, 0, 0, 0, 0, 1};
+        PeerDiag<3> pd{};
+        ItlAWDL::SyncParseDiag ok{};
+        ItlAWDL::PeerSyncInfo info{};
+        pd.noteHeard(phone, 500, -60, 149, true);
+        assert(!pd.find(phone));            /* noteSync() makes the entry */
+        pd.noteSync(phone, true, ok, info, 149);
+        pd.noteHeard(phone, 1000, -60, 149, true);
+        pd.noteHeard(phone, 2000, -48, 6, false);
+        pd.noteHeard(phone, 3000, -71, 6, false);
+        const auto *e = pd.find(phone);
+        assert(e && e->firstUS == 1000 && e->lastUS == 3000 && e->onMainUS == 1000);
+        assert(e->bestDbm == -48 && e->lastDbm == -71 && e->onVisitChannel == 2);
+    }
     puts("iwm_awdl_mac ok");
+    // v54: when macOS is searching. The clock starts at 1 s: 0 means "never".
+    {
+        const uint64_t s1 = 1000000ULL, t0 = 1000 * s1;
+        assert(!searching(t0, 0, 0, false, false));
+        assert(searching(t0 + 29 * s1, t0, 0, false, false) && !searching(t0 + 30 * s1, t0, 0, false, false));
+        // December 24: macOS asked on awdl0 at these times (s after 01:36:00) and gave up at 82 s and 148 s. One search
+        // each, although the Mac was talking to devices on the home network throughout.
+        const unsigned asked[] = {32, 33, 34, 35, 39, 50, 100, 101, 104, 113, 140};
+        unsigned starts = 0;
+        bool was = false;
+        for (unsigned at = 0; at < 200; ++at) {
+            uint64_t last = 0;
+            for (unsigned a : asked)
+                if (a <= at)
+                    last = t0 + a * s1;
+            const bool is = searching(t0 + at * s1, last, 0, true, false);
+            starts += is && !was;
+            assert(!(at >= 32 && at < 80) || is);
+            assert(!(at >= 100 && at < 170) || is);
+            was = is;
+        }
+        assert(starts == 2 && !was);
+        // AirDrop's own LAN path ends it once a peer has answered, and so does a real transfer.
+        assert(!searching(t0 + 5 * s1, t0, t0 + s1, true, false));
+        assert(searching(t0 + 5 * s1, t0, t0 + s1, false, false));
+        assert(!searching(t0 + s1, t0, 0, true, true));
+
+        // How heavy the traffic on the home network is.
+        AwdlBulkDetector d{};
+        (void)d.note(t0, 0, 0);
+        (void)d.note(t0 + s1, 0, kAwdlEn0HeavyFrames - 1);
+        assert(d.en0Bulk && !d.en0Heavy(t0 + s1));
+        (void)d.note(t0 + 2 * s1, 0, 2 * kAwdlEn0HeavyFrames);
+        assert(d.en0Heavy(t0 + 2 * s1) && d.en0Heavy(t0 + 4 * s1) && !d.en0Heavy(t0 + 5 * s1));
+        // The listener was away for 20 s: what passed meanwhile is not a rate.
+        AwdlBulkDetector g{};
+        (void)g.note(t0, 0, 0);
+        (void)g.note(t0 + 20 * s1, 0, 5000);
+        assert(!g.en0Heavy(t0 + 20 * s1));
+        d.clear();
+        assert(!d.en0Heavy(t0 + 2 * s1));
+    }
+
+    // v54: visits to channel 6.
+    {
+        const uint64_t s1 = 1000000ULL, ms = 1000ULL, t0 = 1000 * s1;
+        const uint8_t phone[6] = {2, 0, 0, 0, 0, 1}, other[6] = {2, 0, 0, 0, 0, 2};
+        // A search with nobody nearby on 149, up to the start of its first visit.
+        auto toVisit = [&](ChannelSearch &c, uint64_t t) {
+            for (; !c.tick(t, true, false, true, 149); t += 20 * ms)
+                assert(t < t0 + 3600 * s1);
+            return t;
+        };
+
+        // No search, no visit, however long.
+        ChannelSearch q{};
+        q.arrived(t0);
+        for (uint64_t t = t0; t < t0 + 3600 * s1; t += s1)
+            assert(!q.tick(t, false, false, true, 149) && q.channelFor(t, 149, true, true) == 149);
+        assert(q.visits == 0 && q.searches == 0 && q.searchFloor(t0) == kQuotaLevelIdle);
+
+        // The listener has been on 149 for hours when the search starts: 149 gets its 5 s first.
+        ChannelSearch c{};
+        c.arrived(t0 - 900 * s1);
+        assert(!c.tick(t0, true, false, true, 149) && c.searchFloor(t0) == kQuotaLevelSetup);
+        uint64_t t = toVisit(c, t0);
+        assert(t == t0 + kVisitEveryUS && c.visits == 1 && c.searches == 1);
+        assert(c.channelFor(t, 149, true, true) == 6 && c.searchFloor(t) == kQuotaLevelActive);
+        // Only beside a home network on another channel, and only if the gate allows channel 6.
+        assert(c.channelFor(t, 149, false, true) == 149 && c.channelFor(t, 149, true, false) == 149);
+        // Two AWDL periods, and over without anyone having to end it.
+        assert(c.channelFor(t + 2 * 1024 * 1024, 149, true, true) == 6);
+        assert(c.channelFor(t + kVisitUS, 149, true, true) == 149);
+        // The share for the return is set before the next tick has seen that the visit is over.
+        assert(c.searchFloor(t + kVisitUS) == kQuotaLevelSetup);
+        assert(!c.tick(t + kVisitUS, true, false, true, 6) && c.visitChannel == 0);
+        assert(c.searchFloor(t + kVisitUS) == kQuotaLevelSetup);
+
+        // A 45 s attempt with nobody there: four visits, 35 s of it on 149. An endless search has no more.
+        ChannelSearch l{};
+        uint64_t on6 = 0;
+        unsigned moves = 0, at = 149;
+        for (t = t0; t < t0 + 900 * s1; t += 20 * ms) {
+            // As the driver: the tick first asks where to be, and moves the listener before anything else.
+            const unsigned want = l.channelFor(t, 149, true, true);
+            if (want != at) {
+                at = want;
+                l.arrived(t);
+                moves++;
+            }
+            (void)l.tick(t, true, false, true, at);
+            on6 += at == 6 ? 20 * ms : 0;
+            if (t == t0 + 45 * s1)
+                assert(l.visits == 4 && on6 < 10 * s1);
+        }
+        assert(l.visits == kVisitsPerSearch && l.searches == 1 && moves == 2 * kVisitsPerSearch && at == 149);
+        // The next search has its own.
+        assert(!l.tick(t, false, false, true, 149) && toVisit(l, t) && l.searches == 2);
+
+        // Visits that find nobody get fewer: two attempts with four each, then two each. A device that is only on
+        // channel 6 changes that back; one that is on both channels doesn't, as it can be met on 149.
+        auto lonely = [&](ChannelSearch &c, uint64_t from) {
+            const uint32_t before = c.visits;
+            unsigned now = 149;
+            for (uint64_t u = from; u < from + 45 * s1; u += 20 * ms) {
+                const unsigned want = c.channelFor(u, 149, true, true);
+                if (want != now) {
+                    now = want;
+                    c.arrived(u);
+                }
+                (void)c.tick(u, true, false, true, now);
+            }
+            (void)c.tick(from + 60 * s1, false, false, true, 149);
+            return c.visits - before;
+        };
+        ChannelSearch f{};
+        assert(lonely(f, t0) == 4 && lonely(f, t0 + 100 * s1) == 4 && f.inVain == kVisitsInVain);
+        assert(lonely(f, t0 + 200 * s1) == 2 && lonely(f, t0 + 300 * s1) == 2);
+        uint64_t fv = toVisit(f, t0 + 400 * s1);
+        f.heard(fv + 300 * ms, 6, other, -50, true, true);
+        assert(!f.tick(fv + 30 * s1, false, false, true, 149) && lonely(f, t0 + 500 * s1) == 2);
+        fv = toVisit(f, t0 + 600 * s1);
+        f.heard(fv + 300 * ms, 6, phone, -50, true, false);
+        assert(!f.tick(fv + 30 * s1, false, false, true, 149) && lonely(f, t0 + 700 * s1) == 4);
+
+        // The phone is only on channel 6 (no 149 in its schedule): stay, but not for ever without data.
+        ChannelSearch o{};
+        const uint64_t ov = toVisit(o, t0);
+        for (t = ov; o.channelFor(t, 149, true, true) == 6; t += 500 * ms) {
+            o.heard(t, 6, phone, -50, true, false);
+            assert(!o.tick(t, true, false, true, 6) && t < ov + 60 * s1);
+        }
+        assert(t - ov >= kVisitStayMaxUS && t - ov <= kVisitStayMaxUS + s1 && o.onlyFrames > 20);
+        // Its data keeps the listener there through a transfer of two minutes, and unicast to it goes out.
+        ChannelSearch x{};
+        const uint64_t xv = toVisit(x, t0);
+        x.heard(xv + 300 * ms, 6, phone, -50, true, false);
+        for (t = xv + 400 * ms; t < xv + 120 * s1; t += 500 * ms) {
+            x.dataFrom(t, 6, phone);
+            assert(!x.holdFor(t, 6, phone, t0) && !x.tick(t, true, true, true, 6));
+            assert(x.channelFor(t, 149, true, true) == 6);
+        }
+        assert(x.channelFor(t + kVisitStayUS, 149, true, true) == 149 && x.sentBack == 0);
+        // Data from another device doesn't.
+        x.dataFrom(t, 6, other);
+        assert(x.channelFor(t + kVisitStayUS, 149, true, true) == 149);
+
+        // macOS answers a sender that waits on 149 ("Accept" after 20 s) in the middle of a visit: back at once, and the
+        // frame waits. Our own sending never holds the listener on channel 6.
+        ChannelSearch h{};
+        const uint64_t hv = toVisit(h, t0);
+        // A device that hasn't been heard on 149 lately may as well be on channel 6: its frame doesn't end the visit.
+        assert(!h.holdFor(hv + 400 * ms, 6, other, 0) && !h.holdFor(hv + 400 * ms, 6, other, hv + 400 * ms - kOnMainUS));
+        assert(h.sentBack == 0 && h.channelFor(hv + 400 * ms, 149, true, true) == 6);
+        assert(h.holdFor(hv + 500 * ms, 6, other, hv - s1) && h.channelFor(hv + 500 * ms, 149, true, true) == 149);
+        assert(h.holdFor(hv + 501 * ms, 6, other, hv - s1) && h.sentBack == 1);
+        assert(!h.tick(hv + 520 * ms, true, true, true, 6) && h.visitChannel == 0);
+        assert(!h.holdFor(hv + 540 * ms, 149, other, hv - s1));
+        // Also while it stays for the phone.
+        ChannelSearch y{};
+        const uint64_t yv = toVisit(y, t0);
+        y.heard(yv + 300 * ms, 6, phone, -50, true, false);
+        assert(!y.holdFor(yv + 400 * ms, 6, phone, yv - s1) && y.holdFor(yv + 400 * ms, 6, other, yv - s1));
+        assert(y.channelFor(yv + 400 * ms, 149, true, true) == 149);
+
+        // A nearby device that has 149 too: no longer there than planned, then the largest share for 5 s. It doesn't hide
+        // the phone, which is on channel 6 in the same slot.
+        ChannelSearch m{};
+        const uint64_t mv = toVisit(m, t0);
+        m.heard(mv + 300 * ms, 6, other, -50, true, true);
+        assert(m.metFrames == 1 && m.visitUntilUS == mv + kVisitUS);
+        assert(!m.tick(mv + kVisitUS, true, false, true, 6) && m.visitChannel == 0);
+        assert(m.searchFloor(mv + kVisitUS) == kQuotaLevelActive);
+        assert(m.searchFloor(mv + 300 * ms + kVisitEveryUS) == kQuotaLevelSetup);
+        ChannelSearch z{};
+        const uint64_t zv = toVisit(z, t0);
+        z.heard(zv + 300 * ms, 6, other, -50, true, true);
+        z.heard(zv + 320 * ms, 6, phone, -50, true, false);
+        assert(z.staying && !memcmp(z.only, phone, 6) && z.visitUntilUS == zv + 320 * ms + kVisitStayUS);
+        // A neighbour's device through the wall changes nothing, nor does a frame without a readable schedule.
+        ChannelSearch w{};
+        const uint64_t wv = toVisit(w, t0);
+        w.heard(wv + ms, 6, other, -80, true, false);
+        w.heard(wv + ms, 6, other, -80, true, true);
+        w.heard(wv + ms, 6, other, -50, false, false);
+        assert(w.visitUntilUS == wv + kVisitUS && w.nearbyFrames == 1 && !w.metFrames && !w.onlyFrames && !w.staying);
+
+        // Someone else nearby on 149 makes the visits rarer, but there still are visits.
+        ChannelSearch n{};
+        for (t = t0; !n.tick(t, true, false, true, 149); t += 20 * ms)
+            n.heard(t, 149, other, -50, true, true);
+        assert(t == t0 + kVisitEveryNearbyUS);
+        // Data flowing with a peer, or no leave to visit: none. Nor when the listener already is on channel 6.
+        ChannelSearch k{};
+        for (t = t0; t < t0 + 60 * s1; t += 20 * ms)
+            assert(!k.tick(t, true, true, true, 149) && !k.tick(t, true, false, false, 149) &&
+                   !k.tick(t, true, false, true, 6));
+    }
+
+    // v54: a larger share at once, a smaller one after 3 s without a break.
+    {
+        const uint64_t s1 = 1000000ULL, t0 = 1000 * s1;
+        QuotaSettle q{};
+        assert(q.settle(t0, kQuotaLevelIdle, kQuotaLevelSetup, false) == kQuotaLevelSetup);
+        assert(q.settle(t0, kQuotaLevelSetup, kQuotaLevelPeer, false) == kQuotaLevelSetup);
+        assert(q.settle(t0 + 2 * s1, kQuotaLevelSetup, kQuotaLevelIdle, false) == kQuotaLevelSetup);
+        assert(q.settle(t0 + 3 * s1, kQuotaLevelSetup, kQuotaLevelIdle, false) == kQuotaLevelIdle);
+        // A break starts the 3 s again.
+        assert(q.settle(t0 + 4 * s1, kQuotaLevelSetup, kQuotaLevelPeer, false) == kQuotaLevelSetup);
+        assert(q.settle(t0 + 6 * s1, kQuotaLevelSetup, kQuotaLevelSetup, false) == kQuotaLevelSetup);
+        assert(q.settle(t0 + 8 * s1, kQuotaLevelSetup, kQuotaLevelPeer, false) == kQuotaLevelSetup);
+        assert(q.settle(t0 + 11 * s1, kQuotaLevelSetup, kQuotaLevelPeer, false) == kQuotaLevelPeer);
+        // en0-bulk is the smallest share although its number is above idle's.
+        assert(q.settle(t0 + 20 * s1, kQuotaLevelIdle, kQuotaLevelEn0Bulk, false) == kQuotaLevelIdle);
+        assert(q.settle(t0 + 21 * s1, kQuotaLevelEn0Bulk, kQuotaLevelIdle, false) == kQuotaLevelIdle);
+        // The station guard and a real LAN transfer don't wait.
+        assert(q.settle(t0 + 30 * s1, kQuotaLevelActive, kQuotaLevelIdle, true) == kQuotaLevelIdle);
+        assert(q.settle(t0 + 31 * s1, kQuotaLevelActive, kQuotaLevelEn0Bulk, true) == kQuotaLevelEn0Bulk);
+        // As Linux: 32 against 36 of 128 isn't worth a command; the station's low latency is.
+        assert(!quotaWorthSending(kQuotaLevelIdle, kQuotaLevelPeer) && !quotaWorthSending(kQuotaLevelPeer, kQuotaLevelIdle));
+        assert(quotaWorthSending(kQuotaLevelIdle, kQuotaLevelEn0Bulk) && quotaWorthSending(kQuotaLevelSetup, kQuotaLevelPeer));
+        assert(!quotaWorthSending(kQuotaLevelSetup, kQuotaLevelSetup));
+    }
+
     return 0;
 }

@@ -63,6 +63,10 @@ static uint8_t iwm_awdl_ka_buf[IwmAwdl::kAfKeepaliveMaxBytes];
 static ItlAWDL::PendingAddbaRequests iwm_awdl_ba_pending;
 /* Two-channel awdl0 bulk detector (gates active 84/44 quota boost so en0 multipath stays unstarved). */
 static IwmAwdl::AwdlBulkDetector iwm_awdl_bulk{};
+/* v54: visits to channel 6 while macOS searches. Written inside the main command gate only; iwm_awdl_place() reads it. */
+static IwmAwdl::ChannelSearch iwm_awdl_search{};
+/* v54: when a smaller time share is due (sc_nswq only). */
+static IwmAwdl::QuotaSettle iwm_awdl_settle{};
 
 /* One AWDL data frame for awdl0, with the four zero bytes after it awdl0 expects (RX is in the gate). */
 static uint8_t iwm_awdl_data_buf[2304 + 4];
@@ -88,14 +92,14 @@ extern bool itlAWDLPeekTransmitHead(IOEthernetController *, uint8_t *, size_t, s
  * iwm_send_cmd() returns ENOSPC when the command ring's current slot is still
  * busy with an earlier command: nothing was sent. That happens during a scan
  * or reassociation burst and is transient, so every listener command retries
- * it briefly (10 tries, 2 ms apart = 20 ms) before returning. Task context
+ * it (IwmAwdl::kCmdTries, 2 ms apart) before returning. Task context
  * only, never inside the gate (the gate's lambdas below send no commands).
  */
 #define IWM_AWDL_RETRY(expr) ({                                         \
         int _awdl_err;                                                  \
         for (int _awdl_try = 0;; _awdl_try++) {                         \
             _awdl_err = (expr);                                         \
-            if (_awdl_err != ENOSPC || _awdl_try >= 9 ||                \
+            if (_awdl_err != ENOSPC || _awdl_try >= IwmAwdl::kCmdTries - 1 || \
                 (sc->sc_flags & IWM_FLAG_SHUTDOWN))                     \
                 break;                                                  \
             sc->sc_awdl_cmd_retries++;                                  \
@@ -171,10 +175,14 @@ iwm_awdl_attach(struct iwm_softc *sc)
     iwm_awdl_af_keepalive.clear();
     iwm_awdl_ba_pending.clear();
     iwm_awdl_bulk.clear();
+    iwm_awdl_search.clear();
+    iwm_awdl_settle.clear();
     sc->sc_awdl_ba_failed_gen = -1;
     /* Two-channel mode: the listener on PHY 1 when the station isn't on an allowed AWDL channel. */
     sc->sc_awdl_multi_enabled = sc->sc_awdl_sta_enabled &&
         PE_parse_boot_argn("-iwmawdlmulti", &dummy, sizeof(dummy));
+    sc->sc_awdl_visits_enabled = sc->sc_awdl_multi_enabled &&
+        !PE_parse_boot_argn("-iwmawdlnovisit", &dummy, sizeof(dummy));
     timeout_set(&sc->sc_awdl_tx_to, iwm_awdl_tx_timeout, sc);
     task_set(&sc->awdl_tx_task, iwm_awdl_tx_task, sc, "awdl_tx_task");
     sc->sc_awdl_lock = IOLockAlloc();
@@ -319,7 +327,7 @@ iwm_awdl_own_binding_cmd(struct iwm_softc *sc, uint32_t action)
     return err;
 }
 
-/* Where the listener should be now (IwmAwdl::choosePlacement); channel 0 = nowhere. */
+/* Where the listener should be now (IwmAwdl::choosePlacement, and a visit on top); channel 0 = nowhere. */
 void ItlIwm::
 iwm_awdl_place(struct iwm_softc *sc, unsigned *channel, bool *multi)
 {
@@ -333,8 +341,20 @@ iwm_awdl_place(struct iwm_softc *sc, unsigned *channel, bool *multi)
         iwm_lar_awdl_refusal(sc, 6, NULL), iwm_lar_awdl_refusal(sc, 44, NULL),
         iwm_lar_awdl_refusal(sc, 149, NULL), iwm_lar_awdl_refusal(sc, st, NULL),
         sc->sc_awdl_multi_enabled != 0);
-    *channel = pl.channel;
+    sc->sc_awdl_main_ch = pl.channel;
+    *channel = !pl.channel ? 0 :
+        iwm_awdl_search.channelFor(iwm_awdl_uptime_us(), pl.channel, pl.multi,
+                                   !iwm_lar_awdl_refusal(sc, IwmAwdl::kVisitChannel, NULL));
     *multi = pl.multi;
+}
+
+/* v54: the time share the listener starts with on a channel, so that a visit doesn't need a second TIME_QUOTA. */
+static uint8_t
+iwm_awdl_first_level(struct iwm_softc *sc)
+{
+    const uint64_t now = iwm_awdl_uptime_us();
+    return IwmAwdl::quotaLevelWanted(now, false, 0, 0, 0, false, 0, sc->sc_awdl_infra_miss_us,
+                                     iwm_awdl_search.searchFloor(now));
 }
 
 static void
@@ -374,7 +394,7 @@ iwm_awdl_sta_add(struct iwm_softc *sc)
                              IWM_MAX_TID_COUNT, 0);
         iwm_nic_unlock(sc);
         /* The retry sleeps with the NIC lock released. */
-        if (err != ENOSPC || attempt >= 9)
+        if (err != ENOSPC || attempt >= IwmAwdl::kCmdTries - 1)
             break;
         sc->sc_awdl_cmd_retries++;
         IOSleep(2);
@@ -546,7 +566,8 @@ iwm_awdl_mac_add(struct iwm_softc *sc)
     stage = 2;
     if (multi) {
         sc->sc_awdl_multi = 1;
-        sc->sc_awdl_quota_boost = 0;
+        sc->sc_awdl_quota_boost = (int)iwm_awdl_first_level(sc);
+        iwm_awdl_settle.clear();
         sc->sc_awdl_last_op = "quota";
         err = iwm_update_quotas(sc, in, 1);
         sc->sc_awdl_quota_sends++;
@@ -583,6 +604,7 @@ iwm_awdl_mac_add(struct iwm_softc *sc)
         iwm_awdl_rx_dups.clear();
         iwm_awdl_af_keepalive.clear();
         iwm_awdl_ba_pending.clear();
+        iwm_awdl_search.arrived(iwm_awdl_uptime_us());
     } else if (getMainCommandGate()) {
         getMainCommandGate()->runAction(
             [](OSObject *, void *, void *, void *, void *) -> IOReturn {
@@ -590,6 +612,7 @@ iwm_awdl_mac_add(struct iwm_softc *sc)
                 iwm_awdl_rx_dups.clear();
                 iwm_awdl_af_keepalive.clear();
                 iwm_awdl_ba_pending.clear();
+                iwm_awdl_search.arrived(iwm_awdl_uptime_us());
                 return kIOReturnSuccess;
             });
     }
@@ -793,7 +816,14 @@ iwm_awdl_mac_update(struct iwm_softc *sc, const char *why)
             !(sc->sc_flags & IWM_FLAG_SHUTDOWN)) {
             sc->sc_awdl_want_ch = want;
             sc->sc_awdl_want_multi = wantMulti;
-            iwm_awdl_mac_add(sc);
+            const int err = iwm_awdl_mac_add(sc);
+            /* v54: nothing else would try again soon, and a visit must not leave the listener out. */
+            if (err && !sc->sc_awdl_active && !sc->sc_awdl_held && !sc->sc_awdl_latched &&
+                !(sc->sc_flags & IWM_FLAG_SHUTDOWN) &&
+                IwmAwdl::isTransientCmdErr(err, ENOSPC, EBUSY, ECANCELED, ENXIO)) {
+                sc->sc_awdl_add_retries++;
+                timeout_add_msec(&sc->sc_awdl_tx_to, IwmAwdl::kAddRetryMs);
+            }
         }
         IOLockUnlock(sc->sc_awdl_lock);
     }
@@ -886,6 +916,8 @@ iwm_awdl_note_rx(struct iwm_softc *sc, mbuf_t m, int chanidx, int rssi, uint32_t
                     if (sc->sc_awdl_ba_peer_added && !memcmp(frame + 10, sc->sc_awdl_ba_peer, IEEE80211_ADDR_LEN))
                         sc->sc_awdl_ba_last_us = now;
                     sc->sc_awdl_last_uc_us = now;
+                    sc->sc_awdl_contact_us = now;
+                    iwm_awdl_search.dataFrom(now, sc->sc_awdl_channel, frame + 10);
                     if (!(frame[10] & 1) && !(sc->sc_awdl_addr_known && !memcmp(frame + 10, sc->sc_awdl_addr, IEEE80211_ADDR_LEN)))
                         iwm_awdl_af_keepalive.noteData(frame + 10, now);
                 } else {
@@ -1038,7 +1070,13 @@ iwm_awdl_note_rx(struct iwm_softc *sc, mbuf_t m, int chanidx, int rssi, uint32_t
             ItlAWDL::SyncParseDiag pd{};
             ItlAWDL::PeerSyncInfo pi{};
             const bool pok = ItlAWDL::peerSyncFromAction(frame, len, &pi, nullptr, &pd);
+            const int dbm = rssi + IWM_MIN_DBM;
             iwm_awdl_peer_diag.noteSync(frame + 10, pok, pd, pi, uint8_t(sc->sc_awdl_channel));
+            iwm_awdl_peer_diag.noteHeard(frame + 10, rxNow, dbm, uint8_t(sc->sc_awdl_channel),
+                                         sc->sc_awdl_channel == sc->sc_awdl_main_ch);
+            iwm_awdl_search.heard(rxNow, sc->sc_awdl_channel, frame + 10, dbm, pok,
+                                  pok && IwmAwdl::scheduleHas(pi.channels, sizeof(pi.channels),
+                                                              sc->sc_awdl_main_ch));
         }
         if (sc->sc_awdl_awsync && !fromOwn && !(frame[10] & 1)) {
             if (iwm_awdl_peer_schedules.noteAction(frame + 10, frame, len, rxNow,
@@ -1121,8 +1159,9 @@ iwm_awdl_tx_timeout(void *arg)
 {
     struct iwm_softc *sc = (struct iwm_softc *)arg;
     ItlIwm *that = container_of(sc, ItlIwm, com);
+    /* Not active: the retry of an add (iwm_awdl_mac_update). */
     if (!(sc->sc_flags & IWM_FLAG_SHUTDOWN))
-        that->iwm_add_task(sc, sc->sc_nswq, &sc->awdl_tx_task);
+        that->iwm_add_task(sc, sc->sc_nswq, sc->sc_awdl_active ? &sc->awdl_tx_task : &sc->awdl_task);
 }
 
 void ItlIwm::
@@ -1151,6 +1190,8 @@ iwm_awdl_tx_one(struct iwm_softc *sc)
     /* The firmware's regulatory decision stands: checked before every tick. */
     iwm_awdl_place(sc, &want, &wantMulti);
     if (!want || want != sc->sc_awdl_channel || wantMulti != (sc->sc_awdl_multi != 0)) {
+        /* v54: the tick goes on, should the listener stay after all. A removal stops it, an add starts it again. */
+        timeout_add_msec(&sc->sc_awdl_tx_to, IwmAwdl::kIdleTickMs);
         iwm_add_task(sc, sc->sc_nswq, &sc->awdl_task);
         return;
     }
@@ -1164,15 +1205,44 @@ iwm_awdl_tx_one(struct iwm_softc *sc)
         /* LAN-peer en0 frames only: internet bulk on en0 must not starve awdl0 (v44). */
         const uint32_t en0Frames = sc->sc_awdl_en0_lan;
         const bool awdlBulk = iwm_awdl_bulk.note(afterPump, totalData, en0Frames);
+        const bool en0Heavy = iwm_awdl_bulk.en0Heavy(afterPump);
+        const bool guard = IwmAwdl::timeWithinUS(afterPump, sc->sc_awdl_infra_miss_us, IwmAwdl::kQuotaInfraGuardUS);
+        /* v54: macOS is searching: more time for the listener, and visits to channel 6 (IwmAwdl::ChannelSearch). */
+        struct SearchStep { uint64_t now; unsigned channel; bool searching, contact, mayVisit, started; } step = {
+            afterPump, sc->sc_awdl_channel,
+            IwmAwdl::searching(afterPump, sc->sc_awdl_last_mc_us, sc->sc_awdl_contact_us, iwm_awdl_bulk.en0Bulk,
+                               en0Heavy),
+            awdlBulk || IwmAwdl::timeWithinUS(afterPump, sc->sc_awdl_contact_us, IwmAwdl::kVisitContactUS),
+            /* A device with a Block Ack session would keep sending under it after the session is gone here. */
+            sc->sc_awdl_visits_enabled && !guard && !sc->sc_awdl_ba_peer_added &&
+                !iwm_lar_awdl_refusal(sc, IwmAwdl::kVisitChannel, NULL),
+            false
+        };
+        if (step.searching || iwm_awdl_search.isSearching || iwm_awdl_search.visitChannel)
+            getMainCommandGate()->runAction(
+                [](OSObject *, void *a0, void *, void *, void *) -> IOReturn {
+                    auto *s = static_cast<SearchStep *>(a0);
+                    s->started = iwm_awdl_search.tick(s->now, s->searching, s->contact, s->mayVisit, s->channel);
+                    return kIOReturnSuccess;
+                }, &step);
+        if (step.started) {
+            timeout_add_msec(&sc->sc_awdl_tx_to, IwmAwdl::kIdleTickMs);
+            iwm_add_task(sc, sc->sc_nswq, &sc->awdl_task);
+            return;
+        }
         const uint8_t wantLevel = IwmAwdl::quotaLevelWanted(afterPump, awdlBulk,
                                                             sc->sc_awdl_last_peer_svc_us,
                                                             sc->sc_awdl_last_peer_rx_us,
                                                             sc->sc_awdl_last_data_us,
                                                             iwm_awdl_bulk.en0Bulk,
                                                             sc->sc_awdl_last_uc_us,
-                                                            sc->sc_awdl_infra_miss_us);
-        if ((int)wantLevel != sc->sc_awdl_quota_boost && afterPump >= sc->sc_awdl_quota_retry_us)
-            iwm_awdl_set_quota_boost(sc, wantLevel);
+                                                            sc->sc_awdl_infra_miss_us,
+                                                            iwm_awdl_search.searchFloor(afterPump));
+        const uint8_t level = iwm_awdl_settle.settle(afterPump, (uint8_t)sc->sc_awdl_quota_boost, wantLevel,
+                                                     guard || en0Heavy);
+        if (IwmAwdl::quotaWorthSending((uint8_t)sc->sc_awdl_quota_boost, level) &&
+            afterPump >= sc->sc_awdl_quota_retry_us)
+            iwm_awdl_set_quota_boost(sc, level);
     }
     iwm_awdl_ba_handle(sc);
     const bool dataActive = moved == 2 ||
@@ -1761,22 +1831,28 @@ iwm_awdl_data_pump_in_gate(struct iwm_softc *sc, bool serviceSkywalk)
      */
     while (sc->sc_awdl_active && sc->sc_awdl_sta_active && !sc->sc_awdl_held && ic->ic_bss &&
            sc->txq[IwmAwdl::kQueue].queued < (int)IwmAwdl::kDataTxQueued) {
-        if (sc->sc_awdl_gate_enabled) {
+        if (sc->sc_awdl_gate_enabled || iwm_awdl_search.visitChannel) {
             uint8_t headBuf[96];
             size_t headLen = 0;
             uint8_t targetMac[6];
             if (itlAWDLPeekTransmitHead(getController(), headBuf, sizeof(headBuf), &headLen) &&
                 IwmAwdl::extractEthTxTarget(headBuf, headLen, targetMac)) {
                 const uint64_t gateNow = iwm_awdl_uptime_us();
-                IwmAwdl::GateCounters gc{};
-                const bool closed = iwm_awdl_peer_schedules.gateClosedFor(targetMac, gateNow, &gc, !sc->sc_awdl_multi);
-                sc->sc_awdl_gate_holds += gc.holds;
-                sc->sc_awdl_gate_away += gc.awayTicks;
-                sc->sc_awdl_gate_doze += gc.dozeTicks;
-                sc->sc_awdl_gate_forced += gc.forced;
-                sc->sc_awdl_gate_last_pres = gc.lastPresent;
-                if (closed)
+                /* v54: on a visit to channel 6, and this device is on the main channel: the frame waits for the return. */
+                const auto *known = iwm_awdl_peer_diag.find(targetMac);
+                if (iwm_awdl_search.holdFor(gateNow, sc->sc_awdl_channel, targetMac, known ? known->onMainUS : 0))
                     break;
+                if (sc->sc_awdl_gate_enabled) {
+                    IwmAwdl::GateCounters gc{};
+                    const bool closed = iwm_awdl_peer_schedules.gateClosedFor(targetMac, gateNow, &gc, !sc->sc_awdl_multi);
+                    sc->sc_awdl_gate_holds += gc.holds;
+                    sc->sc_awdl_gate_away += gc.awayTicks;
+                    sc->sc_awdl_gate_doze += gc.dozeTicks;
+                    sc->sc_awdl_gate_forced += gc.forced;
+                    sc->sc_awdl_gate_last_pres = gc.lastPresent;
+                    if (closed)
+                        break;
+                }
             }
         }
         mbuf_t m = NULL;
@@ -1838,6 +1914,8 @@ iwm_awdl_data_pump_in_gate(struct iwm_softc *sc, bool serviceSkywalk)
         }
         sc->sc_awdl_data_tx++;
         sent++;
+        if (kind == IwmAwdl::kKindDataGroup)
+            sc->sc_awdl_last_mc_us = txNow;
         if (ndpUc) {
             const int ucSlot = sc->txq[IwmAwdl::kQueue].cur;
             sc->sc_awdl_slot_kind[ucSlot] = IwmAwdl::kKindDataUcastShort;
@@ -1961,6 +2039,7 @@ iwm_awdl_tx_done(struct iwm_softc *sc, uint32_t status, int slot, uint8_t retrie
             if (ok) {
                 sc->sc_awdl_d_uc_ok++;
                 sc->sc_awdl_d_last_uc_ack_us = now;
+                sc->sc_awdl_contact_us = now;
                 if (hasPeer && sc->sc_awdl_awsync)
                     iwm_awdl_peer_schedules.noteTxAck(slotPeer, now);
                 if (hasPeer && sc->sc_awdl_ba_peer_added && !memcmp(slotPeer, sc->sc_awdl_ba_peer, IEEE80211_ADDR_LEN))
@@ -2203,6 +2282,32 @@ iwm_awdl_publish(struct iwm_softc *sc)
         }
         p[sizeof(p) - 1] = 0;
         root->setProperty("ITLIwmAwdlPeerSched", p);
+    }
+    {
+        /* v54: when, how loud (dBm) and where each peer was heard, and what the search for one does. */
+        const uint64_t now = iwm_awdl_uptime_us();
+        auto ago = [now](uint64_t t) -> unsigned { return t && now > t ? (unsigned)((now - t) / 1000000ULL) : 0U; };
+        char h[640];
+        int o = snprintf(h, sizeof(h), "-");
+        for (unsigned i = 0, n = 0; i < 8 && o >= 0 && (size_t)o < sizeof(h) - 1; i++) {
+            const auto &e = iwm_awdl_peer_diag.entries[i];
+            if (!e.used || !e.firstUS)
+                continue;
+            if (!n++)
+                o = 0;
+            o += snprintf(h + o, sizeof(h) - o, "..:%02x:%02x best %d last %d on ch%u, first %us last %us ago, ch6 %u; ",
+                          e.peer[4], e.peer[5], e.bestDbm, e.lastDbm, e.lastChannel, ago(e.firstUS), ago(e.lastUS),
+                          e.onVisitChannel);
+        }
+        h[sizeof(h) - 1] = 0;
+        root->setProperty("ITLIwmAwdlPeerHeard", h);
+        const IwmAwdl::ChannelSearch &c = iwm_awdl_search;
+        snprintf(h, sizeof(h), "%s now %u last-mcast %us ago | searches %u visits %u (%u in vain, %s, now ch%u, main ch%u) sent-back %u | "
+                 "frames nearby %u both %u only-ch6 %u | add-retries %u",
+                 sc->sc_awdl_last_mc_us ? "used" : "unused", c.isSearching, ago(sc->sc_awdl_last_mc_us), c.searches,
+                 c.visits, c.inVain, sc->sc_awdl_visits_enabled ? "on" : "off", sc->sc_awdl_active ? sc->sc_awdl_channel : 0,
+                 sc->sc_awdl_main_ch, c.sentBack, c.nearbyFrames, c.metFrames, c.onlyFrames, sc->sc_awdl_add_retries);
+        root->setProperty("ITLIwmAwdlSearch", h);
     }
     {
         const uint64_t now = iwm_awdl_uptime_us();
