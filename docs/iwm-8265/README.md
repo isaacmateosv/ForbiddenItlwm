@@ -5,7 +5,9 @@ Intel Dual Band Wireless-AC 8265 (`8086:24fd`) with the stock, signed `iwlwifi-8
 
 - Base: `retropineaple/ForbiddenItlwm` @ `d9f31c0` (0.6.0-beta.3). GPL-2.0, as upstream.
 - Test machine: macOS 26.7.3 (25G342), OpenCore, booted from a separate USB stick (the internal EFI was never changed).
-- **Status: bidirectional AirDrop works (send + receive on the Yoga 920, ~98–99% unicast ACK on 5 GHz ch 149, `enable_netagent = 1`, zero firmware asserts in v16–v18; v19 refines `sendGate` for `two-channel` coexistence).** See [HISTORY.md](HISTORY.md).
+- **Status through v57** — earlier builds completed transfers both ways. Large receives can still stall, including
+  after QUIC moves to the LAN. The iPhone 6s and Bluetooth recovery after sleep still need repeatable tests.
+  See [hardware results](HISTORY.md).
 
 ## Hard constraints kept throughout
 
@@ -18,8 +20,12 @@ Intel Dual Band Wireless-AC 8265 (`8086:24fd`) with the stock, signed `iwlwifi-8
      Linux iwlwifi uses it; associated, AP Country IE present.
    - Both: radar (bit 4) refused, indoor-only refused, NO_IR (`!ACTIVE`; also `!IBSS` in the static map) relaxed only
      by cfg80211's GO-concurrent rule (same channel, or same U-NII band on 5 GHz, 165 exception).
-   - Not ported from iwx: beacon hints, `-itlawdlpeercctest`.
-3. **Any firmware error or failed listener command latches the listener off until the next boot.**
+   - The one extra exception since v45 is **static-NVM channel 149**. A recent U-NII-3 beacon with the same
+     Country IE as the associated AP can satisfy the band requirement for GO-concurrent. Radar and indoor-only
+     refusals still apply. No general beacon hint or peer-country override.
+3. **Firmware errors latch the listener off until the next boot.** Transient command-ring contention can retry.
+   Since v57 a missing `TIME_QUOTA` reply can also retry. Setup and removal retry once, and live quota changes
+   allow four retries before latching. A firmware `EIO` is never treated as a missing reply.
 
 ## What changed (code)
 
