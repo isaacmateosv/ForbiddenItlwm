@@ -42,7 +42,7 @@ Later milestones have individual commits on this branch.
 | v55 | `hal_iwm`: only frames from the access point to this station reach net80211 (`IwmAwdl::stationRx`). AWDL peers' data used to move the access point's Block Ack window, which cut ordinary home network traffic off for minutes (December 25 below). New `ITLIwmStationRx`: frames kept out, and where the home network's frames are dropped. Everything from v54 | Cold boot on December 25: loaded, no firmware error, not latched. An iPhone 15 Pro and a Mac sent the same 1.28 GB file: 4 min 14 s and 3 min 7 s, and the router answered pings throughout (`window below` stayed 0). Both began with a slow phase on `awdl0` (December 25, later). iPhone 6s and wakes not tested. Host tests: `iwm_station_rx_window` runs net80211's own window code beside an AWDL transfer. Without the filter 0 of 300 frames from the access point arrive afterwards, with it all 300 | ForbiddenItlwm `b5c439ae4324f187edde3e3dd5b6837cd39951cf97d048e5109cd1ec490ffd1f` (UUID `750F2348-CFD2-3282-A206-A3F8CFD59F5E`), BTLEAdvFixup = v54 |
 | v56 | `hal_iwm`: the Block Ack peer's AWDL data goes to `awdl0` in order (`IwmAwdl::RxOrder`): retried subframes used to arrive after their successors. A gap is waited for 100 ms at most, late frames still go up. New `ITLIwmAwdlOrder`; boot argument `-iwmawdlnoorder` switches it off. Everything from v55 | Cold boot on December 25: loaded, no firmware error. Its effect on speed isn't measured: no transfer began (December 25, later still), and 18 minutes after the boot a `TIME_QUOTA` without a reply latched the listener off. Host tests (`iwm_awdl_mac`): 60000 frames with 8% retried, 4328 look lost to the sender before, 0 after, none missing | ForbiddenItlwm `f4238fde002269a726c3f9958ff1181d411c36d65c3f376d6350caa544ddb36e` (UUID `ABE7DF86-A0BC-3564-80AC-81E544E1A8F6`), BTLEAdvFixup = v55 |
 | v57 | `hal_iwm`: a `TIME_QUOTA` whose reply doesn't come within 2 s is sent again instead of latching the listener off until the next boot (live changes allow four retries, setup and removal one, and a firmware error still latches). When there is no memory for a new RX buffer, only the frames in the old one are dropped, not the command replies behind them. New: `lost` in `ITLIwmAwdlQuota`, `kept` in `ITLIwmCmdRing`. Everything from v56 | Cold boot on December 26. Both loaded UUIDs and USB binary hashes match. Three wired receives completed, two starting on AWDL. The first stalled on the LAN until USB took over. A separate 39.4 MB receive completed over Wi-Fi. No latch, quota timeout or RX allocation failure recorded. The retry and wake fixes still need hardware evidence. Host tests passed all 44 parts. | ForbiddenItlwm `c26dad3dd3d2fc2e8e0bd6e758a644be43178ce548cadc970e8404184493c608` (UUID `1A88448E-F04F-3E0B-9847-DC6E7BDADD05`), BTLEAdvFixup = v56 |
-| v58 | `hal_iwm` accepts valid 20-byte single-TID Block Ack Requests from the active AWDL peer. Reordering waits 32 ms for a gap by default. A second peer cannot silently replace a busy Block Ack session. New `ITLIwmAwdlGaps` and `ITLIwmRxDrops` diagnostics | Built for testing. No hardware result yet | ForbiddenItlwm `f82bf0de74fc10b72f7f632397943ef7f6ef7eecb847e0ae737f4f0c7159341e` (UUID `1B95ED20-1102-3DB7-8EB1-22030794D38A`), BTLEAdvFixup = v57 |
+| v58 | `hal_iwm` accepts valid 20-byte single-TID Block Ack Requests from the active AWDL peer. Reordering waits 32 ms for a gap by default. A second peer cannot silently replace a busy Block Ack session. New `ITLIwmAwdlGaps` and `ITLIwmRxDrops` diagnostics | Cold boot on December 26: 10/10 wireless transfers passed across Mac B, iPhone 15 Pro, and iPhone 6s (4/4 pre-sleep, 6/6 post-wake after 3 Clamshell sleeps). Mac B 1.28 GB finished in 2 min 18 s (9.24 MB/s, 49 s faster than v55); iPhone 15 Pro 284.7 MB post-wake in 44.9 s (6.43 MB/s). v57 TIME_QUOTA retry proven (lost 1, recovered cleanly); v58 BAR handling proven (bar 1076, moved 815, released 1900, busy 46). 0 HW RX drops, 0 beacon misses, window below 0. Direct awdl0-only TCP (iPhone 6s) stayed ~100–220 KB/s due to two-channel 84/128 hop stalls. | ForbiddenItlwm `f82bf0de74fc10b72f7f632397943ef7f6ef7eecb847e0ae737f4f0c7159341e` (UUID `1B95ED20-1102-3DB7-8EB1-22030794D38A`), BTLEAdvFixup = v57 |
 
 ## December 22 and 23, 2026: Bluetooth dying, and videos the 6s never confirms
 
@@ -292,6 +292,54 @@ The firmware has one AWDL Block Ack peer slot. While its owner is active, a comp
 After five quiet seconds the driver queues DELBA for the previous sessions before changing peers. A queue
 failure keeps the old peer. This closes a code path that could silently evict it. No failure in these
 single-sender transfers has been attributed to that path.
+
+## December 26, 2026, later — v58 on hardware (pre-sleep, 3 sleeps, post-wake)
+
+Cold boot at `11:06:12` on December 26 (`after-boot.sh look`: matching kext UUIDs and SHA-256s, 0 seal failures,
+0 signature kills, 0 tainted pages). All 10 wireless transfers across Mac B, iPhone 15 Pro, and iPhone 6s passed
+(4/4 pre-sleep, 6/6 post-wake).
+
+### Pre-sleep (4/4 wireless passes)
+
+- **Mac B → Yoga (1.28 GB video):** **2 min 18 s** (138.3 s, avg 9.24 MB/s; 41 s / 40.6 MB on `awdl0`, migrated
+  cleanly to `en0` at ~12.8 MB/s; **49 s faster** than v55's 3 min 7 s).
+- **iPhone 15 Pro → Yoga (86.1 MB video):** **29.3 s** (avg 2.94 MB/s; migrated `awdl0 → en0` in 14.5 s).
+- **iPhone 6s → Yoga (2.59 MB photo):** **24.1 s** (116.5 KB/s, `awdl0` only).
+- **Yoga → iPhone 6s (photo):** **2.2 s** upload after `ASK` accept (`awdl0` only).
+
+**Direct `awdl0` TCP bottleneck (iPhone 6s):** a large video from the iPhone 6s streamed ~200 MB over `awdl0` only for
+~20 min at ~210 KB/s without disconnecting before `sharingd` cleaned up its placeholder at `11:40:17`. One-second
+counters showed unobstructed bursts around 1.8 MB/s broken by 1–4 s TCP RTO stalls whenever two-channel `TIME_QUOTA`
+(`84/128`, 65.6% ch 149 / 34.4% ch 161) hopped away for ~45 ms, dropping 25–53-frame A-MPDU bursts (~4.3% loss)
+despite `-47 dBm` RSSI, `0` HW RX drops, and `0` AP beacon misses.
+
+### Sleep/wake (3 real Clamshell Normal Sleeps: 39 s, 64 s, 60 s)
+
+- `after-wake.sh`: **3 wakes: 3 good, 0 bad, 0 without an answer** (BT controller back in 1.7 s, 2.2 s, 1.7 s;
+  `Stuck=0`, `SealRefused=0`, `SignRefused=0`, `failed-start flag: %00`, 90 commands answered in 5 s, 0 firmware
+  timeouts/kills).
+- macOS restarted `bluetoothd` itself on all 3 wakes (`0` needed 0.9.7's stuck-restart path — non-interference
+  verified; the stuck-restart trigger remains unobserved).
+
+### Post-wake (6/6 wireless passes)
+
+| Direction | File | Time | Avg speed | Path |
+|---|---|---|---|---|
+| iPhone 6s → Yoga | 698 KB photo | 7.6 s | 94.8 KB/s | `awdl0` |
+| Yoga → iPhone 6s | 276 KB photo | 50.6 s | `result=0` | `awdl0` |
+| iPhone 15 Pro → Yoga | 284.7 MB video | 44.9 s | 6.43 MB/s | `awdl0 → en0` (18.6 s) |
+| Mac B → Yoga | 29.6 MB video | 29.2 s | 1.02 MB/s | `awdl0 → en0` (24.6 s) |
+| Yoga → Mac B (#1) | 15.5 MB video | 51.2 s | 340 KB/s | `awdl0 → en0` (28.8 s) |
+| Yoga → Mac B (#2) | 17.5 MB video | 24.8 s | 918 KB/s | `awdl0 → en0` (7.0 s) |
+
+### Driver fixes proven on hardware
+
+- **v57 `TIME_QUOTA` retry:** `ITLIwmAwdlQuota: sends 165 err 1 lost 1` — single transient `0x2c` timeout recovered
+  cleanly without latching AWDL off across the whole session and 3 sleeps.
+- **v58 20-byte BAR handling & busy BA-peer guard:**
+  `ITLIwmAwdlGaps: wait 32ms | bar 1076 moved 815 released 1900 | skipped bar 6914 timeout 3546 window 330 | busy 46`.
+- **Clean home-network coexistence:** `ITLIwmRxDrops` all `0`, `ITLIwmStationRx` `window below 0` across 228,754
+  AWDL frames, `ITLIwmAwdlInfra` `bmiss 0 max 0 guards 0`, `ITLIwmAwdlMacLatched = No`.
 
 ## Findings worth keeping
 
