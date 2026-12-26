@@ -415,6 +415,8 @@ public:
     int    iwm_awdl_sta_add(struct iwm_softc *);
     void   iwm_awdl_sta_remove(struct iwm_softc *);
     static void    iwm_awdl_tx_timeout(void *);
+    static void    iwm_awdl_order_timeout(void *);
+    void   iwm_awdl_deliver_data(struct iwm_softc *, const uint8_t *, size_t);
     static void    iwm_awdl_tx_task(void *);
     void   iwm_awdl_tx_one(struct iwm_softc *);
     void   iwm_awdl_tx_fill(struct iwm_softc *, struct iwm_tx_cmd *, const struct ieee80211_frame *, size_t);

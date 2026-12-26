@@ -710,6 +710,11 @@ struct iwm_softc {
     uint16_t sc_awdl_ba_seq;
     uint64_t sc_awdl_ba_last_us;
     uint32_t sc_awdl_ba_sessions, sc_awdl_ba_answers, sc_awdl_ba_delbas, sc_awdl_ba_status;
+    /* v56: where each session starts, for IwmAwdl::RxOrder. Written before the TID's bit in sc_awdl_ba_tids. */
+    int sc_awdl_order_enabled;
+    uint16_t sc_awdl_ba_tid_ssn[8], sc_awdl_ba_tid_window[8];
+    uint8_t sc_awdl_ba_tid_session[8];
+    CTimeout *sc_awdl_order_to;
     uint64_t sc_awdl_d_last_rx_us;
     uint32_t sc_awdl_cmd_retries;
     /* Command-ring leak/recovery telemetry (ITLIwmCmdRing). */

@@ -857,6 +857,223 @@ struct PeerRxDupFilter {
     }
 };
 
+/*
+ * v56: puts a Block Ack session's frames back in order before awdl0 sees them, as 802.11 asks of
+ * the receiver. The 8265 firmware acknowledges the A-MPDU but doesn't reorder it, so a retried
+ * subframe used to reach macOS after its successors, which QUIC and TCP take for a loss.
+ *
+ * Nothing is dropped for being late: a frame below the window goes straight up. Only a second copy
+ * of a frame that is still waiting is. A frame waits kOrderWaitUS at most (Linux: also 100 ms).
+ * Everything runs inside the main command gate; no allocation.
+ */
+constexpr uint64_t kOrderWaitUS = 100000ULL;
+constexpr unsigned kOrderSlots = 64;
+constexpr size_t kOrderFrameMax = 2304;
+
+struct RxOrder {
+    struct Slot { uint64_t us; uint16_t length; uint8_t bytes[kOrderFrameMax]; };
+    struct Tid {
+        bool on;
+        uint8_t session;
+        uint16_t window, start;
+        unsigned held;
+        uint8_t slot[kOrderSlots];      /* index + 1 into slots, by sequence number % 64; 0 = empty */
+    };
+    Tid tids[8];
+    uint64_t used;
+    Slot slots[kOrderSlots];
+    uint32_t nInOrder, nHeld, nLate, nSkipped, nExpired, nResync, nDup, nFull;
+    unsigned maxHeld;
+    uint64_t maxWaitUS;
+
+    /* The last frame handed up without a session, per TID: a session may start with some already here. */
+    struct Before { bool seen; uint8_t peer[6]; uint16_t seq; } before[8];
+
+    static constexpr uint16_t seqDiff(uint16_t a, uint16_t b) { return uint16_t((a - b) & 0xfffu); }
+
+    /* Forgets waiting frames and sessions; the counters stay. */
+    void clear() { memset(tids, 0, sizeof(tids)); memset(before, 0, sizeof(before)); used = 0; }
+
+    void noteBefore(const uint8_t peer[6], unsigned tid, uint16_t seq)
+    {
+        if (tid >= 8)
+            return;
+        before[tid].seen = true;
+        memcpy(before[tid].peer, peer, 6);
+        before[tid].seq = seq & 0xfffu;
+    }
+
+    unsigned waiting() const
+    {
+        unsigned n = 0;
+        for (const Tid &q : tids)
+            n += q.held;
+        return n;
+    }
+
+    /* A frame of `session` on `tid`. deliver(bytes, length) gets this and any waiting frames, in order. */
+    template <class Deliver>
+    void frame(const uint8_t peer[6], unsigned tid, uint8_t session, uint16_t ssn, uint16_t window, uint16_t seq,
+               const uint8_t *bytes, size_t length, uint64_t nowUS, Deliver &&deliver)
+    {
+        if (tid >= 8 || length > kOrderFrameMax) {
+            deliver(bytes, length);
+            return;
+        }
+        Tid &q = tids[tid];
+        seq &= 0xfffu;
+        if (!q.on || q.session != session) {
+            end(tid, nowUS, deliver);
+            q.on = true;
+            q.session = session;
+            q.start = ssn & 0xfffu;
+            const uint16_t next = seqDiff(before[tid].seq, 0xfff);
+            if (before[tid].seen && !memcmp(before[tid].peer, peer, 6) && seqDiff(next, q.start) <= kOrderSlots)
+                q.start = next;
+            before[tid].seen = false;
+            q.window = window && window <= kOrderSlots ? window : uint16_t(kOrderSlots);
+        }
+        uint16_t ahead = seqDiff(seq, q.start);
+        const bool below = ahead >= 2048;
+        if (below ? 4096u - ahead > kOrderSlots : ahead >= q.window + kOrderSlots) {
+            /* Further off than a window can explain: the sender counts from somewhere else now. */
+            nResync++;
+            releaseTo(q, uint16_t(q.start + kOrderSlots), nowUS, deliver, false);
+            q.start = seq;
+            ahead = 0;
+        } else if (below) {
+            nLate++;
+            deliver(bytes, length);
+            return;
+        } else if (ahead >= q.window) {
+            releaseTo(q, uint16_t(seq - q.window + 1), nowUS, deliver, true);
+            drain(q, nowUS, deliver);
+            ahead = seqDiff(seq, q.start);
+        }
+        if (ahead == 0) {
+            nInOrder++;
+            q.start = seqDiff(seq, 0xfff);
+            deliver(bytes, length);
+            drain(q, nowUS, deliver);
+            return;
+        }
+        uint8_t &place = q.slot[seq % kOrderSlots];
+        if (place) {
+            nDup++;
+            return;
+        }
+        if (!~used) {
+            /* Only with several busy TIDs: this one goes up as it is. */
+            nFull++;
+            releaseTo(q, uint16_t(seq + 1), nowUS, deliver, true);
+            deliver(bytes, length);
+            drain(q, nowUS, deliver);
+            return;
+        }
+        const unsigned i = unsigned(__builtin_ctzll(~used));
+        used |= 1ULL << i;
+        slots[i].us = nowUS;
+        slots[i].length = uint16_t(length);
+        memcpy(slots[i].bytes, bytes, length);
+        place = uint8_t(i + 1);
+        nHeld++;
+        if (++q.held > maxHeld)
+            maxHeld = q.held;
+    }
+
+    /* The session is over: what still waits goes up, in order. */
+    template <class Deliver>
+    void end(unsigned tid, uint64_t nowUS, Deliver &&deliver)
+    {
+        if (tid >= 8 || !tids[tid].on)
+            return;
+        Tid &q = tids[tid];
+        q.on = false;
+        releaseTo(q, uint16_t(q.start + kOrderSlots), nowUS, deliver, false);
+    }
+
+    /* The peer's Block Ack request: it won't send anything before `ssn` again. */
+    template <class Deliver>
+    void moveTo(unsigned tid, uint16_t ssn, uint64_t nowUS, Deliver &&deliver)
+    {
+        if (tid >= 8 || !tids[tid].on)
+            return;
+        Tid &q = tids[tid];
+        const uint16_t ahead = seqDiff(ssn, q.start);
+        if (!ahead || ahead > 2u * kOrderSlots)
+            return;
+        releaseTo(q, ssn, nowUS, deliver, true);
+        drain(q, nowUS, deliver);
+    }
+
+    /* Gives up on gaps older than kOrderWaitUS. Returns the microseconds until the next check, 0 = none. */
+    template <class Deliver>
+    uint64_t expire(uint64_t nowUS, Deliver &&deliver)
+    {
+        uint64_t next = 0;
+        for (Tid &q : tids) {
+            if (!q.held)
+                continue;
+            int last = -1;
+            for (unsigned i = 0; i < kOrderSlots; i++) {
+                const uint8_t at = q.slot[(q.start + i) % kOrderSlots];
+                if (at && nowUS - slots[at - 1].us >= kOrderWaitUS)
+                    last = int(i);
+            }
+            if (last >= 0) {
+                nExpired++;
+                releaseTo(q, uint16_t(q.start + last + 1), nowUS, deliver, true);
+                drain(q, nowUS, deliver);
+            }
+            for (unsigned i = 0; q.held && i < kOrderSlots; i++) {
+                const uint8_t at = q.slot[i];
+                if (!at)
+                    continue;
+                const uint64_t age = nowUS - slots[at - 1].us;
+                const uint64_t left = age < kOrderWaitUS ? kOrderWaitUS - age : 1;
+                if (!next || left < next)
+                    next = left;
+            }
+        }
+        return next;
+    }
+
+private:
+    /* Moves the window's start to `to`, handing up what waited before it. */
+    template <class Deliver>
+    void releaseTo(Tid &q, uint16_t to, uint64_t nowUS, Deliver &&deliver, bool countGaps)
+    {
+        for (unsigned n = seqDiff(to & 0xfffu, q.start); n; n--) {
+            if (!releaseHead(q, nowUS, deliver) && countGaps)
+                nSkipped++;
+        }
+    }
+    template <class Deliver>
+    void drain(Tid &q, uint64_t nowUS, Deliver &&deliver)
+    {
+        while (q.held && q.slot[q.start % kOrderSlots])
+            releaseHead(q, nowUS, deliver);
+    }
+    /* The window moves before the frame goes up, and its slot is free only after. */
+    template <class Deliver>
+    bool releaseHead(Tid &q, uint64_t nowUS, Deliver &&deliver)
+    {
+        uint8_t &place = q.slot[q.start % kOrderSlots];
+        const uint8_t at = place;
+        place = 0;
+        q.start = seqDiff(q.start, 0xfff);
+        if (!at)
+            return false;
+        q.held--;
+        Slot &s = slots[at - 1];
+        if (nowUS > s.us && nowUS - s.us > maxWaitUS)
+            maxWaitUS = nowUS - s.us;
+        deliver(s.bytes, s.length);
+        used &= ~(1ULL << (at - 1));
+        return true;
+    }
+};
+
 /* Effective listener PHY width in MHz: PHY 1 is always 20 MHz; PHY 0 matches the station's BSS width. */
 constexpr unsigned listenerWidthMhz(bool multi, unsigned stationWidthMhz)
 {

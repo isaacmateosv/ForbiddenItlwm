@@ -3858,6 +3858,7 @@ iwm_stop(struct _ifnet *ifp)
     sc->sc_lar_logged_valid = 0;
     /* The device reset below takes the listener's MAC, binding, station and queue with it. */
     timeout_del(&sc->sc_awdl_tx_to);
+    timeout_del(&sc->sc_awdl_order_to);
     iwm_del_task(sc, sc->sc_nswq, &sc->awdl_tx_task);
     sc->sc_awdl_active = 0;
     sc->sc_awdl_sta_active = 0;

@@ -1,5 +1,6 @@
 #include <iwm_awdl.h>
 #include <cassert>
+#include <vector>
 #include <cstdio>
 #include <cstring>
 
@@ -1088,6 +1089,126 @@ int main()
         const uint8_t shortFrame[16] = {0x88};
         assert(stationRx(shortFrame, sizeof(shortFrame), own, ap, true) == StationRx::Own);
         assert(stationRx(nullptr, 0, own, ap, true) == StationRx::Own);
+    }
+
+    // v56: the Block Ack peer's frames back in order.
+    {
+        static RxOrder o{};
+        const uint8_t peer[6] = {2, 0, 0, 0, 0, 1}, otherPeer[6] = {2, 0, 0, 0, 0, 2};
+        std::vector<uint16_t> up;
+        const auto deliver = [&](const uint8_t *b, size_t n) {
+            assert(n == 40u + b[0] % 7u && b[n - 1] == 0xee);
+            up.push_back(uint16_t(b[0] | b[1] << 8));
+        };
+        uint64_t now = 1000000;
+        const auto rx = [&](uint16_t seq, unsigned tid = 0, uint8_t session = 1, uint16_t ssn = 100, uint16_t window = 64) {
+            uint8_t b[64] = {};
+            b[0] = uint8_t(seq);
+            b[1] = uint8_t(seq >> 8);
+            const size_t n = 40u + b[0] % 7u;
+            b[n - 1] = 0xee;
+            o.frame(peer, tid, session, ssn, window, seq, b, n, now, deliver);
+        };
+        const auto got = [&](std::vector<uint16_t> want) { const bool ok = up == want; up.clear(); return ok; };
+        const auto reset = [&] { o.clear(); up.clear(); };
+
+        // In order: straight up. A retried frame: its successors wait for it.
+        rx(100); rx(101); assert(got({100, 101}) && !o.used);
+        rx(103); rx(104); assert(got({}) && o.waiting() == 2);
+        rx(104); assert(o.nDup == 1 && o.waiting() == 2);
+        now += 5000; rx(102); assert(got({102, 103, 104}) && !o.used && o.maxWaitUS == 5000);
+        // Below the window: late, never dropped.
+        rx(90); assert(got({90}) && o.nLate == 1);
+
+        // A gap that never fills: given up after kOrderWaitUS, not before; younger frames keep waiting.
+        rx(106); now += 60000; rx(108); assert(got({}));
+        assert(o.expire(now, deliver) == 40000 && got({}));
+        now += 40000; assert(o.expire(now, deliver) == 60000 && got({106}) && o.nSkipped == 1);
+        now += 60000; assert(o.expire(now, deliver) == 0 && got({108}) && !o.used);
+        rx(105); assert(got({105}));
+        // An older frame behind a younger gap filler goes with everything before it.
+        rx(111); now += 90000; rx(110); now += 10000;
+        assert(o.expire(now, deliver) == 0 && got({110, 111}));
+
+        // Past the window's end: it slides, the lost ones are skipped.
+        rx(114); rx(112 + 64); assert(got({}) && o.waiting() == 2);
+        rx(112 + 66); assert(got({114}) && o.waiting() == 2);
+        // The Block Ack request moves it; an old, odd or empty one doesn't.
+        o.moveTo(0, 90, now, deliver); o.moveTo(0, 1000, now, deliver); o.moveTo(9, 0, now, deliver); assert(got({}));
+        o.moveTo(0, 176, now, deliver); assert(got({176}));
+        // A new session or the end of one hands up what waits, in order.
+        rx(178 + 2); rx(5, 0, 2, 5); assert(got({178, 180, 5}) && !o.used);
+        rx(8, 0, 2, 5); rx(7, 0, 2, 5); o.end(0, now, deliver); assert(got({7, 8}) && !o.used);
+        // Counting from elsewhere, forwards or backwards: no frame waits or is lost.
+        reset(); rx(100); rx(102); rx(900); rx(901); assert(got({100, 102, 900, 901}) && o.nResync == 1);
+        rx(100); rx(101); assert(got({100, 101}) && o.nResync == 2);
+        // Sequence numbers wrap.
+        reset(); rx(4094, 0, 3, 4094); rx(0, 0, 3, 4094); rx(1, 0, 3, 4094); rx(4095, 0, 3, 4094);
+        assert(got({4094, 4095, 0, 1}));
+        // Frames that came before the session was agreed leave no gap; another peer's don't count.
+        reset(); o.noteBefore(peer, 0, 102); rx(103); assert(got({103}) && !o.used);
+        reset(); o.noteBefore(otherPeer, 0, 102); rx(103); assert(got({}) && o.waiting() == 1);
+        reset(); o.noteBefore(peer, 0, 50); rx(100); assert(got({100}));
+        // TIDs are separate; with every slot taken a frame still goes up.
+        reset();
+        for (uint16_t i = 1; i < 64; i++) rx(uint16_t(100 + i), 0);
+        rx(101, 1); assert(got({}) && !~o.used);
+        rx(103, 1); assert(got({101, 103}) && o.nFull == 1 && o.waiting() == 63);
+        rx(100, 0); assert(up.size() == 64 && !o.used);
+        // Too long for a slot, or no such TID: straight up.
+        reset();
+        std::vector<uint8_t> big(kOrderFrameMax + 1);
+        size_t bigUp = 0;
+        o.frame(peer, 0, 1, 100, 64, 105, big.data(), big.size(), now, [&](const uint8_t *, size_t n) { bigUp = n; });
+        o.frame(peer, 8, 1, 100, 64, 105, big.data(), 10, now, [&](const uint8_t *, size_t n) { bigUp += n; });
+        assert(bigUp == big.size() + 10 && !o.used);
+
+        // A transfer as measured: A-MPDUs of up to 32, retried subframes in a later one, a few never sent again.
+        // `early` counts frames that see three or more later ones first, which QUIC takes for a loss.
+        const auto transfer = [&](bool ordered, unsigned retryPct, unsigned lostPerMille, unsigned &early, unsigned &missing) {
+            reset();
+            uint32_t rnd = 12345;
+            const auto random = [&](unsigned n) { rnd = rnd * 1103515245u + 12345u; return (rnd >> 16) % n; };
+            std::vector<unsigned> order;
+            const auto note = [&](const uint8_t *b, size_t) { order.push_back(b[0] | b[1] << 8 | b[2] << 16); };
+            std::vector<unsigned> pending;
+            unsigned next = 0, sent = 0, lost = 0;
+            const unsigned total = 60000;
+            while (next < total || !pending.empty()) {
+                const unsigned base = pending.empty() ? next : pending.front();
+                std::vector<unsigned> again, burst = pending;
+                while (burst.size() < 32 && next < total && next < base + 64) burst.push_back(next++);
+                for (unsigned n : burst) {
+                    if (random(1000) < lostPerMille) { lost++; continue; }
+                    if (random(100) < retryPct) { again.push_back(n); continue; }
+                    uint8_t b[8] = {uint8_t(n), uint8_t(n >> 8), uint8_t(n >> 16)};
+                    sent++;
+                    if (ordered) o.frame(peer, 0, 1, 0, 64, uint16_t(n & 0xfff), b, sizeof(b), now, note);
+                    else note(b, sizeof(b));
+                    now += 200;
+                }
+                now += 2000;
+                pending = again;
+                if (ordered) o.expire(now, note);
+            }
+            now += kOrderWaitUS;
+            if (ordered) o.expire(now, note);
+            assert(order.size() == sent && !o.used);
+            missing = total - unsigned(order.size()) - lost;
+            early = 0;
+            unsigned top[3] = {0, 0, 0}, seen = 0;
+            for (unsigned n : order) {
+                if (seen >= 3 && n < top[2]) early++;
+                for (unsigned i = 0, v = n; i < 3; i++) if (seen <= i || v > top[i]) { const unsigned t = top[i]; top[i] = v; v = t; }
+                seen++;
+            }
+        };
+        unsigned before = 0, after = 0, gone = 0;
+        transfer(false, 8, 0, before, gone); assert(!gone && before > 2000);
+        transfer(true, 8, 0, after, gone); assert(!gone && after == 0);
+        std::printf("awdl order: 60000 frames, 8%% retried: %u look lost before, %u after\n", before, after);
+        transfer(true, 8, 1, after, gone); assert(!gone && after == 0);
+        transfer(true, 30, 5, after, gone); assert(!gone && after == 0);
     }
 
     return 0;

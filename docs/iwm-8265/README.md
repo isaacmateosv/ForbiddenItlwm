@@ -59,6 +59,8 @@ From v54, `ITLIwmAwdlPeerHeard` says when, how loud and on which channel each AW
 `ITLIwmAwdlSearch` what the listener did while macOS was looking for one.
 From v55, `ITLIwmStationRx` counts the frames kept away from the home network's receive path, and where that path drops
 frames: `window below` climbing while pings fail means the Block Ack window is out of step.
+From v56, `ITLIwmAwdlOrder` shows the reordering of AWDL data: `held` frames waited for an earlier one, `gave-up` counts gaps
+that never filled. `-iwmawdlnoorder` switches it off.
 [`tools/collect-lar.sh`](tools/collect-lar.sh) writes a report; the test reports are in [`logs/`](logs/), redacted.
 
 ## Build

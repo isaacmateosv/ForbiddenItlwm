@@ -56,6 +56,8 @@ static IwmAwdl::PeerSchedules<32> iwm_awdl_peer_schedules;
 static IwmAwdl::PeerDiag<8> iwm_awdl_peer_diag;
 /* Per-peer 802.11 unicast RX duplicate filter (inside main command gate). */
 static IwmAwdl::PeerRxDupFilter<32> iwm_awdl_rx_dups;
+/* v56: the Block Ack peer's frames, back in order (inside main command gate). */
+static IwmAwdl::RxOrder iwm_awdl_rx_order;
 /* Two-channel Action-Frame keepalive cache (inside main command gate). */
 static IwmAwdl::PeerAfKeepalive<4> iwm_awdl_af_keepalive;
 static uint8_t iwm_awdl_ka_buf[IwmAwdl::kAfKeepaliveMaxBytes];
@@ -172,6 +174,7 @@ iwm_awdl_attach(struct iwm_softc *sc)
     iwm_awdl_peer_schedules.clear();
     iwm_awdl_peer_diag.clear();
     iwm_awdl_rx_dups.clear();
+    iwm_awdl_rx_order.clear();
     iwm_awdl_af_keepalive.clear();
     iwm_awdl_ba_pending.clear();
     iwm_awdl_bulk.clear();
@@ -184,6 +187,8 @@ iwm_awdl_attach(struct iwm_softc *sc)
     sc->sc_awdl_visits_enabled = sc->sc_awdl_multi_enabled &&
         !PE_parse_boot_argn("-iwmawdlnovisit", &dummy, sizeof(dummy));
     timeout_set(&sc->sc_awdl_tx_to, iwm_awdl_tx_timeout, sc);
+    timeout_set(&sc->sc_awdl_order_to, iwm_awdl_order_timeout, sc);
+    sc->sc_awdl_order_enabled = !PE_parse_boot_argn("-iwmawdlnoorder", &dummy, sizeof(dummy));
     task_set(&sc->awdl_tx_task, iwm_awdl_tx_task, sc, "awdl_tx_task");
     sc->sc_awdl_lock = IOLockAlloc();
     if (!sc->sc_awdl_lock)
@@ -461,6 +466,7 @@ iwm_awdl_sta_remove(struct iwm_softc *sc)
         memset(s->sc_awdl_slot_tx_us, 0, sizeof(s->sc_awdl_slot_tx_us));
         iwm_awdl_peer_schedules.clear();
         iwm_awdl_rx_dups.clear();
+        iwm_awdl_rx_order.clear();
         iwm_awdl_af_keepalive.clear();
         iwm_awdl_ba_pending.clear();
     };
@@ -480,6 +486,7 @@ iwm_awdl_sta_remove(struct iwm_softc *sc)
                 memset(s->sc_awdl_slot_tx_us, 0, sizeof(s->sc_awdl_slot_tx_us));
                 iwm_awdl_peer_schedules.clear();
                 iwm_awdl_rx_dups.clear();
+                iwm_awdl_rx_order.clear();
                 iwm_awdl_af_keepalive.clear();
                 iwm_awdl_ba_pending.clear();
                 return kIOReturnSuccess;
@@ -602,6 +609,7 @@ iwm_awdl_mac_add(struct iwm_softc *sc)
     if (getMainWorkLoop() && getMainWorkLoop()->inGate()) {
         iwm_awdl_peer_schedules.clear();
         iwm_awdl_rx_dups.clear();
+        iwm_awdl_rx_order.clear();
         iwm_awdl_af_keepalive.clear();
         iwm_awdl_ba_pending.clear();
         iwm_awdl_search.arrived(iwm_awdl_uptime_us());
@@ -610,6 +618,7 @@ iwm_awdl_mac_add(struct iwm_softc *sc)
             [](OSObject *, void *, void *, void *, void *) -> IOReturn {
                 iwm_awdl_peer_schedules.clear();
                 iwm_awdl_rx_dups.clear();
+                iwm_awdl_rx_order.clear();
                 iwm_awdl_af_keepalive.clear();
                 iwm_awdl_ba_pending.clear();
                 iwm_awdl_search.arrived(iwm_awdl_uptime_us());
@@ -693,6 +702,7 @@ iwm_awdl_mac_remove(struct iwm_softc *sc, const char *why)
             sc->sc_awdl_sta_active = 0;
             iwm_awdl_peer_schedules.clear();
             iwm_awdl_rx_dups.clear();
+            iwm_awdl_rx_order.clear();
             iwm_awdl_af_keepalive.clear();
             iwm_awdl_ba_pending.clear();
         } else if (getMainCommandGate()) {
@@ -701,6 +711,7 @@ iwm_awdl_mac_remove(struct iwm_softc *sc, const char *why)
                     static_cast<struct iwm_softc *>(a0)->sc_awdl_sta_active = 0;
                     iwm_awdl_peer_schedules.clear();
                     iwm_awdl_rx_dups.clear();
+                    iwm_awdl_rx_order.clear();
                     iwm_awdl_af_keepalive.clear();
                     iwm_awdl_ba_pending.clear();
                     return kIOReturnSuccess;
@@ -883,6 +894,35 @@ iwm_awdl_note_en0(struct iwm_softc *sc, mbuf_t m, bool rx, bool ccmpHdr)
         sc->sc_awdl_en0_lan++;
 }
 
+/* One AWDL data frame to awdl0, with the four zero bytes it expects after it. In the gate. */
+void ItlIwm::
+iwm_awdl_deliver_data(struct iwm_softc *sc, const uint8_t *frame, size_t flen)
+{
+    if (flen + 4 > sizeof(iwm_awdl_data_buf))
+        return;
+    memcpy(iwm_awdl_data_buf, frame, flen);
+    memset(iwm_awdl_data_buf + flen, 0, 4);
+    itlAWDLObserveData(getController(), iwm_awdl_data_buf, flen + 4);
+    sc->sc_awdl_data_rx++;
+}
+
+/* Frames waited long enough for a missing one. Timers run in the gate, as RX does. */
+void ItlIwm::
+iwm_awdl_order_timeout(void *arg)
+{
+    struct iwm_softc *sc = (struct iwm_softc *)arg;
+    ItlIwm *that = container_of(sc, ItlIwm, com);
+    if ((sc->sc_flags & IWM_FLAG_SHUTDOWN) || !sc->sc_awdl_active) {
+        iwm_awdl_rx_order.clear();
+        return;
+    }
+    const uint64_t left = iwm_awdl_rx_order.expire(iwm_awdl_uptime_us(), [that, sc](const uint8_t *f, size_t n) {
+        that->iwm_awdl_deliver_data(sc, f, n);
+    });
+    if (left)
+        timeout_add_msec(&sc->sc_awdl_order_to, int((left + 999) / 1000));
+}
+
 void ItlIwm::
 iwm_awdl_note_rx(struct iwm_softc *sc, mbuf_t m, int chanidx, int rssi, uint32_t rate_n_flags)
 {
@@ -933,10 +973,29 @@ iwm_awdl_note_rx(struct iwm_softc *sc, mbuf_t m, int chanidx, int rssi, uint32_t
                 if (sc->sc_awdl_awsync && !(frame[10] & 1) &&
                     !(sc->sc_awdl_addr_known && !memcmp(frame + 10, sc->sc_awdl_addr, IEEE80211_ADDR_LEN)))
                     iwm_awdl_peer_schedules.noteDataFrame(frame + 10, now);
-                memcpy(iwm_awdl_data_buf, frame, flen);
-                memset(iwm_awdl_data_buf + flen, 0, 4);
-                itlAWDLObserveData(getController(), iwm_awdl_data_buf, flen + 4);
-                sc->sc_awdl_data_rx++;
+                const auto deliver = [this, sc](const uint8_t *f, size_t n) { iwm_awdl_deliver_data(sc, f, n); };
+                const uint8_t otid = (frame[0] == 0x88 && flen >= 26) ? uint8_t(frame[24] & 0x0f) : 0xff;
+                const uint16_t oseq = uint16_t((frame[22] | (frame[23] << 8)) >> 4);
+                const bool ordered = sc->sc_awdl_order_enabled && otid < 8 && !(frame[4] & 1) && !(frame[22] & 0x0f) &&
+                    sc->sc_awdl_addr_known && !memcmp(frame + 4, sc->sc_awdl_addr, IEEE80211_ADDR_LEN);
+                if (ordered && sc->sc_awdl_ba_peer_added && !memcmp(frame + 10, sc->sc_awdl_ba_peer, IEEE80211_ADDR_LEN)) {
+                    if (sc->sc_awdl_ba_tids & (1u << otid)) {
+                        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+                        iwm_awdl_rx_order.frame(frame + 10, otid, sc->sc_awdl_ba_tid_session[otid],
+                                                sc->sc_awdl_ba_tid_ssn[otid], sc->sc_awdl_ba_tid_window[otid], oseq,
+                                                frame, flen, now, deliver);
+                    } else {
+                        iwm_awdl_rx_order.end(otid, now, deliver);
+                        iwm_awdl_rx_order.noteBefore(frame + 10, otid, oseq);
+                        deliver(frame, flen);
+                    }
+                    if (iwm_awdl_rx_order.used && !timeout_pending(&sc->sc_awdl_order_to))
+                        timeout_add_msec(&sc->sc_awdl_order_to, int(IwmAwdl::kOrderWaitUS / 1000));
+                } else {
+                    if (ordered)
+                        iwm_awdl_rx_order.noteBefore(frame + 10, otid, oseq);
+                    deliver(frame, flen);
+                }
                 /* Wake the TX pump immediately when transitioning out of idle or when quota boost / replies need action. */
                 if (!(sc->sc_flags & IWM_FLAG_SHUTDOWN) && sc->sc_awdl_tx_enabled && sc->sc_awdl_sta_active &&
                     !sc->sc_awdl_held && !sc->sc_awdl_latched &&
@@ -949,6 +1008,15 @@ iwm_awdl_note_rx(struct iwm_softc *sc, mbuf_t m, int chanidx, int rssi, uint32_t
                 sc->sc_awdl_data_rx_bad++;
             }
         }
+        return;
+    }
+    /* The Block Ack peer's request (BAR): frames before its start won't come any more. */
+    if (flen >= 20 && frame[0] == 0x84 && sc->sc_awdl_order_enabled && iwm_awdl_rx_order.used &&
+        sc->sc_awdl_active && (unsigned)chanidx == sc->sc_awdl_channel &&
+        sc->sc_awdl_addr_known && !memcmp(frame + 4, sc->sc_awdl_addr, IEEE80211_ADDR_LEN) &&
+        sc->sc_awdl_ba_peer_added && !memcmp(frame + 10, sc->sc_awdl_ba_peer, IEEE80211_ADDR_LEN)) {
+        iwm_awdl_rx_order.moveTo(frame[17] >> 4, uint16_t((frame[18] | (frame[19] << 8)) >> 4), iwm_awdl_uptime_us(),
+                                 [this, sc](const uint8_t *f, size_t n) { iwm_awdl_deliver_data(sc, f, n); });
         return;
     }
     /*
@@ -1729,6 +1797,10 @@ iwm_awdl_ba_handle(struct iwm_softc *sc)
                     sendDecline = true;
                     changed = true;
                 } else {
+                    sc->sc_awdl_ba_tid_ssn[work.req.tid] = work.req.ssn;
+                    sc->sc_awdl_ba_tid_window[work.req.tid] = work.req.window;
+                    sc->sc_awdl_ba_tid_session[work.req.tid]++;
+                    __atomic_thread_fence(__ATOMIC_RELEASE);
                     sc->sc_awdl_ba_tids |= tidBit;
                     sc->sc_awdl_ba_tid_token[work.req.tid] = work.req.token;
                     sc->sc_awdl_ba_sessions++;
@@ -2194,6 +2266,14 @@ iwm_awdl_publish(struct iwm_softc *sc)
              sc->sc_awdl_d_tx_addba_decl, sc->sc_awdl_ba_delbas, sc->sc_awdl_ba_filter_off,
              sc->sc_awdl_ba_failed_gen, sc->sc_awdl_ba_status);
     root->setProperty("ITLIwmAwdlBa", buf);
+    {
+        const IwmAwdl::RxOrder &o = iwm_awdl_rx_order;
+        char obuf[224];
+        snprintf(obuf, sizeof(obuf), "%s waiting %u | in-order %u held %u late %u | gave-up %u skipped %u resync %u dup %u full %u | "
+                 "max-held %u max-wait %ums", sc->sc_awdl_order_enabled ? "on" : "off", o.waiting(), o.nInOrder, o.nHeld,
+                 o.nLate, o.nExpired, o.nSkipped, o.nResync, o.nDup, o.nFull, o.maxHeld, unsigned(o.maxWaitUS / 1000));
+        root->setProperty("ITLIwmAwdlOrder", obuf);
+    }
     root->setProperty("ITLIwmAwdlCmdRetries", (unsigned long long)sc->sc_awdl_cmd_retries, 32);
     {
         const struct iwm_tx_ring *cring = &sc->txq[sc->cmdqid];
