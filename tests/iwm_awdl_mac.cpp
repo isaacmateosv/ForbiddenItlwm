@@ -400,19 +400,24 @@ int main()
         const QuotaSplit peer = twoChannelQuota(kQuotaLevelPeer);
         const QuotaSplit setup = twoChannelQuota(kQuotaLevelSetup);
         const QuotaSplit active = twoChannelQuota(kQuotaLevelActive);
+        const QuotaSplit bulk = twoChannelQuota(kQuotaLevelBulk);
         assert(idle.station == 96 && idle.listener == 32 && idle.station + idle.listener == kMaxQuota);
         assert(en0b.station == 108 && en0b.listener == 20 && en0b.station + en0b.listener == kMaxQuota);
         assert(peer.station == 92 && peer.listener == 36 && peer.station + peer.listener == kMaxQuota);
         assert(setup.station == 64 && setup.listener == 64 && setup.station + setup.listener == kMaxQuota);
         assert(active.station == 44 && active.listener == 84 && active.station + active.listener == kMaxQuota);
+        assert(bulk.station == 24 && bulk.listener == 104 && bulk.station + bulk.listener == kMaxQuota);
         assert(strcmp(quotaLevelLabel(kQuotaLevelEn0Bulk), "en0-bulk") == 0);
+        assert(strcmp(quotaLevelLabel(kQuotaLevelBulk), "bulk") == 0);
         assert(stationLowLatencyQuota(kQuotaLevelEn0Bulk) &&
                !stationLowLatencyQuota(kQuotaLevelIdle) &&
                !stationLowLatencyQuota(kQuotaLevelPeer) &&
                !stationLowLatencyQuota(kQuotaLevelSetup) &&
-               !stationLowLatencyQuota(kQuotaLevelActive));
+               !stationLowLatencyQuota(kQuotaLevelActive) &&
+               !stationLowLatencyQuota(kQuotaLevelBulk));
         assert(twoChannelQuota(false).listener == idle.listener && twoChannelQuota(true).listener == active.listener);
-        assert(active.station > 0 && active.listener > setup.listener &&
+        assert(bulk.station >= 24 && bulk.listener > active.listener &&
+               active.station > 0 && active.listener > setup.listener &&
                setup.listener > peer.listener && peer.listener > idle.listener &&
                idle.listener > en0b.listener && en0b.listener >= 20);
         assert(quotaLevelWanted(1000000ULL, false, 0, 0, 0) == kQuotaLevelIdle);
@@ -445,6 +450,15 @@ int main()
         assert(quotaLevelWanted(5000000ULL, true, 0, 0, 0, false, 0, 0, kQuotaLevelSetup) == kQuotaLevelActive);
         assert(quotaLevelWanted(5000000ULL, false, 0, 0, 0, false, 0, 4000000ULL, kQuotaLevelActive) == kQuotaLevelIdle);
         assert(quotaLevelWanted(5000000ULL, false, 0, 0, 0, true, 0, 0, kQuotaLevelIdle) == kQuotaLevelEn0Bulk);
+        // v59: guarded 104/128 bulk tier during sustained awdl0 bulk when en0 is quiet and beacons are clean.
+        assert(quotaLevelWanted(5000000ULL, true, 0, 0, 0, false, 0, 0, kQuotaLevelIdle, true) == kQuotaLevelBulk);
+        assert(quotaLevelWanted(5000000ULL, true, 0, 0, 0, false, 0, 0, kQuotaLevelIdle, false) == kQuotaLevelActive);
+        assert(quotaLevelWanted(5000000ULL, true, 0, 0, 0, true, 0, 0, kQuotaLevelIdle, true) == kQuotaLevelActive);
+        assert(quotaLevelWanted(5000000ULL, true, 0, 0, 0, false, 0, 4000000ULL, kQuotaLevelIdle, true) == kQuotaLevelIdle);
+        assert(quotaLevelWanted(4000000ULL + kQuotaInfraGuardUS, true, 0, 0, 0, false, 0, 4000000ULL, kQuotaLevelIdle, true) == kQuotaLevelActive);
+        assert(quotaLevelWanted(4000000ULL + kQuotaBulkCoolUS - 1, true, 0, 0, 0, false, 0, 4000000ULL, kQuotaLevelIdle, true) == kQuotaLevelActive);
+        assert(quotaLevelWanted(4000000ULL + kQuotaBulkCoolUS, true, 0, 0, 0, false, 0, 4000000ULL, kQuotaLevelIdle, true) == kQuotaLevelBulk);
+        assert(quotaLevelWanted(5000000ULL, false, 0, 0, 0, false, 4900000ULL, 0, kQuotaLevelIdle, true) == kQuotaLevelActive);
         assert(timeWithinUS(1000000ULL, 1000050ULL, kDataActiveMs * 1000ULL));
         assert(!timeWithinUS(1000000ULL, 0, kDataActiveMs * 1000ULL));
 
@@ -708,6 +722,7 @@ int main()
         assert(bgscanDeferWanted(t0, 0, 0, kQuotaLevelEn0Bulk));
         assert(bgscanDeferWanted(t0, 0, 0, kQuotaLevelSetup));
         assert(bgscanDeferWanted(t0, 0, 0, kQuotaLevelActive));
+        assert(bgscanDeferWanted(t0, 0, 0, kQuotaLevelBulk));
         assert(bgscanDeferWanted(t0, t0 - kBgscanDeferUS + 1000, 0, kQuotaLevelPeer));
         assert(bgscanDeferWanted(t0, t0 - kBgscanDeferUS + 1000, 0, kQuotaLevelIdle));
         assert(bgscanDeferWanted(t0, 0, t0 - kBgscanDeferUS + 1000, kQuotaLevelIdle));
@@ -1060,6 +1075,12 @@ int main()
         // The station guard and a real LAN transfer don't wait.
         assert(q.settle(t0 + 30 * s1, kQuotaLevelActive, kQuotaLevelIdle, true) == kQuotaLevelIdle);
         assert(q.settle(t0 + 31 * s1, kQuotaLevelActive, kQuotaLevelEn0Bulk, true) == kQuotaLevelEn0Bulk);
+        // v59: bulk steps up immediately, drops at once on guard/heavy en0, and holds 3 s before stepping down to active.
+        assert(q.settle(t0 + 40 * s1, kQuotaLevelActive, kQuotaLevelBulk, false) == kQuotaLevelBulk);
+        assert(q.settle(t0 + 41 * s1, kQuotaLevelBulk, kQuotaLevelIdle, true) == kQuotaLevelIdle);
+        assert(q.settle(t0 + 42 * s1, kQuotaLevelBulk, kQuotaLevelActive, false) == kQuotaLevelBulk);
+        assert(q.settle(t0 + 44 * s1, kQuotaLevelBulk, kQuotaLevelActive, false) == kQuotaLevelBulk);
+        assert(q.settle(t0 + 45 * s1, kQuotaLevelBulk, kQuotaLevelActive, false) == kQuotaLevelActive);
         // As Linux: 32 against 36 of 128 isn't worth a command; the station's low latency is.
         assert(!quotaWorthSending(kQuotaLevelIdle, kQuotaLevelPeer) && !quotaWorthSending(kQuotaLevelPeer, kQuotaLevelIdle));
         assert(quotaWorthSending(kQuotaLevelIdle, kQuotaLevelEn0Bulk) && quotaWorthSending(kQuotaLevelSetup, kQuotaLevelPeer));

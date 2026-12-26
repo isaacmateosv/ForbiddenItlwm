@@ -717,6 +717,7 @@ struct iwm_softc {
     uint32_t sc_awdl_ba_sessions, sc_awdl_ba_answers, sc_awdl_ba_delbas, sc_awdl_ba_status;
     /* v56: where each session starts, for IwmAwdl::RxOrder. Written before the TID's bit in sc_awdl_ba_tids. */
     int sc_awdl_order_enabled;
+    int sc_awdl_bulk_quota_enabled;
     uint32_t sc_awdl_order_wait_us;
     uint16_t sc_awdl_ba_tid_ssn[8], sc_awdl_ba_tid_window[8];
     uint8_t sc_awdl_ba_tid_session[8];

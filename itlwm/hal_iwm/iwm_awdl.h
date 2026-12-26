@@ -202,6 +202,7 @@ constexpr unsigned kQuotaEn0BulkAwdl = 20;  /* 15.6% AWDL (~20 ms, > 1 AW) / 84.
 constexpr unsigned kQuotaPeerAwdl = 36;     /* 28.1% AWDL / 71.9% station while peer nearby or idle */
 constexpr unsigned kQuotaSetupAwdl = 64;    /* 50.0% AWDL / 50.0% station for 3 s during peer service/handshake */
 constexpr unsigned kQuotaBoostAwdl = 84;    /* 65.6% AWDL / 34.4% station only during real bulk awdl0 transfers */
+constexpr unsigned kQuotaBulkAwdl = 104;    /* 81.25% AWDL / 18.75% station (~24.6 ms) during sustained bulk awdl0 transfers when en0 is quiet */
 constexpr uint64_t kQuotaPeerHoldUS = 10000000ULL;   /* hold peer-discovery tier 10 s after last peer action frame */
 constexpr uint64_t kQuotaSetupHoldUS = 3000000ULL;   /* hold setup tier 3 s after new/changed peer TLV 2 services */
 /* v49: unicast AWDL data with a peer (AirDrop Discover/Ask/Upload, either direction) holds the active tier this long.
@@ -212,6 +213,8 @@ constexpr uint64_t kQuotaUnicastHoldUS = 2000000ULL;
  * so the directed probe net80211 sends on beacon loss is answered while the radio is on the AP's channel. v49's
  * 84/128 active tier dropped the home network mid-upload (link down 12:36:18) and AWDL stops with the station. */
 constexpr uint64_t kQuotaInfraGuardUS = 3000000ULL;
+/* v59: after any missed station beacon, suppress the 104/128 bulk tier for 30 s (cap at 84/128) so weak/busy APs never lose beacons. */
+constexpr uint64_t kQuotaBulkCoolUS = 30000000ULL;
 constexpr uint64_t kQuotaBoostHoldUS = 10000000ULL;  /* legacy alias kept for bgscan / unit compatibility */
 constexpr uint64_t kQuotaRetryBackoffUS = 250000ULL; /* wait 250 ms after transient ENOSPC before retrying quota */
 constexpr uint64_t kAwdlBulkWindowUS = 1000000ULL;    /* 1 s traffic window for bulk awdl0 transfer detection */
@@ -232,6 +235,7 @@ enum QuotaLevel : uint8_t {
     kQuotaLevelPeer = 2,
     kQuotaLevelSetup = 3,
     kQuotaLevelActive = 4,
+    kQuotaLevelBulk = 5,
 };
 
 /*
@@ -288,7 +292,8 @@ struct QuotaSplit { unsigned station, listener; };
 
 constexpr QuotaSplit twoChannelQuota(uint8_t level)
 {
-    const unsigned l = level >= kQuotaLevelActive ? kQuotaBoostAwdl
+    const unsigned l = level >= kQuotaLevelBulk   ? kQuotaBulkAwdl
+                     : level == kQuotaLevelActive ? kQuotaBoostAwdl
                      : level == kQuotaLevelSetup  ? kQuotaSetupAwdl
                      : level == kQuotaLevelPeer   ? kQuotaPeerAwdl
                      : level == kQuotaLevelEn0Bulk ? kQuotaEn0BulkAwdl
@@ -303,7 +308,8 @@ constexpr QuotaSplit twoChannelQuota(bool boost)
 
 constexpr const char *quotaLevelLabel(uint8_t level)
 {
-    return level >= kQuotaLevelActive ? "active"
+    return level >= kQuotaLevelBulk   ? "bulk"
+         : level == kQuotaLevelActive ? "active"
          : level == kQuotaLevelSetup  ? "setup"
          : level == kQuotaLevelPeer   ? "peer"
          : level == kQuotaLevelEn0Bulk ? "en0-bulk"
@@ -543,13 +549,17 @@ constexpr uint8_t quotaLevelWanted(uint64_t nowUS, bool awdlBulk,
                                    uint64_t lastPeerSvcUS = 0, uint64_t lastPeerRxUS = 0,
                                    uint64_t lastDataUS = 0, bool en0Bulk = false,
                                    uint64_t lastUnicastUS = 0, uint64_t lastInfraMissUS = 0,
-                                   uint8_t searchFloor = kQuotaLevelIdle)
+                                   uint8_t searchFloor = kQuotaLevelIdle,
+                                   bool allowBulk = false)
 {
     /* The station link outranks every AWDL tier: losing it stops AWDL too. */
     if (timeWithinUS(nowUS, lastInfraMissUS, kQuotaInfraGuardUS))
         return kQuotaLevelIdle;
-    if (awdlBulk)
+    if (awdlBulk) {
+        if (allowBulk && !en0Bulk && !timeWithinUS(nowUS, lastInfraMissUS, kQuotaBulkCoolUS))
+            return kQuotaLevelBulk;
         return kQuotaLevelActive;
+    }
     /* Not while AirDrop's LAN (en0) path carries the transfer: v44's en0-bulk split stays. */
     if (!en0Bulk && timeWithinUS(nowUS, lastUnicastUS, kQuotaUnicastHoldUS))
         return kQuotaLevelActive;

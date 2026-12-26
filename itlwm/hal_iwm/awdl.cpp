@@ -191,6 +191,7 @@ iwm_awdl_attach(struct iwm_softc *sc)
     sc->sc_awdl_order_enabled = !PE_parse_boot_argn("-iwmawdlnoorder", &dummy, sizeof(dummy));
     sc->sc_awdl_order_wait_us = PE_parse_boot_argn("-iwmawdllongorder", &dummy, sizeof(dummy))
         ? IwmAwdl::kOrderWaitUS : IwmAwdl::kShortOrderWaitUS;
+    sc->sc_awdl_bulk_quota_enabled = !PE_parse_boot_argn("-iwmawdlnobulkquota", &dummy, sizeof(dummy));
     task_set(&sc->awdl_tx_task, iwm_awdl_tx_task, sc, "awdl_tx_task");
     sc->sc_awdl_lock = IOLockAlloc();
     if (!sc->sc_awdl_lock)
@@ -1338,7 +1339,8 @@ iwm_awdl_tx_one(struct iwm_softc *sc)
                                                             iwm_awdl_bulk.en0Bulk,
                                                             sc->sc_awdl_last_uc_us,
                                                             sc->sc_awdl_infra_miss_us,
-                                                            iwm_awdl_search.searchFloor(afterPump));
+                                                            iwm_awdl_search.searchFloor(afterPump),
+                                                            sc->sc_awdl_bulk_quota_enabled && !en0Heavy);
         const uint8_t level = iwm_awdl_settle.settle(afterPump, (uint8_t)sc->sc_awdl_quota_boost, wantLevel,
                                                      guard || en0Heavy);
         if ((sc->sc_awdl_quota_lost_row || IwmAwdl::quotaWorthSending((uint8_t)sc->sc_awdl_quota_boost, level)) &&
