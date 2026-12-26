@@ -1054,5 +1054,41 @@ int main()
         assert(!quotaWorthSending(kQuotaLevelSetup, kQuotaLevelSetup));
     }
 
+    // v55: only the AP's frames to us reach net80211.
+    {
+        const uint8_t own[6] = {2, 0, 0, 0, 0, 1}, ap[6] = {2, 0, 0, 0, 0, 2}, other[6] = {2, 0, 0, 0, 0, 3};
+        const uint8_t group[6] = {0xff, 0xff, 0xff, 0xff, 0xff, 0xff};
+        const auto rx = [&](uint8_t fc0, uint8_t fc1, const uint8_t *a1, const uint8_t *a2, const uint8_t *a3, bool run) {
+            uint8_t f[26] = {fc0, fc1};
+            memcpy(f + 4, a1, 6); memcpy(f + 10, a2, 6); memcpy(f + 16, a3, 6);
+            return stationRx(f, sizeof(f), own, ap, run);
+        };
+        const uint8_t flags[] = {0x02, 0x0a, 0x42};
+        for (uint8_t fc1 : flags) {                     // plain, retried, protected
+            assert(rx(0x88, fc1, own, ap, other, true) == StationRx::Own);
+            assert(rx(0x08, fc1, group, ap, other, true) == StationRx::Own);
+            assert(rx(0x88, fc1, other, ap, own, true) == StationRx::Other);
+            assert(rx(0x88, fc1, own, other, ap, true) == StationRx::Other);
+        }
+        assert(rx(0x88, 0x01, ap, other, own, true) == StationRx::Other);
+        assert(rx(0x88, 0x00, own, other, kAwdlBssid, true) == StationRx::Awdl);
+        assert(rx(0x88, 0x00, group, other, kAwdlBssid, false) == StationRx::Awdl);
+        assert(rx(0xd0, 0x00, group, other, kAwdlBssid, true) == StationRx::Awdl);
+        // While joining, data is left to net80211; the AP's management frames always.
+        assert(rx(0x88, 0x02, own, other, ap, false) == StationRx::Own);
+        const uint8_t mgmt[] = {0x10, 0x30, 0xa0, 0xb0, 0xc0, 0xd0};
+        for (uint8_t fc0 : mgmt) {
+            assert(rx(fc0, 0x00, own, ap, ap, false) == StationRx::Own);
+            assert(rx(fc0, 0x00, group, ap, ap, true) == StationRx::Own);
+            assert(rx(fc0, 0x00, other, ap, ap, true) == StationRx::Other);
+        }
+        assert(rx(0x80, 0x00, group, other, other, true) == StationRx::Own);
+        assert(rx(0x50, 0x00, other, other, other, true) == StationRx::Own);
+        assert(rx(0x84, 0x00, own, ap, ap, true) == StationRx::Own);
+        const uint8_t shortFrame[16] = {0x88};
+        assert(stationRx(shortFrame, sizeof(shortFrame), own, ap, true) == StationRx::Own);
+        assert(stationRx(nullptr, 0, own, ap, true) == StationRx::Own);
+    }
+
     return 0;
 }

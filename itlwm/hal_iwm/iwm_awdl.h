@@ -30,6 +30,38 @@ inline bool isAppleAwdlAction(const uint8_t *frame, size_t length)
         frame[25] == 0x00 && frame[26] == 0x17 && frame[27] == 0xf2 && frame[28] == 0x08;
 }
 
+/*
+ * Whether net80211 may see a received frame as the station's own.
+ *
+ * In STA mode ieee80211_find_rxnode() gives every frame the AP's node, and
+ * ieee80211_inputm() runs QoS data through that node's Block Ack window before it
+ * looks at the addresses. With the listener added (and PROMISC in two-channel mode)
+ * that included the AWDL peers' data: their sequence numbers moved the AP's window,
+ * and the AP's frames then counted as old and were dropped silently, for minutes
+ * after the AWDL transfer (December 25). Their signal was also booked as the AP's.
+ */
+enum class StationRx : uint8_t { Own, Awdl, Other };
+inline StationRx stationRx(const uint8_t *frame, size_t length, const uint8_t own[6], const uint8_t bssid[6],
+                           bool associated)
+{
+    if (!frame || length < 24)
+        return StationRx::Own;                      /* net80211 judges short and control frames */
+    const uint8_t type = frame[0] & 0x0c, dir = frame[1] & 0x03;
+    if (type != 0x00 && type != 0x08)
+        return StationRx::Own;
+    if (dir == 0 && !memcmp(frame + 16, kAwdlBssid, 6))
+        return StationRx::Awdl;
+    const bool toOther = !(frame[4] & 1) && memcmp(frame + 4, own, 6) != 0;
+    if (type == 0x00) {
+        /* Beacons and probe responses are scan input, whoever they were sent to. */
+        const uint8_t subtype = frame[0] & 0xf0;
+        return toOther && subtype != 0x80 && subtype != 0x50 ? StationRx::Other : StationRx::Own;
+    }
+    if (associated && (toOther || dir != 2 || memcmp(frame + 10, bssid, 6) != 0))
+        return StationRx::Other;
+    return StationRx::Own;
+}
+
 /* Why the listener isn't (or shouldn't stay) added. 0 means it should be. */
 enum : uint32_t {
     kSkipDisabled   = 1u << 0,  /* -iwmawdlmac not set */

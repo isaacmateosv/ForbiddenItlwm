@@ -57,6 +57,8 @@ Minimal production boot-args for Intel AC 8265 (no dead `hal_iwx`-only flags, pl
 TX/RX counters, per-frame ACK diagnostics, quota, service merge), `ITLIwmFw*` (present only after a firmware error).
 From v54, `ITLIwmAwdlPeerHeard` says when, how loud and on which channel each AWDL device nearby was heard, and
 `ITLIwmAwdlSearch` what the listener did while macOS was looking for one.
+From v55, `ITLIwmStationRx` counts the frames kept away from the home network's receive path, and where that path drops
+frames: `window below` climbing while pings fail means the Block Ack window is out of step.
 [`tools/collect-lar.sh`](tools/collect-lar.sh) writes a report; the test reports are in [`logs/`](logs/), redacted.
 
 ## Build

@@ -2177,6 +2177,18 @@ iwm_awdl_publish(struct iwm_softc *sc)
                  sc->sc_awdl_infra_drop_to, sc->sc_awdl_infra_drop_miss_ms);
         root->setProperty("ITLIwmAwdlInfra", buf);
     }
+    {
+        /* The home network's receive path: where its frames go when they don't arrive. */
+        const struct ieee80211_stats &st = sc->sc_ic.ic_stats;
+        char sbuf[224];
+        snprintf(sbuf, sizeof(sbuf), "kept-out awdl %u other %u | window below %u above %u jump %u slide %u lost %u no-buf %u | "
+                 "ccmp err %u replay %u | wrong-bss %u wrong-dir %u",
+                 sc->sc_awdl_rx_kept_awdl, sc->sc_awdl_rx_kept_other, st.is_ht_rx_frame_below_ba_winstart,
+                 st.is_ht_rx_frame_above_ba_winend, st.is_ht_rx_ba_window_jump, st.is_ht_rx_ba_window_slide,
+                 st.is_ht_rx_ba_frame_lost, st.is_ht_rx_ba_no_buf, st.is_ccmp_dec_errs, st.is_ccmp_replays,
+                 st.is_rx_wrongbss, st.is_rx_wrongdir);
+        root->setProperty("ITLIwmStationRx", sbuf);
+    }
     snprintf(buf, sizeof(buf), "peer %d tids 0x%02x sess %u ans %u decl %u delba %u filt-off %d fail-gen %d status 0x%x",
              sc->sc_awdl_ba_peer_added, sc->sc_awdl_ba_tids, sc->sc_awdl_ba_sessions, sc->sc_awdl_ba_answers,
              sc->sc_awdl_d_tx_addba_decl, sc->sc_awdl_ba_delbas, sc->sc_awdl_ba_filter_off,

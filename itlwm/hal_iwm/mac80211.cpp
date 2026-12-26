@@ -1017,6 +1017,17 @@ iwm_rx_frame(struct iwm_softc *sc, mbuf_t m, int chanidx,
                      m, BPF_DIRECTION_IN);
     }
 #endif
+    if (ic->ic_opmode == IEEE80211_M_STA) {
+        /* Frames of AWDL peers and other stations must not touch the AP's Block Ack window. */
+        const IwmAwdl::StationRx whose = IwmAwdl::stationRx(mtod(m, const uint8_t *), mbuf_len(m), ic->ic_myaddr,
+                                                            ni->ni_bssid, ic->ic_state == IEEE80211_S_RUN);
+        if (whose != IwmAwdl::StationRx::Own) {
+            whose == IwmAwdl::StationRx::Awdl ? sc->sc_awdl_rx_kept_awdl++ : sc->sc_awdl_rx_kept_other++;
+            mbuf_freem(m);
+            ieee80211_release_node(ic, ni);
+            return;
+        }
+    }
     ieee80211_inputm(IC2IFP(ic), m, ni, rxi, ml);
     ieee80211_release_node(ic, ni);
 }
