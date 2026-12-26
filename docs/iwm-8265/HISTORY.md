@@ -41,7 +41,8 @@ Later milestones have individual commits on this branch.
 | v54 | BTLEAdvFixup 0.9.7: `bluetoothd` always ends itself when the controller it has open disappears, as at every wake here, and launchd starts a new one, which finds it again. Before, that took a USB error, which doesn't come after some wakes (cause 5 below; `RemovedPatched` in `BTLEAdvLegacy`, `-btlenorestart`). Everything from v53. ForbiddenItlwm, `hal_iwm` (December 24 below): while macOS looks for a device over AWDL (it sends multicast on `awdl0`), the listener gets 64 of 128 instead of 20 or 32. In two-channel mode, if nobody answers, it also visits channel 6 for 2.3 s at a time, at most four times per search (twice after eight visits in vain), and stays for a nearby device that isn't on the main channel. A smaller share is sent only after 3 s, and a step of up to 4 of 128 not at all. A listener add that fails because the command ring is busy is tried again. `ITLIwmAwdlPeerHeard`, `ITLIwmAwdlSearch`, `-iwmawdlnovisit` | Cold boot on December 25: both halves loaded, no firmware error, not latched. 21 listener adds in 40 minutes with 10 visits to channel 6, all in vain, without an error. A send to a Mac worked; a large file from that Mac did not (December 25 below, an old bug, not v54's). iPhone 6s and wakes not tested. Wi-Fi: host tests (`iwm_awdl_mac`). Bluetooth: `bluetoothd`'s own code for a controller that disappears, run outside the system: without the patch it goes on, and the next command returns 1205; with it the process ends with status 1. When another controller disappears, nothing is open, some other message comes or Bluetooth is turned off, it does the same as before | ForbiddenItlwm `34c81afa3bbe9e3a518ee2eaf1174c9fec8ce314425a289a93ef1ae8471d2885` (UUID `8A6EA373-2B6F-3090-83A1-8C956BB4B09B`), BTLEAdvFixup `76cb883a13dbc73a2fceaa0c3d2fc616d18a9b1e9e9c28916e2cb296071b77a4` (UUID `E6FD96F0-A3A9-34A5-B74A-02BD842F221A`) |
 | v55 | `hal_iwm`: only frames from the access point to this station reach net80211 (`IwmAwdl::stationRx`). AWDL peers' data used to move the access point's Block Ack window, which cut ordinary home network traffic off for minutes (December 25 below). New `ITLIwmStationRx`: frames kept out, and where the home network's frames are dropped. Everything from v54 | Cold boot on December 25: loaded, no firmware error, not latched. An iPhone 15 Pro and a Mac sent the same 1.28 GB file: 4 min 14 s and 3 min 7 s, and the router answered pings throughout (`window below` stayed 0). Both began with a slow phase on `awdl0` (December 25, later). iPhone 6s and wakes not tested. Host tests: `iwm_station_rx_window` runs net80211's own window code beside an AWDL transfer. Without the filter 0 of 300 frames from the access point arrive afterwards, with it all 300 | ForbiddenItlwm `b5c439ae4324f187edde3e3dd5b6837cd39951cf97d048e5109cd1ec490ffd1f` (UUID `750F2348-CFD2-3282-A206-A3F8CFD59F5E`), BTLEAdvFixup = v54 |
 | v56 | `hal_iwm`: the Block Ack peer's AWDL data goes to `awdl0` in order (`IwmAwdl::RxOrder`): retried subframes used to arrive after their successors. A gap is waited for 100 ms at most, late frames still go up. New `ITLIwmAwdlOrder`; boot argument `-iwmawdlnoorder` switches it off. Everything from v55 | Cold boot on December 25: loaded, no firmware error. Its effect on speed isn't measured: no transfer began (December 25, later still), and 18 minutes after the boot a `TIME_QUOTA` without a reply latched the listener off. Host tests (`iwm_awdl_mac`): 60000 frames with 8% retried, 4328 look lost to the sender before, 0 after, none missing | ForbiddenItlwm `f4238fde002269a726c3f9958ff1181d411c36d65c3f376d6350caa544ddb36e` (UUID `ABE7DF86-A0BC-3564-80AC-81E544E1A8F6`), BTLEAdvFixup = v55 |
-| v57 | `hal_iwm`: a `TIME_QUOTA` whose reply doesn't come within 2 s is sent again instead of latching the listener off until the next boot (live changes allow four retries, setup and removal one, and a firmware error still latches). When there is no memory for a new RX buffer, only the frames in the old one are dropped, not the command replies behind them. New: `lost` in `ITLIwmAwdlQuota`, `kept` in `ITLIwmCmdRing`. Everything from v56 | Cold boot on December 26. Both loaded UUIDs and USB binary hashes match. Two iPhone receives completed over USB after starting on AWDL. The first stalled on the LAN. No latch, quota timeout or RX allocation failure recorded. The retry and wake fixes still need hardware evidence. Host tests passed all 44 parts. | ForbiddenItlwm `c26dad3dd3d2fc2e8e0bd6e758a644be43178ce548cadc970e8404184493c608` (UUID `1A88448E-F04F-3E0B-9847-DC6E7BDADD05`), BTLEAdvFixup = v56 |
+| v57 | `hal_iwm`: a `TIME_QUOTA` whose reply doesn't come within 2 s is sent again instead of latching the listener off until the next boot (live changes allow four retries, setup and removal one, and a firmware error still latches). When there is no memory for a new RX buffer, only the frames in the old one are dropped, not the command replies behind them. New: `lost` in `ITLIwmAwdlQuota`, `kept` in `ITLIwmCmdRing`. Everything from v56 | Cold boot on December 26. Both loaded UUIDs and USB binary hashes match. Three wired receives completed, two starting on AWDL. The first stalled on the LAN until USB took over. A separate 39.4 MB receive completed over Wi-Fi. No latch, quota timeout or RX allocation failure recorded. The retry and wake fixes still need hardware evidence. Host tests passed all 44 parts. | ForbiddenItlwm `c26dad3dd3d2fc2e8e0bd6e758a644be43178ce548cadc970e8404184493c608` (UUID `1A88448E-F04F-3E0B-9847-DC6E7BDADD05`), BTLEAdvFixup = v56 |
+| v58 | `hal_iwm` accepts valid 20-byte single-TID Block Ack Requests from the active AWDL peer. Reordering waits 32 ms for a gap by default. A second peer cannot silently replace a busy Block Ack session. New `ITLIwmAwdlGaps` and `ITLIwmRxDrops` diagnostics | Built for testing. No hardware result yet | ForbiddenItlwm `f82bf0de74fc10b72f7f632397943ef7f6ef7eecb847e0ae737f4f0c7159341e` (UUID `1B95ED20-1102-3DB7-8EB1-22030794D38A`), BTLEAdvFixup = v57 |
 
 ## December 22 and 23, 2026: Bluetooth dying, and videos the 6s never confirms
 
@@ -232,14 +233,15 @@ Two separate things.
 
 ## December 26, 2026 — v57 on hardware
 
-Two iPhone 15 Pro videos arrived, both with the cable connected at the end. The following times come from the receiver. The recording started during
-the transfer, so the initial events come from the unified log and the first driver snapshot includes earlier activity.
+Three videos arrived with the iPhone 15 Pro connected by USB at the end. A fourth arrived over Wi-Fi.
+The first recording started during the transfer. Its initial events come from the unified log and the first
+driver snapshot includes earlier activity. Times below are from the receiver except where indicated.
 
 - At 09:01:50.627 the receiver saw ASK. It accepted at 09:01:51.070. At 09:01:56.620 QUIC reported 15,665,004 bytes
   read on the upload stream. This was a real send.
 - At 09:02:26.429 QUIC migrated from `awdl0` to `en0`, 35.4 s after acceptance. The receiver validated the path
-  in 25 ms. Later per-flow samples showed 33,146,310 bytes in on the direct path. The sender's reason for moving
-  and the exact point where throughput fell are unknown.
+  in 25 ms. Later per-flow samples showed 33,146,310 bytes in on the direct path. The sender log below explains the move.
+  We do not have second-by-second driver counters for the initial slowdown.
 - From 09:07:17.260 to 09:09:31.211 the active IPv4 QUIC path on `en0` gained only 97,512 bytes in 134 s
   (about 0.73 kB/s). The direct path stayed flat. The gateway still replied in 218 of 220 probe batches from
   09:04:37 through 09:09:12. The station's below-window counter stayed at zero.
@@ -251,9 +253,45 @@ the transfer, so the initial events come from the unified log and the first driv
   the phone's USB network driver in IORegistry. The 102,916,674-byte file finished at 09:10:52 with HTTP 200
   and a successful AirDrop result, 541 s after acceptance.
 - A 33,767,363-byte video accepted at 09:11:32.947 finished at 09:11:36.327. Only 115 kB of QUIC traffic came
-  over AWDL before the move to `en6`. Neither result measures a complete wireless transfer.
+  over AWDL before the move to `en6`. The sender marked both transfers `directWired`. A third file of 383,669,252
+  bytes took 11.5 s after acceptance on USB, with the receiver reporting 33.5 MB/s.
+- **Wireless only.** The next file of 39,389,352 bytes used `en0` from the start. The receiver accepted at
+  09:15:41.970, finished decompression and returned HTTP 200 at 09:16:00.130, about 2.17 MB/s. The file appeared
+  on disk. The `awdl0` byte count stayed flat, the listener received 20/128 of the quota during bulk traffic and
+  every gateway probe batch got a reply. This is a different file and path from the earlier tests.
 - The read-only boot check found zero seal failures, signature kills or tainted pages in the two Bluetooth
   programs. This observation covers startup only.
+
+### What the sender recorded
+
+- The first send started at 09:01:31.849. Two ASK attempts returned error 7 before one reached the receiver.
+  The send state machine ended successfully at 09:10:52.353, **560.5 s** after it started. That includes setup.
+- At 09:01:56.817 two LAN paths were already available but QUIC still considered AWDL usable. At 09:02:26.337
+  the sender marked `awdl0` lossy and probed both LAN paths. It chose the first validated one at 09:02:26.458.
+  This explains this migration. It does not establish a fixed timer or a particular cause of radio loss.
+- At 09:02:26.577 and 09:02:28.287 the sender logged QUIC bytes-in-flight underflows. The counter was 1,200
+  before subtracting 18,177 and 216,816 respectively. The sender then repeatedly reported 16,977 on the
+  original path and 215,616 on the active LAN path with no acknowledgment-eliciting packets outstanding.
+  The connection recorded 114 probe timeouts and 227 of 227 keepalives acknowledged. This is evidence of
+  inconsistent sender accounting during the trickle. Its role in causing the slowdown is still unproven.
+  The same warnings for the old paths continued during successful USB delivery.
+
+### Why v58 changes Block Ack
+
+The 8265 non-MQ receive path discarded frames shorter than 24 bytes before the v56 reorder code could see a
+20-byte Block Ack Request (BAR). A valid BAR lets the sender advance the receive window past sequence numbers
+it has abandoned. The new receive test exercises the actual length, frame status, channel and session checks.
+The firmware may consume BARs itself. Check `ITLIwmAwdlGaps` on hardware before crediting this fix with any speedup.
+
+In the 60,000-frame host simulation with 0.1% loss and retry rates of 8%, 15% and 30%, a 16 ms hold let
+30, 183 and 775 frames respectively arrive behind at least three newer ones. Of the tested intervals
+(8, 12, 16, 20, 24, 28, 32, 40, 48, 64 and 100 ms), 32 ms was the shortest with zero in all three runs.
+Late frames still go up. The simulated retry pattern is not a hardware throughput measurement.
+
+The firmware has one AWDL Block Ack peer slot. While its owner is active, a competing request is declined.
+After five quiet seconds the driver queues DELBA for the previous sessions before changing peers. A queue
+failure keeps the old peer. This closes a code path that could silently evict it. No failure in these
+single-sender transfers has been attributed to that path.
 
 ## Findings worth keeping
 

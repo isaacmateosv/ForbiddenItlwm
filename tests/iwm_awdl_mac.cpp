@@ -718,6 +718,11 @@ int main()
         assert(baPeerSwitchAllowed(false, true, true, false, t1, t1 - kBaPeerSwitchQuietUS));
         assert(!baPeerSwitchAllowed(false, true, true, true, t1, t1 - kBaPeerSwitchQuietUS - 1000ULL));
         assert(!baPeerSwitchAllowed(true, true, true, false, t1, t1 - kBaPeerSwitchQuietUS - 1000ULL));
+        assert(baRequest(false, false, t1, 0) == BaRequest::Accept);
+        assert(baRequest(true, true, t1, t1) == BaRequest::Accept);
+        assert(baRequest(true, false, t1, t1 + 1) == BaRequest::Decline);
+        assert(baRequest(true, false, t1, t1 - kBaPeerSwitchQuietUS + 1) == BaRequest::Decline);
+        assert(baRequest(true, false, t1, t1 - kBaPeerSwitchQuietUS) == BaRequest::RetireFirst);
 
         // Two-channel Action-Frame keepalive cache.
         static PeerAfKeepalive<4> ka{};
@@ -1097,6 +1102,30 @@ int main()
         assert(stationRx(nullptr, 0, own, ap, true) == StationRx::Own);
     }
 
+    // Only a single-TID BAR from the current peer on an agreed TID may release data.
+    {
+        const uint8_t own[6] = {2, 0, 0, 0, 0, 1}, peer[6] = {2, 0, 0, 0, 0, 2};
+        uint8_t f[kBarLength] = {0x84};
+        memcpy(f + 4, own, 6);
+        memcpy(f + 10, peer, 6);
+        f[16] = 4; f[17] = 0x60; f[18] = 0x30; f[19] = 0x12;
+        uint8_t tid = 0;
+        uint16_t ssn = 0;
+        const auto bar = [&] { return parseBar(f, sizeof(f), own, peer, 0x41, tid, ssn); };
+        assert(bar() && tid == 6 && ssn == 0x123);
+        for (size_t n = 0; n <= 32; n++)
+            assert(parseBar(f, n, own, peer, 0x41, tid, ssn) == (n == 20));
+        assert(!parseBar(nullptr, 20, own, peer, 0x41, tid, ssn));
+        for (unsigned i : {0u, 1u, 4u, 10u, 17u, 18u}) {
+            f[i] ^= 1; assert(!bar()); f[i] ^= 1;
+        }
+        f[16] = 6; assert(!bar());  // multi-TID
+        f[16] = 0; assert(bar());   // basic
+        f[17] = 0x80; assert(!bar());
+        f[17] = 0x10; assert(!bar());
+        f[17] = 0; assert(bar() && tid == 0);
+    }
+
     // v56: the Block Ack peer's frames back in order.
     {
         static RxOrder o{};
@@ -1161,6 +1190,28 @@ int main()
         rx(101, 1); assert(got({}) && !~o.used);
         rx(103, 1); assert(got({101, 103}) && o.nFull == 1 && o.waiting() == 63);
         rx(100, 0); assert(up.size() == 64 && !o.used);
+        // v58: handle the peer's BAR before the timer, even across wrap.
+        reset();
+        rx(4094, 0, 3, 4094); rx(0, 0, 3, 4094); assert(got({4094}));
+        o.bar(0, 2, 0, now, deliver);  // TID reused, old session
+        o.bar(0, 3, 4094, now, deliver);
+        o.bar(0, 3, 900, now, deliver);
+        assert(got({}) && o.waiting() == 1 && !o.nBarMoved);
+        o.bar(0, 3, 0, now, deliver);
+        assert(got({0}) && !o.used && o.nBarReleased == 1 && o.nBarSkipped == 1);
+        o.bar(0, 3, 4, now, deliver);
+        rx(4, 0, 3, 4094);
+        assert(got({4}) && o.nBar == 5 && o.nBarMoved == 2 && o.nBarSkipped == 4);
+        // A gap still lets quick retries catch up, but doesn't stall 63 frames for 100 ms.
+        reset();
+        const uint32_t expired = o.nTimeoutSkipped;
+        rx(101); now += 5000; rx(100); assert(got({100, 101}));
+        for (uint16_t seq = 103; seq <= 165; seq++) rx(seq);
+        now += kShortOrderWaitUS - 1;
+        assert(o.expire(now, deliver, kShortOrderWaitUS) == 1 && got({}));
+        assert(o.expire(++now, deliver, kShortOrderWaitUS) == 0);
+        assert(up.size() == 63 && up.front() == 103 && up.back() == 165 && o.nTimeoutSkipped == expired + 1);
+        up.clear(); rx(102); assert(got({102}) && !o.used);
         // Too long for a slot, or no such TID: straight up.
         reset();
         std::vector<uint8_t> big(kOrderFrameMax + 1);
@@ -1171,7 +1222,8 @@ int main()
 
         // A transfer as measured: A-MPDUs of up to 32, retried subframes in a later one, a few never sent again.
         // `early` counts frames that see three or more later ones first, which QUIC takes for a loss.
-        const auto transfer = [&](bool ordered, unsigned retryPct, unsigned lostPerMille, unsigned &early, unsigned &missing) {
+        const auto transfer = [&](bool ordered, unsigned retryPct, unsigned lostPerMille, unsigned &early,
+                                  unsigned &missing, uint64_t waitUS = kOrderWaitUS) {
             reset();
             uint32_t rnd = 12345;
             const auto random = [&](unsigned n) { rnd = rnd * 1103515245u + 12345u; return (rnd >> 16) % n; };
@@ -1195,10 +1247,10 @@ int main()
                 }
                 now += 2000;
                 pending = again;
-                if (ordered) o.expire(now, note);
+                if (ordered) o.expire(now, note, waitUS);
             }
             now += kOrderWaitUS;
-            if (ordered) o.expire(now, note);
+            if (ordered) o.expire(now, note, waitUS);
             assert(order.size() == sent && !o.used);
             missing = total - unsigned(order.size()) - lost;
             early = 0;
@@ -1215,6 +1267,12 @@ int main()
         std::printf("awdl order: 60000 frames, 8%% retried: %u look lost before, %u after\n", before, after);
         transfer(true, 8, 1, after, gone); assert(!gone && after == 0);
         transfer(true, 30, 5, after, gone); assert(!gone && after == 0);
+        for (unsigned retryPct : {8u, 15u, 30u}) {
+            transfer(true, retryPct, 1, after, gone, kShortOrderWaitUS);
+            assert(!gone && !after);
+            std::printf("awdl order: %u ms, %u%% retries and 0.1%% loss: %u early, %u additionally missing\n",
+                        unsigned(kShortOrderWaitUS / 1000), retryPct, after, gone);
+        }
     }
 
     return 0;

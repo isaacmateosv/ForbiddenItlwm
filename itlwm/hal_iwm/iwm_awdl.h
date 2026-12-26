@@ -328,6 +328,15 @@ constexpr bool baPeerSwitchAllowed(bool hasReq, bool baPeerAdded, bool txPeerVal
         !timeWithinUS(nowUS, baLastUS, kBaPeerSwitchQuietUS);
 }
 
+/* Only one firmware station can acknowledge aggregates. A new request must
+ * not silently evict the peer still sending on the existing agreement. */
+enum class BaRequest { Accept, Decline, RetireFirst };
+constexpr BaRequest baRequest(bool occupied, bool samePeer, uint64_t nowUS, uint64_t lastUS)
+{
+    return !occupied || samePeer ? BaRequest::Accept :
+        timeWithinUS(nowUS, lastUS, kBaPeerSwitchQuietUS) ? BaRequest::Decline : BaRequest::RetireFirst;
+}
+
 /*
  * Keep listener PROMISC off while an active two-channel RX BA peer has recent
  * bulk awdl0 data activity (so firmware hardware-ACKs both inbound bursts and
@@ -880,6 +889,26 @@ struct PeerRxDupFilter {
  * Everything runs inside the main command gate; no allocation.
  */
 constexpr uint64_t kOrderWaitUS = 100000ULL;
+/* Most observed gaps closed within 5 ms. In the host burst test 32 ms
+ * also covers repeated retries. Late frames still go up. */
+constexpr uint64_t kShortOrderWaitUS = 32000ULL;
+constexpr size_t kBarLength = 20;
+
+/* Basic or compressed, single TID, without FCS. Never interpret a multi-TID
+ * BAR's per-TID info as a starting sequence number. */
+inline bool parseBar(const uint8_t *f, size_t n, const uint8_t own[6], const uint8_t peer[6],
+                     uint8_t tids, uint8_t &tid, uint16_t &ssn)
+{
+    if (!f || n != kBarLength || f[0] != 0x84 || (f[1] & 0xc7) ||
+        memcmp(f + 4, own, 6) || memcmp(f + 10, peer, 6) ||
+        (f[16] & 0xfa) || (f[17] & 0x0f) || (f[18] & 0x0f))
+        return false;
+    tid = f[17] >> 4;
+    if (tid >= 8 || !(tids & (1u << tid)))
+        return false;
+    ssn = uint16_t((f[18] | (f[19] << 8)) >> 4);
+    return true;
+}
 constexpr unsigned kOrderSlots = 64;
 constexpr size_t kOrderFrameMax = 2304;
 
@@ -896,6 +925,7 @@ struct RxOrder {
     uint64_t used;
     Slot slots[kOrderSlots];
     uint32_t nInOrder, nHeld, nLate, nSkipped, nExpired, nResync, nDup, nFull;
+    uint32_t nBar, nBarMoved, nBarReleased, nBarSkipped, nTimeoutSkipped;
     unsigned maxHeld;
     uint64_t maxWaitUS;
 
@@ -1005,6 +1035,25 @@ struct RxOrder {
         releaseTo(q, uint16_t(q.start + kOrderSlots), nowUS, deliver, false);
     }
 
+    /* Advance even when no frame is held yet. Otherwise the first frame
+     * after a BAR can sit waiting for a sequence the sender has retired. */
+    template <class Deliver>
+    void bar(unsigned tid, uint8_t session, uint16_t ssn, uint64_t nowUS, Deliver &&deliver)
+    {
+        nBar++;
+        if (tid >= 8 || !tids[tid].on || tids[tid].session != session)
+            return;
+        const Tid &q = tids[tid];
+        const uint16_t start = q.start;
+        const unsigned held = q.held;
+        const uint32_t skipped = nSkipped;
+        moveTo(tid, ssn, nowUS, deliver);
+        if (q.start != start)
+            nBarMoved++;
+        nBarReleased += held - q.held;
+        nBarSkipped += nSkipped - skipped;
+    }
+
     /* The peer's Block Ack request: it won't send anything before `ssn` again. */
     template <class Deliver>
     void moveTo(unsigned tid, uint16_t ssn, uint64_t nowUS, Deliver &&deliver)
@@ -1021,7 +1070,7 @@ struct RxOrder {
 
     /* Gives up on gaps older than kOrderWaitUS. Returns the microseconds until the next check, 0 = none. */
     template <class Deliver>
-    uint64_t expire(uint64_t nowUS, Deliver &&deliver)
+    uint64_t expire(uint64_t nowUS, Deliver &&deliver, uint64_t waitUS = kOrderWaitUS)
     {
         uint64_t next = 0;
         for (Tid &q : tids) {
@@ -1030,12 +1079,14 @@ struct RxOrder {
             int last = -1;
             for (unsigned i = 0; i < kOrderSlots; i++) {
                 const uint8_t at = q.slot[(q.start + i) % kOrderSlots];
-                if (at && nowUS - slots[at - 1].us >= kOrderWaitUS)
+                if (at && nowUS - slots[at - 1].us >= waitUS)
                     last = int(i);
             }
             if (last >= 0) {
                 nExpired++;
+                const uint32_t skipped = nSkipped;
                 releaseTo(q, uint16_t(q.start + last + 1), nowUS, deliver, true);
+                nTimeoutSkipped += nSkipped - skipped;
                 drain(q, nowUS, deliver);
             }
             for (unsigned i = 0; q.held && i < kOrderSlots; i++) {
@@ -1043,7 +1094,7 @@ struct RxOrder {
                 if (!at)
                     continue;
                 const uint64_t age = nowUS - slots[at - 1].us;
-                const uint64_t left = age < kOrderWaitUS ? kOrderWaitUS - age : 1;
+                const uint64_t left = age < waitUS ? waitUS - age : 1;
                 if (!next || left < next)
                     next = left;
             }

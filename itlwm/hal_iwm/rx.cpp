@@ -384,7 +384,8 @@ iwm_rx_mpdu(struct iwm_softc *sc, mbuf_t m, void *pktdata,
             mbuf_freem(m);
             return;
         }
-    } else if (len < sizeof(struct ieee80211_frame)) {
+    } else if (len < sizeof(struct ieee80211_frame) &&
+               !(sc->sc_awdl_active && len == IwmAwdl::kBarLength)) {
         if (!sc->sc_awdl_active) {
             ic->ic_stats.is_rx_tooshort++;
             IC2IFP(ic)->netStat->inputErrors++;
@@ -399,6 +400,7 @@ iwm_rx_mpdu(struct iwm_softc *sc, mbuf_t m, void *pktdata,
     }
     
     if (phy_info->cfg_phy_cnt > 20) {
+        sc->sc_rx_bad_phy++;
         mbuf_freem(m);
         return;
     }
@@ -406,8 +408,20 @@ iwm_rx_mpdu(struct iwm_softc *sc, mbuf_t m, void *pktdata,
     rx_pkt_status = le32toh(*(uint32_t *)((uint8_t*)pktdata + sizeof(*rx_res) + len));
     if (!(rx_pkt_status & IWM_RX_MPDU_RES_STATUS_CRC_OK) ||
         !(rx_pkt_status & IWM_RX_MPDU_RES_STATUS_OVERRUN_OK)) {
+        if (!(rx_pkt_status & IWM_RX_MPDU_RES_STATUS_CRC_OK))
+            sc->sc_rx_crc++;
+        if (!(rx_pkt_status & IWM_RX_MPDU_RES_STATUS_OVERRUN_OK))
+            sc->sc_rx_overrun++;
         mbuf_freem(m);
         return; /* drop */
+    }
+
+    /* A single-TID BAR has just 20 bytes. Keep these short frames out of
+     * the data path, but let the AWDL window see a validated BAR first. */
+    if (len == IwmAwdl::kBarLength && ic->ic_opmode != IEEE80211_M_MONITOR) {
+        iwm_awdl_note_bar(sc, (const uint8_t *)pktdata + sizeof(*rx_res), len, letoh32(phy_info->channel));
+        mbuf_freem(m);
+        return;
     }
     
     //    m->m_data = pktdata + sizeof(*rx_res);
@@ -1041,6 +1055,7 @@ iwm_rx_pkt(struct iwm_softc *sc, struct iwm_rx_data *data, struct mbuf_list *ml)
     //    bus_dmamap_sync(sc->sc_dmat, data->map, 0, IWM_RBUF_SIZE,
     //        BUS_DMASYNC_POSTREAD);
     if (!bus_dmamap_read(data->map, data->m, IWM_RBUF_SIZE)) {
+        sc->sc_rx_dma_fail++;
         ifp->netStat->inputErrors++;
         return;
     }
@@ -1061,8 +1076,10 @@ iwm_rx_pkt(struct iwm_softc *sc, struct iwm_rx_data *data, struct mbuf_list *ml)
             break;
         
         len = sizeof(pkt->len_n_flags) + iwm_rx_packet_len(pkt);
-        if (len < minsz || len > (IWM_RBUF_SIZE - offset))
+        if (len < minsz || len > (IWM_RBUF_SIZE - offset)) {
+            sc->sc_rx_bad_record++;
             break;
+        }
         
         if (code == IWM_REPLY_RX_MPDU_CMD && ++nmpdu == 1) {
             /* Take mbuf m0 off the RX ring. */

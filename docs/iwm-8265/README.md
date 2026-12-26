@@ -5,9 +5,9 @@ Intel Dual Band Wireless-AC 8265 (`8086:24fd`) with the stock, signed `iwlwifi-8
 
 - Base: `retropineaple/ForbiddenItlwm` @ `d9f31c0` (0.6.0-beta.3). GPL-2.0, as upstream.
 - Test machine: macOS 26.7.3 (25G342), OpenCore, booted from a separate USB stick (the internal EFI was never changed).
-- **Status through v57** — earlier builds completed transfers both ways. Large receives can still stall, including
+- **Status** — earlier builds completed transfers both ways. On v57 a 39.4 MB receive over Wi-Fi took 18 s. Large receives can still stall, including
   after QUIC moves to the LAN. The iPhone 6s and Bluetooth recovery after sleep still need repeatable tests.
-  See [hardware results](HISTORY.md).
+  v58 is a test build. See [hardware results](HISTORY.md).
 
 ## Hard constraints kept throughout
 
@@ -48,6 +48,8 @@ Intel Dual Band Wireless-AC 8265 (`8086:24fd`) with the stock, signed `iwlwifi-8
 | `-iwmawdltx` | macOS's AWDL sync and data frames sent from the listener (3c/3d). |
 | `-iwmawdlmulti` | Two-channel mode when the station isn't on an allowed AWDL channel. |
 | `-iwmawdlnovisit` | From v54: no visits to channel 6 in two-channel mode. Without it, the listener goes there for 2.3 s at a time, at most four times, while macOS looks for a device and nobody has answered. After eight visits in a row that found no device there, at most twice. |
+| `-iwmawdlnoorder` | Disable AWDL receive reordering (v56 onwards). |
+| `-iwmawdllongorder` | Use the v56–57 100 ms reorder timeout instead of v58’s 32 ms. |
 
 Minimal production boot-args for Intel AC 8265 (no dead `hal_iwx`-only flags, plus OpenCore `Kernel > Quirks > PowerTimeoutKernelPanic = false` on Tahoe 26.x so `net.link.generic.system.enable_netagent = 1`):
 
@@ -69,6 +71,11 @@ From v56, `ITLIwmAwdlOrder` shows the reordering of AWDL data: `held` frames wai
 that never filled. `-iwmawdlnoorder` switches it off.
 From v57, `lost` in `ITLIwmAwdlQuota` counts time-share commands that got no reply and were sent again, and `kept` in
 `ITLIwmCmdRing` the RX buffers read to the end although a frame in them had to be dropped for want of memory.
+From v58, `ITLIwmAwdlGaps` counts valid Block Ack Requests, how many advanced the receive window, frames
+released, skipped sequence positions by cause, and competing peer requests declined. `ITLIwmRxDrops` counts
+DMA read errors, malformed records, PHY and frame status errors across the radio, and AWDL data addressed
+to the listener on another channel. Only the last of these is specific to AWDL. The counters are cumulative.
+
 [`tools/collect-lar.sh`](tools/collect-lar.sh) writes a report; the test reports are in [`logs/`](logs/), redacted.
 
 ## Build

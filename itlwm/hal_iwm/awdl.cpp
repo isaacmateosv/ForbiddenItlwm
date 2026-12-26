@@ -189,6 +189,8 @@ iwm_awdl_attach(struct iwm_softc *sc)
     timeout_set(&sc->sc_awdl_tx_to, iwm_awdl_tx_timeout, sc);
     timeout_set(&sc->sc_awdl_order_to, iwm_awdl_order_timeout, sc);
     sc->sc_awdl_order_enabled = !PE_parse_boot_argn("-iwmawdlnoorder", &dummy, sizeof(dummy));
+    sc->sc_awdl_order_wait_us = PE_parse_boot_argn("-iwmawdllongorder", &dummy, sizeof(dummy))
+        ? IwmAwdl::kOrderWaitUS : IwmAwdl::kShortOrderWaitUS;
     task_set(&sc->awdl_tx_task, iwm_awdl_tx_task, sc, "awdl_tx_task");
     sc->sc_awdl_lock = IOLockAlloc();
     if (!sc->sc_awdl_lock)
@@ -936,9 +938,23 @@ iwm_awdl_order_timeout(void *arg)
     }
     const uint64_t left = iwm_awdl_rx_order.expire(iwm_awdl_uptime_us(), [that, sc](const uint8_t *f, size_t n) {
         that->iwm_awdl_deliver_data(sc, f, n);
-    });
+    }, sc->sc_awdl_order_wait_us);
     if (left)
         timeout_add_msec(&sc->sc_awdl_order_to, int((left + 999) / 1000));
+}
+
+void ItlIwm::
+iwm_awdl_note_bar(struct iwm_softc *sc, const uint8_t *frame, size_t flen, unsigned channel)
+{
+    uint8_t tid;
+    uint16_t ssn;
+    if (!sc->sc_awdl_order_enabled || !sc->sc_awdl_active || channel != sc->sc_awdl_channel ||
+        !sc->sc_awdl_addr_known || !sc->sc_awdl_ba_peer_added ||
+        !IwmAwdl::parseBar(frame, flen, sc->sc_awdl_addr, sc->sc_awdl_ba_peer, sc->sc_awdl_ba_tids, tid, ssn))
+        return;
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    iwm_awdl_rx_order.bar(tid, sc->sc_awdl_ba_tid_session[tid], ssn, iwm_awdl_uptime_us(),
+                          [this, sc](const uint8_t *f, size_t n) { iwm_awdl_deliver_data(sc, f, n); });
 }
 
 void ItlIwm::
@@ -952,6 +968,10 @@ iwm_awdl_note_rx(struct iwm_softc *sc, mbuf_t m, int chanidx, int rssi, uint32_t
      */
     if (flen >= 24 && (frame[0] == 0x08 || frame[0] == 0x88)) {
         ItlAWDL::DataFrameView view;
+        if (sc->sc_awdl_active && sc->sc_awdl_addr_known && (unsigned)chanidx != sc->sc_awdl_channel &&
+            !memcmp(frame + 4, sc->sc_awdl_addr, IEEE80211_ADDR_LEN) &&
+            !memcmp(frame + 16, IwmAwdl::kAwdlBssid, IEEE80211_ADDR_LEN))
+            sc->sc_awdl_rx_off_channel++;
         if (sc->sc_awdl_rx_forward && sc->sc_awdl_active && (unsigned)chanidx == sc->sc_awdl_channel &&
             !mbuf_next(m) && flen + 4 <= sizeof(iwm_awdl_data_buf)) {
             const auto res = ItlAWDL::parseDataFrame(frame, flen, false, &view);
@@ -1008,7 +1028,7 @@ iwm_awdl_note_rx(struct iwm_softc *sc, mbuf_t m, int chanidx, int rssi, uint32_t
                         deliver(frame, flen);
                     }
                     if (iwm_awdl_rx_order.used && !timeout_pending(&sc->sc_awdl_order_to))
-                        timeout_add_msec(&sc->sc_awdl_order_to, int(IwmAwdl::kOrderWaitUS / 1000));
+                        timeout_add_msec(&sc->sc_awdl_order_to, int(sc->sc_awdl_order_wait_us / 1000));
                 } else {
                     if (ordered)
                         iwm_awdl_rx_order.noteBefore(frame + 10, otid, oseq);
@@ -1028,13 +1048,8 @@ iwm_awdl_note_rx(struct iwm_softc *sc, mbuf_t m, int chanidx, int rssi, uint32_t
         }
         return;
     }
-    /* The Block Ack peer's request (BAR): frames before its start won't come any more. */
-    if (flen >= 20 && frame[0] == 0x84 && sc->sc_awdl_order_enabled && iwm_awdl_rx_order.used &&
-        sc->sc_awdl_active && (unsigned)chanidx == sc->sc_awdl_channel &&
-        sc->sc_awdl_addr_known && !memcmp(frame + 4, sc->sc_awdl_addr, IEEE80211_ADDR_LEN) &&
-        sc->sc_awdl_ba_peer_added && !memcmp(frame + 10, sc->sc_awdl_ba_peer, IEEE80211_ADDR_LEN)) {
-        iwm_awdl_rx_order.moveTo(frame[17] >> 4, uint16_t((frame[18] | (frame[19] << 8)) >> 4), iwm_awdl_uptime_us(),
-                                 [this, sc](const uint8_t *f, size_t n) { iwm_awdl_deliver_data(sc, f, n); });
+    if (flen == IwmAwdl::kBarLength && frame[0] == 0x84) {
+        iwm_awdl_note_bar(sc, frame, flen, (unsigned)chanidx);
         return;
     }
     /*
@@ -1667,6 +1682,11 @@ iwm_awdl_ba_handle(struct iwm_softc *sc)
             w->peerSwitched = IwmAwdl::baPeerSwitchAllowed(w->hasReq, s->sc_awdl_ba_peer_added != 0,
                                                            s->sc_awdl_tx_peer_valid != 0, sameBaPeer,
                                                            w->now, s->sc_awdl_ba_last_us);
+            if (w->hasReq && s->sc_awdl_ba_peer_added) {
+                const bool same = !memcmp(s->sc_awdl_ba_peer, w->req.peer, IEEE80211_ADDR_LEN);
+                w->peerSwitched = IwmAwdl::baRequest(true, same, w->now, s->sc_awdl_ba_last_us) ==
+                    IwmAwdl::BaRequest::RetireFirst;
+            }
             w->baActive = (s->sc_awdl_ba_peer_added != 0 && s->sc_awdl_ba_tids != 0);
             w->filterOff = (s->sc_awdl_ba_filter_off != 0);
             w->baLastUS = s->sc_awdl_ba_last_us;
@@ -1691,8 +1711,12 @@ iwm_awdl_ba_handle(struct iwm_softc *sc)
             const size_t dlen = ItlAWDL::buildDelba(delba, sizeof(delba), work.retirePeer,
                                                     sc->sc_awdl_addr, IwmAwdl::kAwdlBssid,
                                                     uint8_t(tid), false, 39, ++sc->sc_awdl_ba_seq);
-            if (dlen)
-                (void)iwm_awdl_send_mgmt(sc, delba, dlen);
+            if (!dlen || iwm_awdl_send_mgmt(sc, delba, dlen)) {
+                /* Don't hand the station to a requester if a DELBA could
+                 * not even be queued. The mismatch below declines it. */
+                if (work.hasReq)
+                    work.peerSwitched = false;
+            }
         }
     }
 
@@ -1735,11 +1759,13 @@ iwm_awdl_ba_handle(struct iwm_softc *sc)
         if (!sc->sc_awdl_ba_tids && sc->sc_awdl_ba_peer_added)
             iwm_awdl_ba_remove_peer(sc, true);
     }
-    if (work.hasReq && gen == sc->sc_generation) {
-        if (sc->sc_awdl_ba_peer_added && memcmp(sc->sc_awdl_ba_peer, work.req.peer, IEEE80211_ADDR_LEN)) {
-            iwm_awdl_ba_remove_peer(sc, true);
-            changed = true;
-        }
+    if (work.hasReq && gen == sc->sc_generation && sc->sc_awdl_ba_peer_added &&
+        memcmp(sc->sc_awdl_ba_peer, work.req.peer, IEEE80211_ADDR_LEN)) {
+        sc->sc_awdl_ba_busy++;
+        sendDecline = true;
+        changed = true;
+    }
+    if (work.hasReq && !sendDecline && gen == sc->sc_generation) {
         if (!sc->sc_awdl_ba_peer_added && gen == sc->sc_generation) {
             struct iwm_add_sta_cmd cmd;
             uint32_t status = IWM_ADD_STA_SUCCESS;
@@ -2297,6 +2323,14 @@ iwm_awdl_publish(struct iwm_softc *sc)
                  "max-held %u max-wait %ums", sc->sc_awdl_order_enabled ? "on" : "off", o.waiting(), o.nInOrder, o.nHeld,
                  o.nLate, o.nExpired, o.nSkipped, o.nResync, o.nDup, o.nFull, o.maxHeld, unsigned(o.maxWaitUS / 1000));
         root->setProperty("ITLIwmAwdlOrder", obuf);
+        snprintf(obuf, sizeof(obuf), "wait %ums | bar %u moved %u released %u | skipped bar %u timeout %u window %u | busy %u",
+                 sc->sc_awdl_order_wait_us / 1000, o.nBar, o.nBarMoved, o.nBarReleased,
+                 o.nBarSkipped, o.nTimeoutSkipped, o.nSkipped - o.nBarSkipped - o.nTimeoutSkipped, sc->sc_awdl_ba_busy);
+        root->setProperty("ITLIwmAwdlGaps", obuf);
+        snprintf(obuf, sizeof(obuf), "dma %u record %u | phy %u crc %u overrun %u | awdl-off-channel %u",
+                 sc->sc_rx_dma_fail, sc->sc_rx_bad_record, sc->sc_rx_bad_phy, sc->sc_rx_crc,
+                 sc->sc_rx_overrun, sc->sc_awdl_rx_off_channel);
+        root->setProperty("ITLIwmRxDrops", obuf);
     }
     root->setProperty("ITLIwmAwdlCmdRetries", (unsigned long long)sc->sc_awdl_cmd_retries, 32);
     {

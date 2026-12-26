@@ -686,6 +686,8 @@ struct iwm_softc {
     unsigned sc_awdl_quota_lost_row;    /* TIME_QUOTA replies lost in a row; not 0: the firmware's split isn't known */
     uint32_t sc_awdl_quota_lost;        /* the same, in total */
     uint32_t sc_rx_kept_replies;        /* RX buffers walked on after a frame in them was dropped for want of memory */
+    uint32_t sc_rx_dma_fail, sc_rx_bad_record, sc_rx_bad_phy, sc_rx_crc, sc_rx_overrun;
+    uint32_t sc_awdl_rx_off_channel, sc_awdl_ba_busy;
     uint64_t sc_awdl_last_peer_rx_us;   /* last valid peer AWDL action frame on our channel */
     uint64_t sc_awdl_last_publish_us;
     unsigned sc_awdl_width;             /* active listener PHY width in MHz (20/40/80) */
@@ -715,6 +717,7 @@ struct iwm_softc {
     uint32_t sc_awdl_ba_sessions, sc_awdl_ba_answers, sc_awdl_ba_delbas, sc_awdl_ba_status;
     /* v56: where each session starts, for IwmAwdl::RxOrder. Written before the TID's bit in sc_awdl_ba_tids. */
     int sc_awdl_order_enabled;
+    uint32_t sc_awdl_order_wait_us;
     uint16_t sc_awdl_ba_tid_ssn[8], sc_awdl_ba_tid_window[8];
     uint8_t sc_awdl_ba_tid_session[8];
     CTimeout *sc_awdl_order_to;
