@@ -539,6 +539,12 @@ int main()
         assert(isTransientCmdErr(89, 28, 16, 89, 6));
         assert(isTransientCmdErr(6, 28, 16, 89, 6));
         assert(!isTransientCmdErr(5, 28, 16, 89, 6));
+        /* v57: a TIME_QUOTA without a reply goes out again, up to kQuotaLostMax in a row; a firmware error (EIO) never. */
+        assert(!isTransientCmdErr(35, 28, 16, 89, 6));
+        for (unsigned lost = 0; lost < kQuotaLostMax; lost++)
+            assert(quotaReplyLost(35, 35, lost));
+        assert(!quotaReplyLost(35, 35, kQuotaLostMax));
+        assert(!quotaReplyLost(5, 35, 0) && !quotaReplyLost(6, 35, 0) && !quotaReplyLost(0, 35, 0));
         // Command-ring unhandled-response fallback requires opcode match + pending host response.
         assert(cmdUnhandledRespMatches(false, true, true, 0x0d, 0x10d));
         assert(!cmdUnhandledRespMatches(true, true, true, 0x0d, 0x10d));

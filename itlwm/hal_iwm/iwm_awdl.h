@@ -248,6 +248,19 @@ constexpr bool isTransientCmdErr(int err, int enospc, int ebusy, int ecanceled, 
 }
 
 /*
+ * v57: a command whose reply never came (iwm_send_cmd() waited 2 s: EWOULDBLOCK) while the firmware goes on
+ * answering others. TIME_QUOTA carries the whole split, so sending it again is safe whether or not the first
+ * one was taken. Only kQuotaLostMax losses in a row latch the listener off; a firmware error (EIO) still does
+ * so at once.
+ */
+constexpr unsigned kQuotaLostMax = 4;
+constexpr uint64_t kQuotaLostBackoffUS = 1000000ULL;
+constexpr bool quotaReplyLost(int err, int ewouldblock, unsigned lostInARow)
+{
+    return err == ewouldblock && lostInARow < kQuotaLostMax;
+}
+
+/*
  * Command-ring slot safety helpers:
  * 1) cmdUnhandledRespMatches: only complete an unhandled RX packet via iwm_cmd_done()
  *    when it is explicitly a host-command response for a pending slot whose opcode matches.

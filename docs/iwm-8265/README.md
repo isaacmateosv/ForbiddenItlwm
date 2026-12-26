@@ -61,6 +61,8 @@ From v55, `ITLIwmStationRx` counts the frames kept away from the home network's 
 frames: `window below` climbing while pings fail means the Block Ack window is out of step.
 From v56, `ITLIwmAwdlOrder` shows the reordering of AWDL data: `held` frames waited for an earlier one, `gave-up` counts gaps
 that never filled. `-iwmawdlnoorder` switches it off.
+From v57, `lost` in `ITLIwmAwdlQuota` counts time-share commands that got no reply and were sent again, and `kept` in
+`ITLIwmCmdRing` the RX buffers read to the end although a frame in them had to be dropped for want of memory.
 [`tools/collect-lar.sh`](tools/collect-lar.sh) writes a report; the test reports are in [`logs/`](logs/), redacted.
 
 ## Build

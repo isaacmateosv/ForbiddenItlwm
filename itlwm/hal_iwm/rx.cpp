@@ -1036,6 +1036,7 @@ iwm_rx_pkt(struct iwm_softc *sc, struct iwm_rx_data *data, struct mbuf_list *ml)
     mbuf_t m0, m = NULL;
     const size_t minsz = sizeof(pkt->len_n_flags) + sizeof(pkt->hdr);
     int qid, idx, code;
+    bool noBuf = false;
     
     //    bus_dmamap_sync(sc->sc_dmat, data->map, 0, IWM_RBUF_SIZE,
     //        BUS_DMASYNC_POSTREAD);
@@ -1067,12 +1068,23 @@ iwm_rx_pkt(struct iwm_softc *sc, struct iwm_rx_data *data, struct mbuf_list *ml)
             /* Take mbuf m0 off the RX ring. */
             if (iwm_rx_addbuf(sc, IWM_RBUF_SIZE, sc->rxq.cur)) {
                 ifp->netStat->inputErrors++;
-                break;
+                /*
+                 * No memory for a new buffer: this one stays on the ring and its frames are dropped. What
+                 * else is in it still counts, above all replies to host commands (v57): without its reply
+                 * a command times out after 2 s.
+                 */
+                noBuf = true;
+                sc->sc_rx_kept_replies++;
             }
             
 //            KASSERT(data->m != m0, "data->m != m0");
         }
         
+        if (noBuf && code == IWM_REPLY_RX_MPDU_CMD) {
+            offset += roundup(len, IWM_FH_RSCSR_FRAME_ALIGN);
+            continue;
+        }
+
         switch (code) {
             case IWM_REPLY_RX_PHY_CMD:
                 if (IWM_NOTIF_FITS(pkt, struct iwm_rx_phy_info))
@@ -1108,9 +1120,9 @@ iwm_rx_pkt(struct iwm_softc *sc, struct iwm_rx_data *data, struct mbuf_list *ml)
                     mbuf_copym(m0, 0, MBUF_COPYALL, MBUF_DONTWAIT, &m);
                     //                m = m_copym(m0, 0, M_COPYALL, M_DONTWAIT);
                     if (m == NULL) {
+                        /* Only this frame is lost; m0 is ours and is freed at the end. */
                         ifp->netStat->inputErrors++;
-                        mbuf_freem(m0);
-                        m0 = NULL;
+                        sc->sc_rx_kept_replies++;
                         break;
                     }
                     mbuf_adj(m, offset);

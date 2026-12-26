@@ -682,7 +682,10 @@ struct iwm_softc {
     uint32_t sc_awdl_quota_sends, sc_awdl_quota_err, sc_awdl_phy_err;
     int sc_awdl_quota_boost;            /* IwmAwdl::QuotaLevel: 0=idle (64/64), 1=peer (88/40), 2=active (104/24) */
     uint32_t sc_awdl_quota_boosts;
-    uint64_t sc_awdl_quota_retry_us;    /* earliest uptime to retry TIME_QUOTA boost after ENOSPC */
+    uint64_t sc_awdl_quota_retry_us;    /* earliest uptime to retry TIME_QUOTA boost after ENOSPC or a lost reply */
+    unsigned sc_awdl_quota_lost_row;    /* TIME_QUOTA replies lost in a row; not 0: the firmware's split isn't known */
+    uint32_t sc_awdl_quota_lost;        /* the same, in total */
+    uint32_t sc_rx_kept_replies;        /* RX buffers walked on after a frame in them was dropped for want of memory */
     uint64_t sc_awdl_last_peer_rx_us;   /* last valid peer AWDL action frame on our channel */
     uint64_t sc_awdl_last_publish_us;
     unsigned sc_awdl_width;             /* active listener PHY width in MHz (20/40/80) */

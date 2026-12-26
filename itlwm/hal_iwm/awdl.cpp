@@ -373,6 +373,26 @@ iwm_awdl_latch(struct iwm_softc *sc, const char *reason)
 }
 
 /*
+ * TIME_QUOTA while the listener comes or goes: sent once more if its reply got lost, because the next
+ * commands build on it. Called with sc_awdl_lock held.
+ */
+int ItlIwm::
+iwm_awdl_quotas(struct iwm_softc *sc, struct iwm_node *in)
+{
+    const int gen = sc->sc_generation;
+    int err = iwm_update_quotas(sc, in, 1);
+    sc->sc_awdl_quota_sends++;
+    if (err == EWOULDBLOCK && gen == sc->sc_generation && !(sc->sc_flags & IWM_FLAG_SHUTDOWN)) {
+        sc->sc_awdl_quota_lost++;
+        err = iwm_update_quotas(sc, in, 1);
+        sc->sc_awdl_quota_sends++;
+    }
+    if (!err)
+        sc->sc_awdl_quota_lost_row = 0;
+    return err;
+}
+
+/*
  * Stage 3b, as Linux's snif station: queue 2 mapped to the BE FIFO first, then
  * ADD_STA sta 2 (general purpose, listener's MAC, any address, queue 2).
  * Called with sc_awdl_lock held, after the listener is bound.
@@ -576,8 +596,7 @@ iwm_awdl_mac_add(struct iwm_softc *sc)
         sc->sc_awdl_quota_boost = (int)iwm_awdl_first_level(sc);
         iwm_awdl_settle.clear();
         sc->sc_awdl_last_op = "quota";
-        err = iwm_update_quotas(sc, in, 1);
-        sc->sc_awdl_quota_sends++;
+        err = iwm_awdl_quotas(sc, in);
         if (gen != sc->sc_generation)
             goto cancelled;
         if (err) {
@@ -649,7 +668,7 @@ fail:
         sc->sc_awdl_last_peer_rx_us = 0;
         iwm_awdl_bulk.clear();
         sc->sc_awdl_last_op = "quota";
-        (void)iwm_update_quotas(sc, in, 1);
+        (void)iwm_awdl_quotas(sc, in);
     }
     if (stage >= 2) {
         sc->sc_awdl_last_op = "unbind";
@@ -751,8 +770,7 @@ iwm_awdl_mac_remove(struct iwm_softc *sc, const char *why)
         iwm_awdl_bulk.clear();
         if (gen == sc->sc_generation) {
             sc->sc_awdl_last_op = "quota";
-            err = iwm_update_quotas(sc, (struct iwm_node *)sc->sc_ic.ic_bss, 1);
-            sc->sc_awdl_quota_sends++;
+            err = iwm_awdl_quotas(sc, (struct iwm_node *)sc->sc_ic.ic_bss);
             if (err && gen == sc->sc_generation) {
                 sc->sc_awdl_quota_err++;
                 sc->sc_awdl_last_err = err;
@@ -1308,7 +1326,7 @@ iwm_awdl_tx_one(struct iwm_softc *sc)
                                                             iwm_awdl_search.searchFloor(afterPump));
         const uint8_t level = iwm_awdl_settle.settle(afterPump, (uint8_t)sc->sc_awdl_quota_boost, wantLevel,
                                                      guard || en0Heavy);
-        if (IwmAwdl::quotaWorthSending((uint8_t)sc->sc_awdl_quota_boost, level) &&
+        if ((sc->sc_awdl_quota_lost_row || IwmAwdl::quotaWorthSending((uint8_t)sc->sc_awdl_quota_boost, level)) &&
             afterPump >= sc->sc_awdl_quota_retry_us)
             iwm_awdl_set_quota_boost(sc, level);
     }
@@ -1464,7 +1482,7 @@ iwm_awdl_set_quota_boost(struct iwm_softc *sc, uint8_t level)
     const int gen = sc->sc_generation;
     if (!sc->sc_awdl_active || !sc->sc_awdl_multi || sc->sc_awdl_held ||
         sc->sc_awdl_latched || (sc->sc_flags & IWM_FLAG_SHUTDOWN) ||
-        (int)level == sc->sc_awdl_quota_boost) {
+        ((int)level == sc->sc_awdl_quota_boost && !sc->sc_awdl_quota_lost_row)) {
         IOLockUnlock(sc->sc_awdl_lock);
         return;
     }
@@ -1483,12 +1501,18 @@ iwm_awdl_set_quota_boost(struct iwm_softc *sc, uint8_t level)
             if (IwmAwdl::isTransientCmdErr(err, ENOSPC, EBUSY, ECANCELED, ENXIO)) {
                 /* Host command ring was temporarily busy (nothing sent to firmware): back off and retry later. */
                 sc->sc_awdl_quota_retry_us = iwm_awdl_uptime_us() + IwmAwdl::kQuotaRetryBackoffUS;
+            } else if (IwmAwdl::quotaReplyLost(err, EWOULDBLOCK, sc->sc_awdl_quota_lost_row)) {
+                /* No reply, but no firmware error either: the split goes out again. */
+                sc->sc_awdl_quota_lost_row++;
+                sc->sc_awdl_quota_lost++;
+                sc->sc_awdl_quota_retry_us = iwm_awdl_uptime_us() + IwmAwdl::kQuotaLostBackoffUS;
             } else {
                 iwm_awdl_latch(sc, "TIME_QUOTA (boost) failed");
             }
         }
     } else {
         sc->sc_awdl_quota_retry_us = 0;
+        sc->sc_awdl_quota_lost_row = 0;
         if ((int)level > prev)
             sc->sc_awdl_quota_boosts++;
     }
@@ -2232,8 +2256,8 @@ iwm_awdl_publish(struct iwm_softc *sc)
     }
     const unsigned liveShare = sc->sc_awdl_multi ?
         IwmAwdl::twoChannelQuota((uint8_t)sc->sc_awdl_quota_boost).listener : 0;
-    snprintf(buf, sizeof(buf), "sends %u err %u phy-err %u share %u/%u boost %s (%u) bgscan-def %u en0-lan %u",
-             sc->sc_awdl_quota_sends, sc->sc_awdl_quota_err, sc->sc_awdl_phy_err, liveShare,
+    snprintf(buf, sizeof(buf), "sends %u err %u lost %u phy-err %u share %u/%u boost %s (%u) bgscan-def %u en0-lan %u",
+             sc->sc_awdl_quota_sends, sc->sc_awdl_quota_err, sc->sc_awdl_quota_lost, sc->sc_awdl_phy_err, liveShare,
              IwmAwdl::kMaxQuota, IwmAwdl::quotaLevelLabel((uint8_t)sc->sc_awdl_quota_boost),
              sc->sc_awdl_quota_boosts, sc->sc_awdl_bgscan_deferred, sc->sc_awdl_en0_lan);
     root->setProperty("ITLIwmAwdlQuota", buf);
@@ -2291,13 +2315,13 @@ iwm_awdl_publish(struct iwm_softc *sc)
             }
         }
 #endif
-        char cbuf[160];
+        char cbuf[192];
         snprintf(cbuf, sizeof(cbuf),
-                 "queued %d cur %d pending %u (p0=0x%x@%d) unhand %u(0x%x/0x%x) recl %u(0x%x@%d) tout %u(0x%x)",
+                 "queued %d cur %d pending %u (p0=0x%x@%d) unhand %u(0x%x/0x%x) recl %u(0x%x@%d) tout %u(0x%x) kept %u",
                  cring->queued, cring->cur, pending, firstCode, firstIdx,
                  sc->sc_cmd_unhandled_resp, sc->sc_cmd_unhandled_code, sc->sc_cmd_unhandled_flags,
                  sc->sc_cmd_reclaimed, sc->sc_cmd_reclaimed_code, sc->sc_cmd_reclaimed_idx,
-                 sc->sc_cmd_timeouts, sc->sc_cmd_timeout_code);
+                 sc->sc_cmd_timeouts, sc->sc_cmd_timeout_code, sc->sc_rx_kept_replies);
         root->setProperty("ITLIwmCmdRing", cbuf);
     }
     {
