@@ -125,6 +125,7 @@
 #include <IOKit/IODMACommand.h>
 
 #include "rs.h"
+#include "iwm_lar.h"
 
 struct iwm_rx_radiotap_header {
     struct ieee80211_radiotap_header wr_ihdr;
@@ -614,11 +615,8 @@ struct iwm_softc {
     int sc_ap_cc_valid;
     uint8_t sc_ap_cc[2];
     uint8_t sc_ap_cc_bssid[IEEE80211_ADDR_LEN];
-    /* v45 band beacon hint: last U-NII-3 beacon with a Country IE (any AP). */
-    uint64_t sc_lar_hint_us;
-    uint8_t sc_lar_hint_cc[2];
-    uint8_t sc_lar_hint_ch;
-    uint8_t sc_lar_hint_bssid[IEEE80211_ADDR_LEN];
+    /* v45/v61 band beacon hints: per-country U-NII-3 beacons with a Country IE (any AP). */
+    IwmLar::BandHintCache sc_lar_hints;
     /* Last AWDL gate verdicts logged for 6, 44, 149, so dmesg shows only changes. */
     uint32_t sc_lar_logged[3];
     int sc_lar_logged_valid;

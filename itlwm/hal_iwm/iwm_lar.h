@@ -80,6 +80,116 @@ struct GateInput {
     uint8_t bandHintCountry[2]; /* that beacon's Country IE */
 };
 
+/*
+ * Per-country U-NII-3 band-hint cache (v61). A single slot let a neighbor AP
+ * advertising a different Country IE overwrite a fresh hint matching the
+ * associated AP's country, refusing ch 149 and forcing AWDL onto ch 6.
+ */
+struct BandHintEntry {
+    uint64_t timeUs;
+    uint8_t cc[2];
+    uint8_t ch;
+    uint8_t bssid[6];
+};
+
+constexpr size_t kBandHintSlots = 4;
+constexpr uint64_t kBandHintTtlUs = 30ULL * 60ULL * 1000000ULL;
+
+struct BandHintCache {
+    BandHintEntry entries[kBandHintSlots];
+};
+
+constexpr bool bandHintFresh(const BandHintEntry &e, uint64_t nowUs)
+{
+    return e.timeUs != 0 && nowUs >= e.timeUs && (nowUs - e.timeUs) < kBandHintTtlUs;
+}
+
+inline bool bandHintRecord(BandHintCache &cache, uint64_t nowUs, uint8_t ch,
+                           const uint8_t cc[2], const uint8_t bssid[6])
+{
+    if (unii(ch) != 4 || nowUs == 0)
+        return false;
+    for (size_t i = 0; i < kBandHintSlots; i++) {
+        BandHintEntry &e = cache.entries[i];
+        if (e.timeUs != 0 && e.cc[0] == cc[0] && e.cc[1] == cc[1]) {
+            const bool wasFresh = bandHintFresh(e, nowUs);
+            e.timeUs = nowUs;
+            e.ch = ch;
+            for (size_t j = 0; j < 6; j++)
+                e.bssid[j] = bssid ? bssid[j] : 0;
+            return !wasFresh;
+        }
+    }
+    size_t victim = kBandHintSlots;
+    for (size_t i = 0; i < kBandHintSlots; i++) {
+        if (cache.entries[i].timeUs == 0) {
+            victim = i;
+            break;
+        }
+    }
+    if (victim == kBandHintSlots) {
+        for (size_t i = 0; i < kBandHintSlots; i++) {
+            if (!bandHintFresh(cache.entries[i], nowUs)) {
+                victim = i;
+                break;
+            }
+        }
+    }
+    if (victim == kBandHintSlots) {
+        victim = 0;
+        for (size_t i = 1; i < kBandHintSlots; i++) {
+            if (cache.entries[i].timeUs < cache.entries[victim].timeUs)
+                victim = i;
+        }
+    }
+    BandHintEntry &dst = cache.entries[victim];
+    dst.timeUs = nowUs;
+    dst.cc[0] = cc[0];
+    dst.cc[1] = cc[1];
+    dst.ch = ch;
+    for (size_t j = 0; j < 6; j++)
+        dst.bssid[j] = bssid ? bssid[j] : 0;
+    return true;
+}
+
+inline const BandHintEntry *bandHintFind(const BandHintCache &cache, uint64_t nowUs,
+                                         unsigned ch, bool apCountryKnown, const uint8_t apCc[2])
+{
+    if (unii(ch) != 4 || !apCountryKnown)
+        return nullptr;
+    for (size_t i = 0; i < kBandHintSlots; i++) {
+        const BandHintEntry &e = cache.entries[i];
+        if (bandHintFresh(e, nowUs) && unii(e.ch) == unii(ch) &&
+            e.cc[0] == apCc[0] && e.cc[1] == apCc[1])
+            return &e;
+    }
+    return nullptr;
+}
+
+inline const BandHintEntry *bandHintDisplay(const BandHintCache &cache, uint64_t nowUs,
+                                            bool apCountryKnown, const uint8_t apCc[2],
+                                            unsigned *freshCount = nullptr)
+{
+    unsigned fresh = 0;
+    const BandHintEntry *match = nullptr;
+    const BandHintEntry *newest = nullptr;
+    for (size_t i = 0; i < kBandHintSlots; i++) {
+        const BandHintEntry &e = cache.entries[i];
+        if (e.timeUs == 0)
+            continue;
+        if (!newest || e.timeUs > newest->timeUs)
+            newest = &e;
+        if (bandHintFresh(e, nowUs)) {
+            fresh++;
+            if (apCountryKnown && e.cc[0] == apCc[0] && e.cc[1] == apCc[1])
+                match = &e;
+        }
+    }
+    if (freshCount)
+        *freshCount = fresh;
+    return match ? match : newest;
+}
+
 /* NO_IR as iwlwifi derives it: !ACTIVE in either map; also !IBSS in the static NVM map. */
 constexpr bool noIr(uint16_t flags, bool staticNvm)
 {

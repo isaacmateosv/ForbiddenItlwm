@@ -204,15 +204,6 @@ iwm_lar_uptime_us(void)
     return ns / 1000ULL;
 }
 
-/* A band hint counts for 30 minutes after the last such beacon. */
-static bool
-iwm_lar_hint_fresh(struct iwm_softc *sc)
-{
-    const uint64_t now = iwm_lar_uptime_us();
-    return sc->sc_lar_hint_us != 0 && now >= sc->sc_lar_hint_us &&
-        now - sc->sc_lar_hint_us < 30ULL * 60ULL * 1000000ULL;
-}
-
 uint32_t ItlIwm::
 iwm_lar_awdl_refusal(struct iwm_softc *sc, unsigned ch, bool *ir_concurrent, bool *band_hint)
 {
@@ -233,9 +224,13 @@ iwm_lar_awdl_refusal(struct iwm_softc *sc, unsigned ch, bool *ir_concurrent, boo
     in.apCountry[1] = sc->sc_ap_cc[1];
     in.channel = ch;
     in.flags = ch <= IEEE80211_CHAN_MAX ? sc->sc_reg_chflags[ch] : 0;
-    in.bandHint = iwm_lar_hint_fresh(sc) && IwmLar::unii(sc->sc_lar_hint_ch) == IwmLar::unii(ch);
-    in.bandHintCountry[0] = sc->sc_lar_hint_cc[0];
-    in.bandHintCountry[1] = sc->sc_lar_hint_cc[1];
+    const IwmLar::BandHintEntry *hint = IwmLar::bandHintFind(
+        sc->sc_lar_hints, iwm_lar_uptime_us(), ch, in.apCountryKnown, in.apCountry);
+    if (hint) {
+        in.bandHint = true;
+        in.bandHintCountry[0] = hint->cc[0];
+        in.bandHintCountry[1] = hint->cc[1];
+    }
     return IwmLar::awdlRefusal(in, ir_concurrent, band_hint);
 }
 
@@ -267,11 +262,25 @@ iwm_lar_publish(struct iwm_softc *sc)
     root->setProperty("ITLIwmLarLastError", (unsigned long long)(uint32_t)sc->sc_lar_last_err, 32);
     snprintf(buf, sizeof(buf), "%c%c", iwm_lar_printable(sc->sc_ap_cc[0]), iwm_lar_printable(sc->sc_ap_cc[1]));
     root->setProperty("ITLIwmApCountry", sc->sc_ap_cc_valid ? buf : "--");
-    if (sc->sc_lar_hint_us) {
-        const uint64_t age = (iwm_lar_uptime_us() - sc->sc_lar_hint_us) / 1000000ULL;
-        snprintf(buf, sizeof(buf), "ch %u cc %c%c age %llus %s", sc->sc_lar_hint_ch,
-                 iwm_lar_printable(sc->sc_lar_hint_cc[0]), iwm_lar_printable(sc->sc_lar_hint_cc[1]),
-                 (unsigned long long)age, iwm_lar_hint_fresh(sc) ? "fresh" : "stale");
+    struct ieee80211com *ic = &sc->sc_ic;
+    const uint64_t now = iwm_lar_uptime_us();
+    const bool apCcValid = sc->sc_ap_cc_valid && ic->ic_state == IEEE80211_S_RUN &&
+        ic->ic_bss && IEEE80211_ADDR_EQ(sc->sc_ap_cc_bssid, ic->ic_bss->ni_bssid);
+    unsigned freshCcs = 0;
+    const IwmLar::BandHintEntry *hint =
+        IwmLar::bandHintDisplay(sc->sc_lar_hints, now, apCcValid, sc->sc_ap_cc, &freshCcs);
+    if (hint) {
+        const uint64_t age = now >= hint->timeUs ? (now - hint->timeUs) / 1000000ULL : 0;
+        const char *state = IwmLar::bandHintFresh(*hint, now) ? "fresh" : "stale";
+        if (freshCcs > 1) {
+            snprintf(buf, sizeof(buf), "ch %u cc %c%c age %llus %s (%u ccs)", hint->ch,
+                     iwm_lar_printable(hint->cc[0]), iwm_lar_printable(hint->cc[1]),
+                     (unsigned long long)age, state, freshCcs);
+        } else {
+            snprintf(buf, sizeof(buf), "ch %u cc %c%c age %llus %s", hint->ch,
+                     iwm_lar_printable(hint->cc[0]), iwm_lar_printable(hint->cc[1]),
+                     (unsigned long long)age, state);
+        }
         root->setProperty("ITLIwmLarBandHint", buf);
     } else {
         root->setProperty("ITLIwmLarBandHint", "none");
@@ -350,15 +359,10 @@ iwm_lar_note_beacon(struct iwm_softc *sc, mbuf_t m, int chanidx)
     wh = (const struct ieee80211_frame *)frame;
     if ((wh->i_fc[0] & IEEE80211_FC0_TYPE_MASK) != IEEE80211_FC0_TYPE_MGT)
         return;
-    /* v45 band hint: any AP's beacon/probe response received on a U-NII-3 channel. */
+    /* v45/v61 band hint: cache any AP's U-NII-3 beacon/probe response Country IE per country. */
     if (chanidx > 0 && IwmLar::unii((unsigned)chanidx) == 4 && IwmLar::beaconCountry(frame, len, cc)) {
-        const bool wasFresh = iwm_lar_hint_fresh(sc);
-        const bool changed = !wasFresh || sc->sc_lar_hint_cc[0] != cc[0] || sc->sc_lar_hint_cc[1] != cc[1];
-        sc->sc_lar_hint_us = iwm_lar_uptime_us();
-        sc->sc_lar_hint_cc[0] = cc[0];
-        sc->sc_lar_hint_cc[1] = cc[1];
-        sc->sc_lar_hint_ch = (uint8_t)chanidx;
-        IEEE80211_ADDR_COPY(sc->sc_lar_hint_bssid, wh->i_addr3);
+        const bool changed = IwmLar::bandHintRecord(
+            sc->sc_lar_hints, iwm_lar_uptime_us(), (uint8_t)chanidx, cc, wh->i_addr3);
         if (changed) {
             IOLog("itlwm: LAR: U-NII-3 band hint ch %d Country IE %c%c\n", chanidx,
                   iwm_lar_printable(cc[0]), iwm_lar_printable(cc[1]));

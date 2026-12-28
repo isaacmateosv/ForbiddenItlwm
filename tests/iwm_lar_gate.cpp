@@ -232,5 +232,95 @@ int main()
         in.bandHint = true; in.bandHintCountry[0] = 'U'; in.bandHintCountry[1] = 'S';
         assert(awdlRefusal(in, &irc, &bh) == 0 && irc && !bh);
     }
+    /* ---- v61 per-country U-NII-3 band-hint cache ---- */
+    {
+        BandHintCache cache{};
+        const uint8_t us[2] = {'U', 'S'};
+        const uint8_t ca[2] = {'C', 'A'};
+        const uint8_t gb[2] = {'G', 'B'};
+        const uint8_t de[2] = {'D', 'E'};
+        const uint8_t jp[2] = {'J', 'P'};
+        const uint8_t b1[6] = {1, 2, 3, 4, 5, 1};
+        const uint8_t b2[6] = {1, 2, 3, 4, 5, 2};
+        const uint64_t t0 = 1000000ULL;
+        unsigned fresh = 0;
+
+        // Non-U-NII-3 channel or zero timestamp rejected.
+        assert(!bandHintRecord(cache, t0, 36, us, b1));
+        assert(!bandHintRecord(cache, t0, 6, us, b1));
+        assert(!bandHintRecord(cache, 0, 149, us, b1));
+        assert(bandHintDisplay(cache, t0, true, us, &fresh) == nullptr && fresh == 0);
+
+        // Matching country recorded first, then different-country neighbor: matching hint survives.
+        assert(bandHintRecord(cache, t0, 149, us, b1));
+        assert(bandHintRecord(cache, t0 + 5000000ULL, 149, ca, b2));
+        const BandHintEntry *hit = bandHintFind(cache, t0 + 10000000ULL, 149, true, us);
+        assert(hit && hit->cc[0] == 'U' && hit->cc[1] == 'S' && hit->ch == 149);
+        assert(!bandHintFind(cache, t0 + 10000000ULL, 149, true, gb));
+        assert(!bandHintFind(cache, t0 + 10000000ULL, 149, false, us));
+        assert(!bandHintFind(cache, t0 + 10000000ULL, 44, true, us));
+
+        // Display prefers fresh AP-matching country over newer mismatched neighbor.
+        const BandHintEntry *disp = bandHintDisplay(cache, t0 + 10000000ULL, true, us, &fresh);
+        assert(disp && disp->cc[0] == 'U' && disp->cc[1] == 'S' && fresh == 2);
+        disp = bandHintDisplay(cache, t0 + 10000000ULL, true, gb, &fresh);
+        assert(disp && disp->cc[0] == 'C' && disp->cc[1] == 'A' && fresh == 2);
+
+        // Re-recording already-fresh country returns false and updates timestamp/channel.
+        assert(!bandHintRecord(cache, t0 + 20000000ULL, 157, us, b2));
+        hit = bandHintFind(cache, t0 + 21000000ULL, 149, true, us);
+        assert(hit && hit->ch == 157 && hit->timeUs == t0 + 20000000ULL && hit->bssid[5] == 2);
+
+        // Reverse order: neighbor first, then matching country before association.
+        BandHintCache cache2{};
+        assert(bandHintRecord(cache2, t0, 149, ca, b2));
+        assert(bandHintRecord(cache2, t0 + 1000000ULL, 153, us, b1));
+        assert(bandHintFind(cache2, t0 + 2000000ULL, 149, true, us) != nullptr);
+        assert(bandHintFind(cache2, t0 + 2000000ULL, 149, true, ca) != nullptr);
+
+        // Expiry after kBandHintTtlUs: find returns nullptr, re-record returns true.
+        const uint64_t tExp = t0 + 20000000ULL + kBandHintTtlUs;
+        assert(!bandHintFresh(*hit, tExp));
+        assert(bandHintFind(cache, tExp, 149, true, us) == nullptr);
+        assert(bandHintRecord(cache, tExp, 149, us, b1));
+        assert(bandHintFind(cache, tExp + 1, 149, true, us) != nullptr);
+
+        // Stale slot evicted before fresh slots when full.
+        BandHintCache cache3{};
+        assert(bandHintRecord(cache3, t0, 149, us, b1));
+        assert(bandHintRecord(cache3, t0 + kBandHintTtlUs + 1, 149, ca, b2));
+        assert(bandHintRecord(cache3, t0 + kBandHintTtlUs + 2, 149, gb, b2));
+        assert(bandHintRecord(cache3, t0 + kBandHintTtlUs + 3, 149, de, b2));
+        const uint64_t tFill = t0 + kBandHintTtlUs + 4;
+        assert(bandHintRecord(cache3, tFill, 149, jp, b2));
+        assert(bandHintFind(cache3, tFill, 149, true, us) == nullptr);
+        assert(bandHintFind(cache3, tFill, 149, true, ca) != nullptr);
+        assert(bandHintFind(cache3, tFill, 149, true, gb) != nullptr);
+        assert(bandHintFind(cache3, tFill, 149, true, de) != nullptr);
+        assert(bandHintFind(cache3, tFill, 149, true, jp) != nullptr);
+
+        // Full with 4 fresh countries: 5th evicts oldest (LRU).
+        BandHintCache cache4{};
+        assert(bandHintRecord(cache4, t0 + 10, 149, us, b1));
+        assert(bandHintRecord(cache4, t0 + 20, 149, ca, b2));
+        assert(bandHintRecord(cache4, t0 + 30, 149, gb, b2));
+        assert(bandHintRecord(cache4, t0 + 40, 149, de, b2));
+        assert(bandHintRecord(cache4, t0 + 50, 149, jp, b2));
+        assert(bandHintFind(cache4, t0 + 50, 149, true, us) == nullptr);
+        assert(bandHintFind(cache4, t0 + 50, 149, true, ca) != nullptr);
+        assert(bandHintFind(cache4, t0 + 50, 149, true, jp) != nullptr);
+
+        // End-to-end with awdlRefusal.
+        bool bh = false;
+        GateInput g = nvm(149, 0x07c1, 5);
+        const BandHintEntry *m = bandHintFind(cache4, t0 + 50, g.channel, g.apCountryKnown, g.apCountry);
+        assert(m == nullptr);
+        assert(awdlRefusal(g, &irc, &bh) == kRefuseNoIr && !bh);
+        g.apCountry[0] = 'C'; g.apCountry[1] = 'A';
+        m = bandHintFind(cache4, t0 + 50, g.channel, g.apCountryKnown, g.apCountry);
+        assert(m != nullptr);
+        g.bandHint = true; g.bandHintCountry[0] = m->cc[0]; g.bandHintCountry[1] = m->cc[1];
+        assert(awdlRefusal(g, &irc, &bh) == 0 && !irc && bh);
+    }
     return 0;
 }
