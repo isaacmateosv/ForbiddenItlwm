@@ -344,10 +344,20 @@ constexpr BaRequest baRequest(bool occupied, bool samePeer, uint64_t nowUS, uint
 }
 
 /*
+ * v60: keep listener PROMISC off (hardware Block ACK active) for an active BA
+ * peer during sparse awdl0 handshakes (Rapport PairVerify / QUIC Initial) as well
+ * as bulk awdl0 transfers, and only release to PROMISC during en0-only multipath.
+ */
+constexpr bool baAckAllowed(bool awdlBulk, bool en0Bulk)
+{
+    return awdlBulk || !en0Bulk;
+}
+
+/*
  * Keep listener PROMISC off while an active two-channel RX BA peer has recent
- * bulk awdl0 data activity (so firmware hardware-ACKs both inbound bursts and
- * sparse outbound TCP/QUIC ACKs), and restore PROMISC during idle or en0-only
- * multipath keepalives so multicast/Bonjour and other peers are not blinded.
+ * awdl0 activity (sparse handshakes when en0 is quiet, or bulk awdl0 transfers),
+ * and restore PROMISC after 5 s idle or during en0-only multipath keepalives so
+ * multicast/Bonjour and other peers are not blinded.
  */
 constexpr bool baFilterOffWanted(bool multi, bool baActive, uint64_t nowUS, uint64_t baLastUS,
                                  bool awdlBulk = true)

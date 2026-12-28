@@ -814,6 +814,12 @@ int main()
         assert(baFilterOffWanted(true, true, tLast, tLast + 50ULL));
         assert(!baFilterOffWanted(true, true, tLast, tLast, false));
         assert(baFilterOffWanted(true, true, tLast, tLast, true));
+        assert(baAckAllowed(false, false));   // sparse awdl0 handshake (no en0 bulk) -> HW BA ACK on
+        assert(baAckAllowed(true, false));    // awdl0 bulk -> HW BA ACK on
+        assert(baAckAllowed(true, true));     // awdl0 bulk while en0 busy -> HW BA ACK on
+        assert(!baAckAllowed(false, true));   // en0-only multipath keepalives -> restore PROMISC
+        assert(baFilterOffWanted(true, true, tLast, tLast, baAckAllowed(false, false)));
+        assert(!baFilterOffWanted(true, true, tLast, tLast, baAckAllowed(false, true)));
         assert(listenerFilterFlags(false, false, 1, 2, 4) == 4);
         assert(listenerFilterFlags(false, true, 1, 2, 4) == 4);
         assert(listenerFilterFlags(true, false, 1, 2, 4) == (1 | 2 | 4));

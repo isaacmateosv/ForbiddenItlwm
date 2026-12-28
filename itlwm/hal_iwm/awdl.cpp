@@ -1698,9 +1698,10 @@ iwm_awdl_ba_handle(struct iwm_softc *sc)
             }
             return kIOReturnSuccess;
         }, &work);
+    const bool ackAllowed = IwmAwdl::baAckAllowed(iwm_awdl_bulk.bulk, iwm_awdl_bulk.en0Bulk);
     const bool wantFilterOff = IwmAwdl::baFilterOffWanted(
         sc->sc_awdl_multi != 0, work.baActive && !work.idleExpired && !work.peerSwitched,
-        work.now, work.baLastUS);
+        work.now, work.baLastUS, ackAllowed);
     const bool filterToggle = !work.hasReq && (wantFilterOff != work.filterOff);
     if (!work.hasReq && !work.teardown && !work.idleExpired && !work.peerSwitched && !filterToggle)
         return;
@@ -1868,7 +1869,7 @@ iwm_awdl_ba_handle(struct iwm_softc *sc)
     }
     if (sc->sc_awdl_ba_peer_added && sc->sc_awdl_ba_tids && sc->sc_awdl_multi && gen == sc->sc_generation) {
         const int wantOff = IwmAwdl::baFilterOffWanted(true, true, work.now, sc->sc_awdl_ba_last_us,
-                                                       iwm_awdl_bulk.bulk) ? 1 : 0;
+                                                       ackAllowed) ? 1 : 0;
         if (wantOff != sc->sc_awdl_ba_filter_off) {
             const int prevFilterOff = sc->sc_awdl_ba_filter_off;
             sc->sc_awdl_ba_filter_off = wantOff;
