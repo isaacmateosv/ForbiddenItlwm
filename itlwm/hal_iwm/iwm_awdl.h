@@ -104,7 +104,7 @@ constexpr uint8_t kPeerStaId = 3;    /* Stage 4 RX Block Ack peer station (IWM_S
 constexpr uint8_t kQueue = 2;        /* IWM_DQA_INJECT_MONITOR_QUEUE; its ring is allocated at attach */
 constexpr uint64_t kBaPeerIdleUS = 60000000ULL;     /* retire RX BA peer station after 60 s idle */
 constexpr uint64_t kBaPeerSwitchQuietUS = 5000000ULL; /* hold active BA peer 5 s before TX to another peer can retire it */
-constexpr uint64_t kBaFilterIdleUS = 5000000ULL;    /* restore PROMISC 5 s after last BA-peer TX/RX activity */
+constexpr uint64_t kBaFilterIdleUS = 15000000ULL;    /* restore PROMISC 15 s after last BA-peer TX/RX activity */
 /* Intel 8265 (non-MQRX) returns IWM_ADD_STA_SUCCESS without BAID_VALID_MASK; only MQRX sets BAID_VALID_MASK. */
 constexpr bool addBaTidOk(int err, uint32_t status, uint32_t statusMask, uint32_t statusSuccess,
                           bool mqrxSupported, uint32_t baidValidMask)
@@ -205,10 +205,10 @@ constexpr unsigned kQuotaBoostAwdl = 84;    /* 65.6% AWDL / 34.4% station only d
 constexpr unsigned kQuotaBulkAwdl = 104;    /* 81.25% AWDL / 18.75% station (~24.6 ms) during sustained bulk awdl0 transfers when en0 is quiet */
 constexpr uint64_t kQuotaPeerHoldUS = 10000000ULL;   /* hold peer-discovery tier 10 s after last peer action frame */
 constexpr uint64_t kQuotaSetupHoldUS = 3000000ULL;   /* hold setup tier 3 s after new/changed peer TLV 2 services */
-/* v49: unicast AWDL data with a peer (AirDrop Discover/Ask/Upload, either direction) holds the active tier this long.
- * A slow handshake never reaches the 6 frames/s bulk threshold, so it used to sit at the 36/128 peer tier while a
- * sparse peer (iPhone 6s: 3 of 16 entries on 149) overlapped our listener time too rarely to finish it. */
-constexpr uint64_t kQuotaUnicastHoldUS = 2000000ULL;
+/* v49/v62: unicast AWDL data with a peer (AirDrop Discover/Ask/Upload, either direction) holds the active tier
+ * (or guarded 104/128 bulk tier when allowed) for 8 s (< kQuotaPeerHoldUS). A slow handshake never reaches the
+ * 6 frames/s bulk threshold, and QUIC PTO backoffs or slow TLS handshakes exceed 2 s, dropping quota to 36/128. */
+constexpr uint64_t kQuotaUnicastHoldUS = 8000000ULL;
 /* v50: after the firmware reports missed station beacons, the listener drops to the idle tier (75% station) this long,
  * so the directed probe net80211 sends on beacon loss is answered while the radio is on the AP's channel. v49's
  * 84/128 active tier dropped the home network mid-upload (link down 12:36:18) and AWDL stops with the station. */
@@ -356,7 +356,7 @@ constexpr bool baAckAllowed(bool awdlBulk, bool en0Bulk)
 /*
  * Keep listener PROMISC off while an active two-channel RX BA peer has recent
  * awdl0 activity (sparse handshakes when en0 is quiet, or bulk awdl0 transfers),
- * and restore PROMISC after 5 s idle or during en0-only multipath keepalives so
+ * and restore PROMISC after 15 s idle or during en0-only multipath keepalives so
  * multicast/Bonjour and other peers are not blinded.
  */
 constexpr bool baFilterOffWanted(bool multi, bool baActive, uint64_t nowUS, uint64_t baLastUS,
@@ -571,8 +571,11 @@ constexpr uint8_t quotaLevelWanted(uint64_t nowUS, bool awdlBulk,
         return kQuotaLevelActive;
     }
     /* Not while AirDrop's LAN (en0) path carries the transfer: v44's en0-bulk split stays. */
-    if (!en0Bulk && timeWithinUS(nowUS, lastUnicastUS, kQuotaUnicastHoldUS))
+    if (!en0Bulk && timeWithinUS(nowUS, lastUnicastUS, kQuotaUnicastHoldUS)) {
+        if (allowBulk && !timeWithinUS(nowUS, lastInfraMissUS, kQuotaBulkCoolUS))
+            return kQuotaLevelBulk;
         return kQuotaLevelActive;
+    }
     /* v54: ChannelSearch::searchFloor(). */
     if (searchFloor >= kQuotaLevelActive)
         return kQuotaLevelActive;

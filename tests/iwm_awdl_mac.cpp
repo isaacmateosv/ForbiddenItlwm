@@ -430,7 +430,7 @@ int main()
         assert(quotaLevelWanted(5000000ULL, true, 0, 1000000ULL, 0, true) == kQuotaLevelActive);
         // Concurrent RX/TX updating lastDataUS slightly AFTER nowUS stays active at peer tier (never thrashes!).
         assert(quotaLevelWanted(1000000ULL, false, 0, 0, 1000050ULL) == kQuotaLevelPeer);
-        // v49: recent unicast data with a peer holds the active tier (2 s), not while en0 carries the transfer.
+        // v49/v62: recent unicast data with a peer holds the active tier (8 s), not while en0 carries the transfer.
         assert(quotaLevelWanted(5000000ULL, false, 0, 4000000ULL, 4000000ULL, false, 4000000ULL) == kQuotaLevelActive);
         assert(quotaLevelWanted(4000000ULL + kQuotaUnicastHoldUS - 1, false, 0, 4000000ULL, 4000000ULL, false, 4000000ULL) == kQuotaLevelActive);
         assert(quotaLevelWanted(4000000ULL + kQuotaUnicastHoldUS, false, 0, 4000000ULL, 4000000ULL, false, 4000000ULL) == kQuotaLevelPeer);
@@ -458,7 +458,19 @@ int main()
         assert(quotaLevelWanted(4000000ULL + kQuotaInfraGuardUS, true, 0, 0, 0, false, 0, 4000000ULL, kQuotaLevelIdle, true) == kQuotaLevelActive);
         assert(quotaLevelWanted(4000000ULL + kQuotaBulkCoolUS - 1, true, 0, 0, 0, false, 0, 4000000ULL, kQuotaLevelIdle, true) == kQuotaLevelActive);
         assert(quotaLevelWanted(4000000ULL + kQuotaBulkCoolUS, true, 0, 0, 0, false, 0, 4000000ULL, kQuotaLevelIdle, true) == kQuotaLevelBulk);
-        assert(quotaLevelWanted(5000000ULL, false, 0, 0, 0, false, 4900000ULL, 0, kQuotaLevelIdle, true) == kQuotaLevelActive);
+        // v62: guarded 104/128 bulk promotion on recent unicast activity, plus extended holds.
+        assert(kQuotaUnicastHoldUS == 8000000ULL && kQuotaUnicastHoldUS < kQuotaPeerHoldUS);
+        assert(kBaFilterIdleUS == 15000000ULL);
+        assert(quotaLevelWanted(5000000ULL, false, 0, 0, 0, false, 4900000ULL, 0, kQuotaLevelIdle, true) == kQuotaLevelBulk);
+        assert(quotaLevelWanted(5000000ULL, false, 0, 0, 0, false, 4900000ULL, 0, kQuotaLevelIdle, false) == kQuotaLevelActive);
+        assert(quotaLevelWanted(5000000ULL, false, 0, 0, 0, true, 4900000ULL, 0, kQuotaLevelIdle, true) == kQuotaLevelEn0Bulk);
+        assert(quotaLevelWanted(5000000ULL, false, 0, 0, 0, false, 4900000ULL, 4000000ULL, kQuotaLevelIdle, true) == kQuotaLevelIdle);
+        assert(quotaLevelWanted(4000000ULL + kQuotaInfraGuardUS, false, 0, 0, 0, false,
+                                4000000ULL + kQuotaInfraGuardUS - 100000ULL, 4000000ULL, kQuotaLevelIdle, true) == kQuotaLevelActive);
+        assert(quotaLevelWanted(4000000ULL + kQuotaBulkCoolUS - 1, false, 0, 0, 0, false,
+                                4000000ULL + kQuotaBulkCoolUS - 100000ULL, 4000000ULL, kQuotaLevelIdle, true) == kQuotaLevelActive);
+        assert(quotaLevelWanted(4000000ULL + kQuotaBulkCoolUS, false, 0, 0, 0, false,
+                                4000000ULL + kQuotaBulkCoolUS - 100000ULL, 4000000ULL, kQuotaLevelIdle, true) == kQuotaLevelBulk);
         assert(timeWithinUS(1000000ULL, 1000050ULL, kDataActiveMs * 1000ULL));
         assert(!timeWithinUS(1000000ULL, 0, kDataActiveMs * 1000ULL));
 
@@ -802,7 +814,7 @@ int main()
         assert(kaRssi == -45 && (uint16_t(kaOut[22] | (uint16_t(kaOut[23]) << 8)) >> 4) == 0u);
     }
 
-    // Two-channel RX BA filter: stay off on bidirectional peer activity, restore PROMISC after 5 s idle.
+    // Two-channel RX BA filter: stay off on bidirectional peer activity, restore PROMISC after 15 s idle.
     {
         const uint64_t tLast = 10000000ULL;
         assert(!baFilterOffWanted(false, true, tLast, tLast));
